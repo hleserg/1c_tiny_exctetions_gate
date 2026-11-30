@@ -2168,7 +2168,10 @@ $tests = @(
         Run = {
             param($Name)
             # Контракт производителя: УИД берётся из той же ссылки, которая передаётся БСП для печати.
-            $source = [System.IO.File]::ReadAllText((Join-Path (Split-Path -Parent $ciRoot) 'epf\ВыполнитьПослеОбновления\Ext\ObjectModule.bsl'), $utf8)
+            $module = 'ВыполнитьПослеОбновления\Ext\ObjectModule.bsl'
+            $sourcePath = Join-Path $ciRoot ('tools\src\' + $module)
+            if (-not (Test-Path -LiteralPath $sourcePath)) { $sourcePath = Join-Path (Split-Path -Parent $ciRoot) ('epf\' + $module) }
+            $source = [System.IO.File]::ReadAllText($sourcePath, $utf8)
             $printBody = [regex]::Match($source, '(?s)Процедура ПроверитьПечатнуюФорму\(.*?КонецПроцедуры').Value
             Check ($printBody -match 'ОбъектыПечати\.Добавить\(Ссылка\)') 'ссылка образца не передаётся печати'
             Check ($printBody -match 'ЗаписатьЗамер\("печать\|"[^;]*Строка\(Ссылка\.УникальныйИдентификатор\(\)\)') 'в ключе замера печати нет УИД напечатанного документа'
