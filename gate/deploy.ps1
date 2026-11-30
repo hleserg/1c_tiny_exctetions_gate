@@ -4177,6 +4177,8 @@ function Invoke-GitExport {
     $base = $head.Sha
     if ([string]$State['commit']) { $base = [string]$State['commit'] }
     $baseFiles = Get-GhFiles -Gh $Setup.Gh -Commit $base
+    $headFiles = $baseFiles
+    if ($base -ne $head.Sha) { $headFiles = Get-GhFiles -Gh $Setup.Gh -Commit $head.Sha }
     $tracked = Get-GitFolders $baseFiles
     $bootstrap = (@($tracked.Extensions).Count -eq 0) -and -not $tracked.HasProcessings
     if ($bootstrap) {
@@ -4186,7 +4188,7 @@ function Invoke-GitExport {
     $processingsText = 'нет'
     if ($tracked.HasProcessings) { $processingsText = 'все из справочника' }
     Write-Line ("Выгружаю из {0} в файлы: расширения {1}; обработки {2}" -f $script:TempBase, (Get-NonEmpty (@($tracked.Extensions) -join ', ') 'нет'), $processingsText) 'Cyan'
-    Initialize-GitBinaryShas -Setup $Setup -FileSets @($baseFiles)
+    Initialize-GitBinaryShas -Setup $Setup -FileSets @($baseFiles, $headFiles)
     # ** Хлебников С.Ю. 20261123 Перед выгрузкой temp в git спросить о завершении занятого конфигуратора.
     # Иначе первая /DumpConfigToFiles падает, и приёмка поставки прерывается, не предложив оператору выбор.
     if (@($tracked.Extensions).Count -gt 0 -or $tracked.HasProcessings) {
@@ -4204,23 +4206,25 @@ function Invoke-GitExport {
     # ** Хлебников С.Ю. 20261123 конец
     $snapshot = Get-TempSnapshot -Setup $Setup -Extensions $tracked.Extensions -WithProcessings:$tracked.HasProcessings
     foreach ($item in $snapshot.Missing) { Write-Line ("  в {0} нет: {1} - в git остаётся как есть" -f $script:TempBase, $item) 'Yellow' }
-    # Без @(): функция возвращает массив запятой, @() завернул бы его ещё раз.
-    $comparison = Get-GitSnapshotComparison $Setup $snapshot.Files $baseFiles $baseFiles $base $head.Sha
+    $comparison = Get-GitSnapshotComparison $Setup $snapshot.Files $baseFiles $headFiles $base $head.Sha
     $changes = Compare-GitSnapshot -Local $snapshot.Files -Remote $comparison.Known -Prefixes $snapshot.Prefixes -Ignore (Get-GitSkippedPaths $snapshot $baseFiles) -LocalShas $comparison.LocalShas
-    if ($changes.Count -gt 0 -and $base -ne $head.Sha -and (Get-Setting $cfg 'GitRoleDumpPairs' @()) -and ($changes.Path -match '/Roles/[^/]+/Ext/Rights\.xml$')) {
-        $currentFiles = Get-GhFiles $Setup.Gh $head.Sha
-        $changes = @($changes | Where-Object { -not (Test-GitRoleDumpPair $Setup $_.Path $_.Sha $currentFiles[$_.Path]) })
-    }
     $manifest = 'processings/manifest.json'
-    if ($snapshot.Files.ContainsKey($manifest) -and $baseFiles.ContainsKey($manifest) -and $comparison.LocalShas[$manifest] -ne $baseFiles[$manifest]) {
-        $current = Get-GitComparisonManifest ([IO.File]::ReadAllBytes($snapshot.Files[$manifest]))
-        $previous = Get-GitComparisonManifest (Get-GhBlob -Gh $Setup.Gh -Sha $baseFiles[$manifest])
-        if ($current -and [string]::Equals($current, $previous, [StringComparison]::Ordinal)) {
-            $changes = @($changes | Where-Object { $_.Path -ne $manifest })
+    if ($base -ne $head.Sha) {
+        $changes = @($changes | Where-Object { $_.Path -eq $manifest -or -not (Test-GitSameAsHead $_ $comparison.Head) })
+    }
+    if (-not $bootstrap -and $changes.Count -eq 1 -and $changes[0].Path -eq $manifest -and
+        $snapshot.Files.ContainsKey($manifest) -and $baseFiles.ContainsKey($manifest)) {
+        $current = Get-GitProcessingCardSettings ([IO.File]::ReadAllBytes($snapshot.Files[$manifest]))
+        $previous = Get-GitProcessingCardSettings (Get-GhBlob -Gh $Setup.Gh -Sha $baseFiles[$manifest])
+        $published = $previous
+        if ($headFiles.ContainsKey($manifest) -and $headFiles[$manifest] -ne $baseFiles[$manifest]) {
+            $published = Get-GitProcessingCardSettings (Get-GhBlob -Gh $Setup.Gh -Sha $headFiles[$manifest])
         }
+        if (-not (Test-GitProcessingCardChanges $current $previous $published)) { $changes = @() }
     }
     if ($changes.Count -eq 0) {
         if ($comparison.PublishedVersion) { Write-Line ("Версия из базы уже есть в истории {0}: выгружать нечего." -f $Setup.Branch) 'Green' }
+        elseif ($base -ne $head.Sha) { Write-Line ("В {0} нет новых правок: выгружать нечего." -f $script:TempBase) 'Green' }
         else { Write-Line ("{0} совпадает с git (коммит {1}): выгружать нечего." -f $script:TempBase, (Get-GitShort $base)) 'Green' }
         if (-not [string]$State['commit'] -and $base) { $State['commit'] = $base; $State['how'] = 'export'; Save-GitState $Setup $State }
         $script:DeployBranchOutcome = 'unchanged'
@@ -4418,8 +4422,8 @@ function Get-GitDumpComparisonText {
     return $xml.OuterXml
 }
 
-function Get-GitComparisonManifest {
-    # JSON в XML-представлении .NET сохраняет типы значений. Отсутствовавшая дата и явный null равнозначны.
+function Get-GitProcessingCardSettings {
+    # JSON в XML-представлении .NET сохраняет типы значений настроек.
     param([byte[]]$Bytes)
     Add-Type -AssemblyName System.Runtime.Serialization
     $xml = New-Object System.Xml.XmlDocument
@@ -4429,20 +4433,35 @@ function Get-GitComparisonManifest {
     catch [System.Xml.XmlException] { return $null }
     finally { $reader.Dispose() }
     if ($xml.DocumentElement.GetAttribute('type') -ne 'array') { return $null }
+    $cards = @{}
     foreach ($row in $xml.DocumentElement.ChildNodes) {
         if ($row.GetAttribute('type') -ne 'object' -or $null -eq $row.SelectSingleNode('ref[@type="string"]')) { return $null }
-        $fields = New-Object 'System.Collections.Generic.SortedDictionary[string,System.Xml.XmlNode]' ([StringComparer]::Ordinal)
-        foreach ($node in @($row.ChildNodes)) {
-            if ($fields.ContainsKey($node.Name)) { return $null }
-            $fields.Add($node.Name, $node)
-            $null = $row.RemoveChild($node)
+        $ref = $row.SelectSingleNode('ref').InnerText
+        if (-not $ref -or $cards.ContainsKey($ref)) { return $null }
+        $settings = @{}
+        foreach ($name in @('objectName', 'title', 'kind', 'use', 'safeMode', 'deleted', 'targets')) {
+            $node = $row.SelectSingleNode($name)
+            if ($node -and $node.GetAttribute('type') -ne 'null') { $settings[$name] = $node.OuterXml }
         }
-        foreach ($node in $fields.Values) {
-            if ($node.Name -cin @('fileUpdatedAt','fileDateSource','cardUpdatedAt','cardDateSource') -and $node.GetAttribute('type') -eq 'null') { continue }
-            $null = $row.AppendChild($node)
+        $cards[$ref] = $settings
+    }
+    return $cards
+}
+
+function Test-GitProcessingCardChanges {
+    param([hashtable]$Current, [hashtable]$Previous, [hashtable]$Published)
+    if ($null -eq $Current -or $null -eq $Previous -or $null -eq $Published) {
+        throw 'Не удалось сравнить настройки карточек в processings/manifest.json.'
+    }
+    # Список карточек и реквизиты сборки обновляются самой загрузкой. Появление и удаление исходников сверяются отдельно.
+    foreach ($ref in $Current.Keys) {
+        if (-not $Previous.ContainsKey($ref)) { continue }
+        foreach ($name in $Current[$ref].Keys) {
+            if (-not $Previous[$ref].ContainsKey($name) -or $Current[$ref][$name] -ceq $Previous[$ref][$name]) { continue }
+            if (-not $Published.ContainsKey($ref) -or $Current[$ref][$name] -cne $Published[$ref][$name]) { return $true }
         }
     }
-    return $xml.OuterXml
+    return $false
 }
 
 function Get-GitDumpComparisonKind {
@@ -4615,8 +4634,8 @@ function Test-GitPendingSourceChanges {
         if (-not $before.ContainsKey($path)) { return $true }
         if ($after[$path] -eq $before[$path]) { continue }
         if ($path -ceq 'processings/manifest.json') {
-            if (-not (Get-GitComparisonManifest (Get-GhBlob -Gh $Setup.Gh -Sha $after[$path]))) { return $true }
-            if (-not (Get-GitComparisonManifest (Get-GhBlob -Gh $Setup.Gh -Sha $before[$path]))) { return $true }
+            if ($null -eq (Get-GitProcessingCardSettings (Get-GhBlob -Gh $Setup.Gh -Sha $after[$path]))) { return $true }
+            if ($null -eq (Get-GitProcessingCardSettings (Get-GhBlob -Gh $Setup.Gh -Sha $before[$path]))) { return $true }
             continue
         }
         if ($path -cmatch '/Roles/[^/]+/Ext/Rights\.xml$' -and (Get-Setting $cfg 'GitRoleDumpPairs' @())) {

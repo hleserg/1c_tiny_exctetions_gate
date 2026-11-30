@@ -5020,6 +5020,9 @@ $tests = @(
             [IO.File]::WriteAllText($file, (ConvertTo-Json $state), $utf8Bom)
             $same = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{dumps=$dumps} -Com $com
             Check ($same.ExitCode -eq 0 -and ($same.Output -match 'выгружать нечего')) 'пустые даты или форматирование JSON вызвали новый PR'
+            $com.bases.erp_temp_test.processings[0].version = '2'
+            $rebuilt = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{dumps=$dumps} -Com $com
+            Check ($rebuilt.ExitCode -eq 0 -and ($rebuilt.Output -match 'выгружать нечего')) 'версия сборки без изменения исходников предложила PR'
             $com.bases.erp_temp_test.processings[0].title = 'Другое название'
             $save = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{dumps=$dumps} -Com $com -Answers @(
                 @{Kind='confirm'; Header='снимок карточек'; Yes=$true})
@@ -5253,10 +5256,15 @@ $tests = @(
                 [pscustomobject]@{Path=$epfModule; Bytes=[IO.File]::ReadAllBytes($cacheModule)},
                 [pscustomobject]@{Path=$epfTemplate; Bytes=[IO.File]::ReadAllBytes($cacheSchema)})
             $state = Read-GitStateFile $sb
+            $stateFile = Join-Path $sb 'git/ext/state.json'
+            $state.commit = $previous
+            [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $state), $utf8Bom)
+            $export = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{dumps=$dumps} -Com $com
+            Check ($export.ExitCode -eq 0 -and ($export.Output -match 'выгружать нечего')) 'ручная выгрузка посчитала правкой форму, уже опубликованную в main'
+            $state.commit = $head
             $state.pendingBranch = 'temp/old-snapshot'
             $state.pendingCommit = New-GhCommit -Gh $gh -Parent $previous -Changes $pendingFiles -Message 'Снимок с правкой формы, которая уже в main'
             Set-GhBranch -Gh $gh -Branch $state.pendingBranch -Sha $state.pendingCommit -Create
-            $stateFile = Join-Path $sb 'git/ext/state.json'
             [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $state), $utf8Bom)
             $same = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
             Check ($same.ExitCode -eq 0 -and ($same.Output -match 'загружать нечего')) 'старый снимок с той же правкой формы остановил импорт'
