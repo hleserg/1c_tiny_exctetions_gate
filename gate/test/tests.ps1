@@ -5020,6 +5020,9 @@ $tests = @(
             [IO.File]::WriteAllText($file, (ConvertTo-Json $state), $utf8Bom)
             $same = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{dumps=$dumps} -Com $com
             Check ($same.ExitCode -eq 0 -and ($same.Output -match 'выгружать нечего')) 'пустые даты или форматирование JSON вызвали новый PR'
+            $com.bases.erp_temp_test.processings[0].version = '2'
+            $rebuilt = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{dumps=$dumps} -Com $com
+            Check ($rebuilt.ExitCode -eq 0 -and ($rebuilt.Output -match 'выгружать нечего')) 'версия сборки без изменения исходников предложила PR'
             $com.bases.erp_temp_test.processings[0].title = 'Другое название'
             $save = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{dumps=$dumps} -Com $com -Answers @(
                 @{Kind='confirm'; Header='снимок карточек'; Yes=$true})
@@ -5216,7 +5219,15 @@ $tests = @(
             $secondAttribute = '<Attribute name="Code"><Type>' + $stringType + '</Type></Attribute>'
             $epfText = $files[$details].Replace($memo, $secondAttribute + $appearance + $memo)
             $epfSource = [pscustomobject]@{Path=$epfForm; Bytes=$utf8.GetBytes($epfText)}
-            $head = New-GhCommit -Gh $gh -Parent $head -Changes @($lfSource, $epfSource) -Message 'XML критерия с LF и форма обработки'
+            $epfModule = 'processings/Печать/Печать/Ext/ObjectModule.bsl'
+            $epfModuleText = "Procedure Print()" + "`nEndProcedure`n"
+            $epfModuleSource = [pscustomobject]@{Path=$epfModule; Bytes=$utf8.GetBytes($epfModuleText)}
+            $epfTemplate = 'processings/Печать/Печать/Templates/Schema/Ext/Template.xml'
+            $epfSchema = '<DataCompositionSchema xmlns="http://v8.1c.ru/8.1/data-composition-system/schema" xmlns:dcsset="http://v8.1c.ru/8.1/data-composition-system/settings"><settingsVariant><dcsset:settings><dcsset:item>Text</dcsset:item></dcsset:settings></settingsVariant></DataCompositionSchema>'
+            $epfSchemaSource = [pscustomobject]@{Path=$epfTemplate; Bytes=$utf8.GetBytes($epfSchema)}
+            $previousForm = [pscustomobject]@{Path=$epfForm; Bytes=$utf8.GetBytes($epfText.Replace('name="Code"','name="OldCode"'))}
+            $previous = New-GhCommit -Gh $gh -Parent $head -Changes @($lfSource, $previousForm, $epfModuleSource, $epfSchemaSource) -Message 'Прежняя версия формы'
+            $head = New-GhCommit -Gh $gh -Parent $previous -Changes @($epfSource) -Message 'XML критерия с LF и форма обработки'
             Set-GhBranch -Gh $gh -Branch 'main' -Sha $head
             [IO.File]::WriteAllText((Join-Path $sb 'run.ps1'), $gitRunStub, $utf8Bom)
             $files[$links] = $files[$links].Replace('<Attribute uuid="a"/>','').Replace('<ChildObjects>','<ChildObjects><Attribute uuid="a"/>')
@@ -5225,7 +5236,13 @@ $tests = @(
             $cacheForm = Join-Path (Join-Path $sb 'git/ext/work') $epfForm
             [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($cacheForm))
             $expanded = $memo.Replace($stringType, "`n    " + $stringType + "`n    " + $stringDefault + "`n")
-            $epfDump = $epfText.Replace($appearance + $memo, $expanded + $appearance)
+            $epfDump = $epfText.Replace($appearance + $memo, $expanded + $appearance).Replace('><Events>', ">`n`t<Events>")
+            $epfSchemaDump = $epfSchema.Replace('<dcsset:settings>', '<dcsset:settings xmlns:style="http://v8.1c.ru/8.1/data/ui/style">').Replace('><', ">`n`t<")
+            $cacheModule = Join-Path (Join-Path $sb 'git/ext/work') $epfModule
+            $cacheSchema = Join-Path (Join-Path $sb 'git/ext/work') $epfTemplate
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($cacheSchema))
+            [IO.File]::WriteAllText($cacheModule, $epfModuleText.Replace("`n","`r`n"), $utf8)
+            [IO.File]::WriteAllText($cacheSchema, $epfSchemaDump, $utf8Bom)
             [IO.File]::WriteAllText($cacheForm, $epfDump, $utf8Bom)
             $files[$form] = $files[$form].Replace('<AutoCommandBar/>','<AutoCommandBar/><Attributes/>')
             $files[$criterion] = $files[$criterion].Replace('>A<','>TEMP<').Replace('>B<','>A<').Replace('>TEMP<','>B<')
@@ -5234,16 +5251,35 @@ $tests = @(
             Check ($same.ExitCode -eq 0 -and ($same.Output -match 'загружать нечего')) 'служебный XML вызвал PR или повторную загрузку'
             $export = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{dumps=$dumps} -Com $com
             Check ($export.ExitCode -eq 0 -and ($export.Output -match 'выгружать нечего')) 'ручная выгрузка предложила PR для служебного XML'
+            $pendingFiles = @(
+                [pscustomobject]@{Path=$epfForm; Bytes=[IO.File]::ReadAllBytes($cacheForm)},
+                [pscustomobject]@{Path=$epfModule; Bytes=[IO.File]::ReadAllBytes($cacheModule)},
+                [pscustomobject]@{Path=$epfTemplate; Bytes=[IO.File]::ReadAllBytes($cacheSchema)})
+            $state = Read-GitStateFile $sb
+            $stateFile = Join-Path $sb 'git/ext/state.json'
+            $state.commit = $previous
+            [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $state), $utf8Bom)
+            $export = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{dumps=$dumps} -Com $com
+            Check ($export.ExitCode -eq 0 -and ($export.Output -match 'выгружать нечего')) 'ручная выгрузка посчитала правкой форму, уже опубликованную в main'
+            $state.commit = $head
+            $state.pendingBranch = 'temp/old-snapshot'
+            $state.pendingCommit = New-GhCommit -Gh $gh -Parent $previous -Changes $pendingFiles -Message 'Снимок с правкой формы, которая уже в main'
+            Set-GhBranch -Gh $gh -Branch $state.pendingBranch -Sha $state.pendingCommit -Create
+            [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $state), $utf8Bom)
+            $same = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
+            Check ($same.ExitCode -eq 0 -and ($same.Output -match 'загружать нечего')) 'старый снимок с той же правкой формы остановил импорт'
             $files[$links] = $files[$links].Replace('<Form>First</Form><Form>Second</Form>','<Form>Second</Form><Form>First</Form>')
             $files[$details] = $files[$details].Replace($eventA + $eventAfter, $eventAfter + $eventA)
             [IO.File]::WriteAllText($cacheForm, $epfDump.Replace('>0<','>12<'), $utf8Bom)
+            [IO.File]::WriteAllText($cacheModule, ($epfModuleText -creplace 'Print','Preview'), $utf8)
+            [IO.File]::WriteAllText($cacheSchema, $epfSchemaDump.Replace('>Text<','>Other text<'), $utf8Bom)
             $unchanged = $files[$criterion]
             $files[$criterion] = $unchanged.Replace('>B<','>C<')
             $files[$single] = $files[$single].Replace('>A<','>C<')
             $files[$form] = $files[$form].Replace('<Attributes/>','<Attributes><Attribute name="Item"/></Attributes>')
             $offer = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{dumps=$dumps} -Com $com -Answers @(
                 @{Kind='confirm'; Header='веткой temp/'; Yes=$false})
-            Check ($offer.ExitCode -eq 0 -and ($offer.Output -match 'изменено 5, новых 0, удалено 0') -and ($offer.Output -match 'processings/Печать: изменено 1')) 'выгрузка должна предложить пять правок расширения и форму обработки'
+            Check ($offer.ExitCode -eq 0 -and ($offer.Output -match 'изменено 5, новых 0, удалено 0') -and ($offer.Output -match 'processings/Печать: изменено 3')) 'выгрузка должна предложить пять правок расширения и три правки обработки'
             $changed = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
             $pending = (Read-GitStateFile $sb).pendingCommit
             Check ($changed.ExitCode -eq 0 -and $pending -and $pending -ne $head) 'реальные изменения не попали в PR'
