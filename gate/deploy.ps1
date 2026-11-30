@@ -4287,9 +4287,13 @@ function Remove-GitXmlDumpNode {
     $null = $parent.RemoveChild($Node)
 }
 
-function Get-GitDumpComparisonXml {
+function Get-GitDumpComparisonText {
     # Меняем только служебные узлы выгрузки. Пробелы в значениях, комментарии, порядок команд и реквизитов сохраняются.
     param([byte[]]$Bytes, [string]$Kind, [bool]$FromDump)
+    if ($Kind -eq 'bsl') {
+        # Однобайтовое отображение сохраняет все байты, кроме CRLF, включая BOM и пробелы.
+        return [Text.Encoding]::GetEncoding(28591).GetString($Bytes).Replace("`r`n", "`n")
+    }
     $xml = New-Object System.Xml.XmlDocument
     $xml.PreserveWhitespace = $true
     $xml.XmlResolver = $null
@@ -4303,7 +4307,25 @@ function Get-GitDumpComparisonXml {
     $ns.AddNamespace('m', 'http://v8.1c.ru/8.3/MDClasses')
     $ns.AddNamespace('v', 'http://v8.1c.ru/8.1/data/core')
     $ns.AddNamespace('r', 'http://v8.1c.ru/8.3/xcf/readable')
-    if ($Kind -eq 'criterion') {
+    if ($Kind -eq 'schema') {
+        $ns.AddNamespace('dcs', 'http://v8.1c.ru/8.1/data-composition-system/schema')
+        $ns.AddNamespace('dcsset', 'http://v8.1c.ru/8.1/data-composition-system/settings')
+        if (-not $xml.SelectSingleNode('/dcs:DataCompositionSchema', $ns)) { return $null }
+        # Конфигуратор дописывает пространства имён оформления даже в вариантах, которые их не используют.
+        $styleNamespaces = @{
+            style = 'http://v8.1c.ru/8.1/data/ui/style'
+            sys = 'http://v8.1c.ru/8.1/data/ui/fonts/system'
+            web = 'http://v8.1c.ru/8.1/data/ui/colors/web'
+            win = 'http://v8.1c.ru/8.1/data/ui/colors/windows'
+        }
+        foreach ($settings in $xml.SelectNodes('/dcs:DataCompositionSchema/dcs:settingsVariant/dcsset:settings', $ns)) {
+            foreach ($attr in @($settings.Attributes)) {
+                if ($attr.Prefix -cne 'xmlns' -or $styleNamespaces[$attr.LocalName] -cne $attr.Value) { continue }
+                if (-not $settings.OuterXml.Contains($attr.LocalName + ':')) { $null = $settings.RemoveAttributeNode($attr) }
+            }
+        }
+    }
+    elseif ($Kind -eq 'criterion') {
         $nodes = $xml.SelectNodes('/m:MetaDataObject/m:FilterCriterion/m:Properties/m:Type/v:Type', $ns)
         if ($nodes.Count -eq 0) { return $null }
         $names = New-Object 'System.Collections.Generic.List[string]'
@@ -4383,6 +4405,16 @@ function Get-GitDumpComparisonXml {
             }
         }
     }
+    if ($Kind -in @('form', 'schema')) {
+        # Убираем отступы только между узлами. Текст, CDATA и xml:space="preserve" сохраняются.
+        foreach ($element in $xml.SelectNodes('//*[* and not(text()[normalize-space()])]')) {
+            $children = @($element.ChildNodes)
+            if ($children.Where({ $_.NodeType -in @('Text', 'CDATA') }, 'First').Count) { continue }
+            foreach ($child in $children) {
+                if ($child.NodeType -eq 'Whitespace') { $null = $element.RemoveChild($child) }
+            }
+        }
+    }
     return $xml.OuterXml
 }
 
@@ -4413,9 +4445,11 @@ function Get-GitComparisonManifest {
     return $xml.OuterXml
 }
 
-function Get-GitDumpXmlKind {
+function Get-GitDumpComparisonKind {
     param([string]$Path, [hashtable]$Local, [hashtable]$Remote)
     if ($Path -match '^(?:extensions|processings)/[^/]+/(?:.+/)?Forms/[^/]+/Ext/Form\.xml$') { return 'form' }
+    if ($Path -match '^(?:extensions|processings)/[^/]+/(?:.+/)?Templates/[^/]+/Ext/Template\.xml$') { return 'schema' }
+    if ($Path -match '^(?:extensions|processings)/.+\.bsl$') { return 'bsl' }
     if ($Path -match '^extensions/[^/]+/FilterCriteria/[^/]+\.xml$') { return 'criterion' }
     if ($Path -match '^extensions/[^/]+/Documents/[^/]+\.xml$') {
         $module = $Path.Substring(0, $Path.Length - 4) + '/Ext/ObjectModule.bsl'
@@ -4425,14 +4459,14 @@ function Get-GitDumpXmlKind {
     return ''
 }
 
-function Test-GitDumpXmlMatch {
+function Test-GitDumpComparisonMatch {
     param($Setup, [byte[]]$Bytes, [string]$Kind, [string]$SourceSha)
-    $dump = Get-GitDumpComparisonXml $Bytes $Kind $true
-    if (-not $dump) { return $false }
-    $source = Get-GitDumpComparisonXml (Get-GhBlob -Gh $Setup.Gh -Sha $SourceSha) $Kind $false
+    $dump = Get-GitDumpComparisonText $Bytes $Kind $true
+    if ($null -eq $dump) { return $false }
+    $source = Get-GitDumpComparisonText (Get-GhBlob -Gh $Setup.Gh -Sha $SourceSha) $Kind $false
     if ([string]::Equals($dump, $source, [StringComparison]::Ordinal)) { return $true }
     # Когда отметка Extended уже есть в исходнике, сравним документ и с сохранённой отметкой.
-    return ($Kind -eq 'module' -and [string]::Equals((Get-GitDumpComparisonXml $Bytes $Kind $false), $source, [StringComparison]::Ordinal))
+    return ($Kind -eq 'module' -and [string]::Equals((Get-GitDumpComparisonText $Bytes $Kind $false), $source, [StringComparison]::Ordinal))
 }
 
 function Test-GitRoleDumpPair {
@@ -4455,11 +4489,11 @@ function Get-GitDumpComparisonFiles {
             $files[$path] = $LocalShas[$path]
             continue
         }
-        $kind = Get-GitDumpXmlKind $path $Local $Remote
+        $kind = Get-GitDumpComparisonKind $path $Local $Remote
         if (-not $kind) { continue }
         $key = $kind + '/' + $LocalShas[$path] + '/' + $Remote[$path]
         if (-not $Cache.ContainsKey($key)) {
-            $Cache[$key] = Test-GitDumpXmlMatch $Setup ([IO.File]::ReadAllBytes($Local[$path])) $kind $Remote[$path]
+            $Cache[$key] = Test-GitDumpComparisonMatch $Setup ([IO.File]::ReadAllBytes($Local[$path])) $kind $Remote[$path]
         }
         if ($Cache[$key]) { $files[$path] = $LocalShas[$path] }
     }
@@ -4468,7 +4502,7 @@ function Get-GitDumpComparisonFiles {
 
 function Test-GitPublishedVersion {
     param($Setup, [string]$Path, [byte[]]$Bytes, [string]$Blob, [string]$Before, [string]$Known, [string]$Head)
-    if (-not (Test-GitDumpXmlMatch $Setup $Bytes 'version' $Before)) { return $false }
+    if (-not (Test-GitDumpComparisonMatch $Setup $Bytes 'version' $Before)) { return $false }
     try { return (Test-GhPathInRange $Setup.Gh $Known $Head $Path { param($revision) (Get-GhFileAtRevision $Setup.Gh $revision $Path) -eq $Blob }) }
     catch { Write-RunLog ("git: история {0} не подтверждена, сохраняю изменение: {1}" -f $Path, $_.Exception.Message); return $false }
 }
@@ -4591,8 +4625,13 @@ function Test-GitPendingSourceChanges {
             if (Test-GitRoleDumpPair $Setup $path $after[$path] $targetFiles[$path]) { continue }
         }
         if ($path -match '^extensions/[^/]+/Configuration\.xml$' -and (Test-GitPublishedVersion $Setup $path (Get-GhBlob $Setup.Gh $after[$path]) $after[$path] $before[$path] $base $Head)) { continue }
-        $kind = Get-GitDumpXmlKind $path $after $before
-        if ($kind -and (Test-GitDumpXmlMatch $Setup (Get-GhBlob -Gh $Setup.Gh -Sha $after[$path]) $kind $before[$path])) { continue }
+        $kind = Get-GitDumpComparisonKind $path $after $before
+        if ($kind) {
+            $dump = Get-GhBlob -Gh $Setup.Gh -Sha $after[$path]
+            if (Test-GitDumpComparisonMatch $Setup $dump $kind $before[$path]) { continue }
+            if ($null -eq $targetFiles) { $targetFiles = Get-GhFiles $Setup.Gh $Head }
+            if ($targetFiles.ContainsKey($path) -and (Test-GitDumpComparisonMatch $Setup $dump $kind $targetFiles[$path])) { continue }
+        }
         if ($path -cnotmatch '^(processings/[^/]+)/') { return $true }
         $folder = $Matches[1]
         if (-not $publishedFolders.ContainsKey($folder)) {
