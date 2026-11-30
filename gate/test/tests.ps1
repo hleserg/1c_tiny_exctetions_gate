@@ -2163,6 +2163,52 @@ $tests = @(
         }
     },
     @{
+        Name = 'gate-metrics-print-document'
+        Text = 'время печати: новый образец не сравнивается с чужим или старым общим ключом; замедление того же документа остаётся жёлтым'
+        Run = {
+            param($Name)
+            # Контракт производителя: УИД берётся из той же ссылки, которая передаётся БСП для печати.
+            $source = [System.IO.File]::ReadAllText((Join-Path (Split-Path -Parent $ciRoot) 'epf\ВыполнитьПослеОбновления\Ext\ObjectModule.bsl'), $utf8)
+            $printBody = [regex]::Match($source, '(?s)Процедура ПроверитьПечатнуюФорму\(.*?КонецПроцедуры').Value
+            Check ($printBody -match 'ОбъектыПечати\.Добавить\(Ссылка\)') 'ссылка образца не передаётся печати'
+            Check ($printBody -match 'ЗаписатьЗамер\("печать\|"[^;]*Строка\(Ссылка\.УникальныйИдентификатор\(\)\)') 'в ключе замера печати нет УИД напечатанного документа'
+            $commandKey = 'печать|Документ.РеализацияТоваровУслуг|РасходнаяНакладная'
+            $firstKey = $commandKey + '|11111111-0000-0000-0000-000000000001'
+            $secondKey = $commandKey + '|22222222-0000-0000-0000-000000000002'
+            foreach ($sameDocument in @($false, $true)) {
+                $case = 'changed'
+                $nowKey = $secondKey
+                $expectedStatus = 'OK'
+                $expectedCompared = 0
+                if ($sameDocument) { $case = 'same'; $nowKey = $firstKey; $expectedStatus = 'WARN'; $expectedCompared = 1 }
+                $sb = New-Sandbox ($Name + '-' + $case)
+                $statsDir = Join-Path $sb 'stats'
+                New-Item -ItemType Directory -Path $statsDir -Force | Out-Null
+                $history = @($commandKey, $firstKey | ForEach-Object {
+                    $key = $_
+                    1..3 | ForEach-Object { "2026-11-10 10:00:00`terp_temp_test`thistory-$_`tafter`t$key`t100" }
+                })
+                [System.IO.File]::WriteAllLines((Join-Path $statsDir 'metrics.csv'), [string[]]$history, $utf8Bom)
+                $tasks = @(@{ key = 'ПечатныеФормы/Документ|РеализацияТоваровУслуг'; title = 'Печать'; step = 'ПечатныеФормы'
+                    lines = @('[ОК] Печатная форма сформирована'); snapshots = @{ ('время|' + $nowKey) = '900' } })
+                $r = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep' -Fake @{ selfcheck = @(@{ tasks = $tasks }) }
+                Check-Common $r
+                Check-Step $r 'Время ключевых операций' $expectedStatus
+                $step = Get-Step $r 'Время ключевых операций'
+                if ($null -ne $step) {
+                    Check ([string]$step.detail -match ('сравнено с историей ' + $expectedCompared + ',')) ('неверное число сравнений: ' + $step.detail)
+                    if ($sameDocument) { Check ([string]$step.detail -match '900 мс, обычно 100 мс') 'замедление того же документа не показано' }
+                }
+                if ($r.RunDir) {
+                    $actual = [System.IO.File]::ReadAllText((Join-Path $r.RunDir 'selfcheck-after.metrics.txt'), $utf8)
+                    Check ($actual.Contains("900`t" + $nowKey)) 'в файле замеров потерян УИД образца'
+                }
+                $saved = @([System.IO.File]::ReadAllLines((Join-Path $statsDir 'metrics.csv'), $utf8) | Where-Object { $_ -match [regex]::Escape("`t$nowKey`t") })
+                Check ($saved.Count -eq (1 + 3 * [int]$sameDocument)) 'история другого документа приписана текущему'
+            }
+        }
+    },
+    @{
         Name = 'nightly-asis-and-menu'
         Text = 'ночной прогон: run.ps1 «как есть» без вопросов, итог в nightly\last.json, утром он в меню гейта'
         Run = {
