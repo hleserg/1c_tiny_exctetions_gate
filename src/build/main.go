@@ -733,6 +733,38 @@ func buildGate() []entry {
 		if _, err := os.Stat(site); err == nil {
 			files = append(files, entry{"ci/config.site.psd1", windowsBytes(readText(site), true)})
 		}
+		// В поставку попадают только исходники команды переноса из репозитория площадки.
+		migrationRoot := filepath.Join(p, "migration")
+		if _, err := os.Stat(migrationRoot); err == nil {
+			err = filepath.WalkDir(migrationRoot, func(path string, file os.DirEntry, err error) error {
+				if err != nil {
+					return err
+				}
+				if file.IsDir() {
+					if file.Name() == "__pycache__" {
+						return filepath.SkipDir
+					}
+					return nil
+				}
+				ext := filepath.Ext(file.Name())
+				switch ext {
+				case ".ps1", ".py", ".json", ".md", ".xml", ".bsl":
+					if file.Type().IsRegular() {
+						relative, err := filepath.Rel(migrationRoot, path)
+						if err != nil {
+							return err
+						}
+						files = append(files, entry{"ci/site-migration/" + filepath.ToSlash(relative), windowsBytes(readText(path), ext == ".ps1" || ext == ".bsl")})
+					}
+				}
+				return nil
+			})
+			if err != nil {
+				fail("migration: %v", err)
+			}
+		} else if !os.IsNotExist(err) {
+			fail("migration: %v", err)
+		}
 		// Тестовые расширения YAxUnit площадки: tests/yaxunit/<имя> (выгрузка в файлы) -> ci/tests/<имя>. Гейт грузит
 		// их только в тестовую базу (UnitTestExtensions), в рабочую они не уходят.
 		files = append(files, unitTestFiles(filepath.Join(p, "tests", "yaxunit"))...)

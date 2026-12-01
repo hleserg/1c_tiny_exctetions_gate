@@ -4649,6 +4649,7 @@ if ($PSCmdlet.ParameterSetName -eq 'Run' -and $menuKeys.Count -eq 0 -and (Test-U
         @('kit', 'Тестовая база', '1'), @('asis', 'Тестовая база', '2'), @('resume', 'Тестовая база', '3'),
         @('gitimport', 'Тестовая база', '4'), @('gitexport', 'Тестовая база', '5'), @('delivery', 'Тестовая база', 's'), @('accept', 'Тестовая база', '6'),
         @('runs', 'Тестовая база', '7'), @('tests', 'Тестовая база', '8'), @('templocks', 'Тестовая база', 'q'),
+        @('sitemigration', 'Перенос данных', 'w'),
         @('precheck', 'Рабочая база', '9'), @('applyprep', 'Рабочая база', 'a'), @('prepare', 'Рабочая база', 'b'),
         @('cancelprep', 'Рабочая база', 'c'), @('deploy', 'Рабочая база', 'd'), @('resumedeploy', 'Рабочая база', 'v'), @('rollback', 'Рабочая база', 'e'),
         @('basestate', 'Рабочая база', 'f'), @('prodclose', 'Рабочая база', 't'), @('prodopen', 'Рабочая база', 'u'), @('prodlocks', 'Рабочая база', 'r'),
@@ -4690,6 +4691,10 @@ if ($PSCmdlet.ParameterSetName -eq 'Run' -and $menuKeys.Count -eq 0 -and (Test-U
             $menu.Add((New-MenuItem 'accept' 'Принять новое последнего прогона в эталон' ('{0}, {1}' -f $acceptable.Dir.Name, (Get-RunListText $acceptable.Verdict))))
         }
         $menu.Add((New-MenuItem 'runs' 'Результаты последних прогонов'))
+        $siteMigrationMenu = Join-Path $Root 'site-migration\menu.ps1'
+        if (Test-Path -LiteralPath $siteMigrationMenu -PathType Leaf) {
+            $menu.Add((New-MenuItem 'sitemigration' 'Перенос УТ и бухгалтерии' 'запуск и результаты переноса'))
+        }
         if ($unitTestExtensions.Count -gt 0) { $menu.Add((New-MenuItem 'tests' 'Модульные тесты' ('список, прогон, новый тест, забрать из {0}' -f $script:Base))) }
         $menu.Add((New-MenuItem 'stats' 'Статистика длительностей' 'план и факт'))
         $menu.Add((New-MenuItem 'settings' 'Настройки гейта'))
@@ -4947,6 +4952,11 @@ if ($PSCmdlet.ParameterSetName -eq 'Run' -and $menuKeys.Count -eq 0 -and (Test-U
         }
         if ($choice -eq 'stats') {
             Show-UiPager -Lines @(Get-StatReportLines) -Header 'Статистика длительностей шагов'
+            continue
+        }
+        if ($choice -eq 'sitemigration') {
+            try { & $siteMigrationMenu -GateRoot $Root -GateSettings $cfg }
+            catch { Write-Host ("  Перенос данных: {0}" -f $_.Exception.Message) -ForegroundColor Red }
             continue
         }
         if ($choice -eq 'tests') {

@@ -145,7 +145,7 @@ New-Item -ItemType Directory -Path $Target -Force | Out-Null
 $runtimeSource = Join-Path $source 'runtime'
 if (Test-Path -LiteralPath $runtimeSource) { Install-GatePythonRuntime $runtimeSource (Join-Path $Target 'runtime') }
 # Своё: не затирается никогда. Остальное в папке установки - файлы гейта, их заменяет новая версия.
-$keep = @('runtime', 'config.psd1', 'config.psd1.bak', 'runs', 'baseline', 'stats', 'inbox', 'secrets', 'deploy', 'kit', 'nightly', 'state', 'out', 'tests-runs')
+$keep = @('runtime', 'config.psd1', 'config.psd1.bak', 'runs', 'baseline', 'stats', 'inbox', 'secrets', 'deploy', 'kit', 'nightly', 'state', 'out', 'tests-runs', 'migration-runs')
 # Файлы тестовых расширений (tests\<имя>) из поставки заменяют прежние целиком: удалённый в поставке модуль не должен
 # остаться. Прежняя папка (могла быть забрана из temp и ещё не отправлена) - в tests\.old\<имя>_<время>.
 $kitTests = Join-Path $source 'tests'
