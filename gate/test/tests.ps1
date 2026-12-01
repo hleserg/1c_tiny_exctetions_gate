@@ -765,6 +765,33 @@ function New-FakeGateRelease {
 
 $tests = @(
     @{
+        Name = 'post-update-timeout'
+        Text = 'При тайм-ауте действий гейт завершает клиент и сообщает ошибку без снимка окна'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name @{ ActionsRegister = 'ВыполненныеДействия'; ActionsTimeoutSec = 2 }
+            $source = Join-Path (Split-Path -Parent $ciRoot) 'epf'
+            $toolsSrc = New-Item -ItemType Directory -Path (Join-Path $sb 'tools\src')
+            Copy-Item -LiteralPath (Join-Path $source 'ДействияПослеОбновления.xml'), (Join-Path $source 'ДействияПослеОбновления') -Destination $toolsSrc.FullName -Recurse
+            $actions = New-Item -ItemType Directory -Path (Join-Path $sb 'test-actions')
+            [IO.File]::WriteAllLines((Join-Path $actions.FullName '20000101-01-Тест.bsl'), [string[]]@('// @Действие Тест', '// @Зачем Проверка тайм-аута', '// @Автор Тест', '// @Задача Тест', 'Журнал.Добавить("Тест");'), $utf8Bom)
+
+            $sandboxRun = Join-Path $sb 'run.ps1'
+            $code = [IO.File]::ReadAllText($sandboxRun)
+            $code = $code.Replace('function Save-ProcessWindows {', @'
+function Save-ProcessWindows { throw 'Гейт запросил снимок неотвечающего клиента' }
+function Original-Save-ProcessWindows {
+'@)
+            [IO.File]::WriteAllText($sandboxRun, $code, $utf8Bom)
+
+            $r = Invoke-Script -Sandbox $sb -Arguments '-ActionsDir test-actions -OnNotGreen Keep' -Fake @{ actions = @(@{ noresult = $true }) }
+            $step = Get-Step $r 'Действия после обновления'
+            Check ($null -ne $step -and $step.Status -eq 'FAIL') ('нет ошибки шага после тайм-аута: ' + ($r.Output -join ' '))
+            if ($null -eq $step) { return }
+            Check ($step.Detail -match 'actions\.txt') 'не указано, что обработка открылась и не записала итог'
+        }
+    },
+    @{
         Name = 'operator-history-and-ci'
         Text = 'Чтение истории без вердикта и ожидание CI без ложного процента'
         Run = {

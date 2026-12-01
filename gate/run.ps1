@@ -5530,18 +5530,17 @@ function Invoke-GateActionsStep {
     if (-not $appeared -and (Test-Path -LiteralPath $outFile)) { $appeared = $true }
     $seconds = [int]$watch.Elapsed.TotalSeconds
     if (-not $appeared) {
-        $windows = @()
         $exitedBeforeStop = $process.HasExited
         if (-not $exitedBeforeStop) {
-            $windows = @(Save-ProcessWindows -ProcessId $process.Id -FilePrefix (Join-Path $RunDir 'actions\client'))
-            try { Stop-Process -Id $process.Id -Force -ErrorAction Stop } catch { }
+            # PrintWindow ждёт ответа окна. Снимок зависшего клиента мог остановить обработку тайм-аута.
+            try { Stop-Process -Id $process.Id -Force -ErrorAction Stop }
+            catch { Write-RunLog ('Не удалось остановить клиент действий (PID {0}): {1}' -f $process.Id, $_.Exception.Message) }
         }
         $stage = 'нет отметки об открытии обработки. Проверь вход в базу и запуск обработки по журналу регистрации 1С'
         if (Test-Path -LiteralPath ($outFile + '.started')) {
             $stage = 'обработка открылась, но не записала actions.txt. Действия могли выполниться частично. Перед повтором сверь идентификаторы из actions\params.txt с регистром выполненных действий'
         }
         if ($exitedBeforeStop) { $stage += ('. Клиент закрылся с кодом {0}' -f $process.ExitCode) }
-        if ($windows.Count -gt 0) { $stage += ('. Окна клиента: ' + ($windows -join ' | ')) }
         Add-StatFact -Title $stepName -Seconds $watch.Elapsed.TotalSeconds -Status 'FAIL'
         Add-StepResult -Name $stepName -Status 'FAIL' -Detail ('за {0} с итога нет: {1}' -f $seconds, $stage) -Log $paramsFile -Seconds $seconds
         return
