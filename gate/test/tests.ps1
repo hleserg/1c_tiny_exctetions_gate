@@ -6521,7 +6521,8 @@ $card.use = 'Отключена'
             [IO.File]::WriteAllText($first, (ConvertTo-Json -InputObject $page -Depth 5), $utf8)
             [IO.File]::WriteAllText($second, (ConvertTo-Json -InputObject @($middle,$old,$early) -Depth 5), $utf8)
             $run = Join-Path $sb 'run.ps1'
-            [IO.File]::WriteAllText($run, ([IO.File]::ReadAllText($run).Replace('Версия 00000000.000000.', 'Версия 20000101.000000.')), $utf8Bom)
+            $versionLine = [regex]'Версия [0-9]{8}\.[0-9]{6}\.'
+            [IO.File]::WriteAllText($run, $versionLine.Replace([IO.File]::ReadAllText($run), 'Версия 20000101.000000.', 1), $utf8Bom)
             $result = Invoke-Script -Sandbox $sb -Answers @(
                 @{ Kind = 'one'; Header = 'Гейт расширений'; Item = '^Обновить гейт из GitHub' },
                 @{ Kind = 'one'; Header = 'Обновление гейта из'; Item = '^20000104' },
