@@ -1334,6 +1334,44 @@ function Original-Save-ProcessWindows {
         }
     },
     @{
+        Name = 'gate-epf-action-sessions'
+        Text = 'При записи обработки с действиями оператор может закрыть тестовую базу и завершить её сеансы. Для одной обработки вопрос пропускается.'
+        Run = {
+            param($Name)
+            $config = $deployConfig.Clone()
+            $config.ActionsRegister = 'ВыполненныеДействия'
+            $sb = New-Sandbox $Name $config
+            $file = Add-InboxFile $sb 'Печать.epf'
+            $runScript = Join-Path $sb 'run.ps1'
+            $code = [IO.File]::ReadAllText($runScript).Replace('function Connect-TestBaseAgent {',
+                ('. "$PSScriptRoot\test\fakecom.ps1"' + [Environment]::NewLine + 'function Connect-TestBaseAgent {'))
+            $code = $code.Replace('$link.Connector = New-Object -ComObject V83.COMConnector',
+                '$link.Connector = New-FakeComConnector $env:CI_FAKE_COM')
+            [IO.File]::WriteAllText($runScript, $code, $utf8Bom)
+            $com = New-ComState -Sessions @(
+                @{ id = 4; base = 'erp_temp_test'; app = '1CV8C'; user = 'Тест'; host = 'pc1' },
+                @{ id = 5; base = 'erp_base'; app = '1CV8C'; user = 'Тест'; host = 'pc2' })
+            $argsKit = '-Kit "{0}" -OnNotGreen Keep' -f $file
+            $plain = Invoke-Script -Sandbox $sb -Arguments $argsKit -Com $com
+            Check-Common $plain
+            Check (@($plain.Output | Where-Object { $_ -match 'комплекту из одних обработок они не мешают' }).Count -gt 0) 'гейт не увидел сеанс тестовой базы'
+            Check (@($plain.ComState.sessions).Count -eq 2) 'обычная обработка завершила сеансы'
+            $null = Add-InboxFile $sb 'Печать.epf'
+            $actions = New-Item -ItemType Directory -Path (Join-Path $sb 'actions')
+            [IO.File]::WriteAllLines((Join-Path $actions.FullName '20000101-01-Тест.bsl'), [string[]]@('// @Действие Тест', '// @Зачем Проверка сеансов', '// @Автор Тест', '// @Задача Тест', 'Журнал.Добавить("Тест");'), $utf8Bom)
+            $source = Join-Path (Split-Path -Parent $ciRoot) 'epf'
+            $template = New-Item -ItemType Directory -Path (Join-Path $sb 'tools\src')
+            Copy-Item -LiteralPath (Join-Path $source 'ДействияПослеОбновления.xml'), (Join-Path $source 'ДействияПослеОбновления') -Destination $template.FullName -Recurse
+            $mixed = Invoke-Script -Sandbox $sb -Arguments ($argsKit + ' -ActionsDir actions') -Com $com -Answers @(
+                @{ Kind = 'one'; Header = 'есть сеансы'; Item = '^Поставить блокировку' })
+            Check-Common $mixed
+            Check (@($mixed.ComState.sessions).Count -eq 1 -and $mixed.ComState.sessions[0].id -eq 5) 'после выбора должны остаться только сеансы другой базы'
+            Check (@($mixed.ComLog | Where-Object { $_ -match 'UpdateInfoBase erp_temp_test .*sessionsDenied=1' }).Count -gt 0) 'запрет входа не установлен'
+            Check (-not $mixed.ComState.bases.erp_temp_test.sessionsDenied) 'свой запрет входа не снят'
+            Check-Step $mixed 'Действия после обновления' 'OK'
+        }
+    },
+    @{
         Name = 'gate-epf-form-error-unregister'
         Text = 'новая обработка, форма не создаётся: красный, откат снимает её из справочника по имени и ссылке'
         Run = {
