@@ -111,3 +111,39 @@ func TestEmergencyStopKey(t *testing.T) {
 		})
 	}
 }
+
+func TestEngineCommandDropsPSModulePath(t *testing.T) {
+	filtered := envWithoutPSModulePath([]string{
+		"PATH=C:\\Windows\\System32",
+		"PSModulePath=C:\\Program Files\\PowerShell\\7\\Modules",
+		"psmodulepath=C:\\Users\\user\\Documents\\PowerShell\\Modules",
+		"CI_KEEP=yes",
+	})
+	if len(filtered) != 2 || filtered[0] != "PATH=C:\\Windows\\System32" || filtered[1] != "CI_KEEP=yes" {
+		t.Fatalf("неверная фильтрация окружения: %v", filtered)
+	}
+
+	t.Setenv("CI_ENGINE", "")
+	t.Setenv("PSModulePath", `C:\Program Files\PowerShell\7\Modules;C:\Windows\system32\WindowsPowerShell\v1.0\Modules`)
+	t.Setenv("CI_TEST_MARKER", "present")
+	cmd := engineCommand(t.TempDir(), "run.ps1", nil, t.TempDir())
+	if len(cmd.Env) == 0 {
+		t.Fatal("engineCommand должен явно передавать очищенное окружение в powershell.exe")
+	}
+	sawMarker := false
+	for _, entry := range cmd.Env {
+		key, val, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		if strings.EqualFold(key, "PSModulePath") {
+			t.Fatalf("в окружении powershell.exe остался PSModulePath: %s", entry)
+		}
+		if key == "CI_TEST_MARKER" && val == "present" {
+			sawMarker = true
+		}
+	}
+	if !sawMarker {
+		t.Fatal("при очистке PSModulePath потеряны остальные переменные окружения")
+	}
+}

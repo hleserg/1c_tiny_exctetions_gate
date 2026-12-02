@@ -88,6 +88,21 @@ type engine struct {
 	script  string
 }
 
+// envWithoutPSModulePath убирает PSModulePath перед запуском powershell.exe: PowerShell 7 (pwsh)
+// передаёт дочерним процессам путь к своим модулям в начале PSModulePath, из-за чего в Windows PowerShell 5.1
+// ломается загрузка Microsoft.PowerShell.Utility (включая Import-PowerShellDataFile). Без этой переменной
+// Windows PowerShell 5.1 сам собирает штатный PSModulePath из реестра и системного каталога.
+func envWithoutPSModulePath(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, entry := range env {
+		if key, _, ok := strings.Cut(entry, "="); ok && strings.EqualFold(key, "PSModulePath") {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
 // engineCommand - чем запускать движок. Переменная CI_ENGINE (команда через «|») - для проверки ci.exe
 // без 1С: подставляется поддельный движок.
 func engineCommand(baseDir, script string, extra []string, channel string) *exec.Cmd {
@@ -100,7 +115,9 @@ func engineCommand(baseDir, script string, extra []string, channel string) *exec
 	args := []string{"-NoProfile", "-ExecutionPolicy", "Bypass", "-File", filepath.Join(baseDir, script)}
 	args = append(args, extra...)
 	args = append(args, "-UiChannel", channel)
-	return exec.Command("powershell.exe", args...)
+	cmd := exec.Command("powershell.exe", args...)
+	cmd.Env = envWithoutPSModulePath(os.Environ())
+	return cmd
 }
 
 func startEngine(baseDir, script string, extra []string) (*engine, error) {

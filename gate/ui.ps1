@@ -16,6 +16,27 @@
 # сразу открыться заново (после обновления гейта: в папке уже новый ci.exe).
 
 $script:UiOperation = Get-Variable -Name GateOperation -ValueOnly -ErrorAction SilentlyContinue # ** Хлебников С.Ю. 20261124
+if ($PSVersionTable.PSVersion.Major -lt 6 -and $env:PSModulePath) {
+    & {
+        $ps7Docs = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'PowerShell\Modules'
+        $ps7Prog = Join-Path $env:ProgramFiles 'PowerShell\Modules'
+        $cleaned = @(
+            $env:PSModulePath -split ';' | Where-Object {
+                if ([string]::IsNullOrWhiteSpace($_)) { return $false }
+                $dir = $_.TrimEnd('\')
+                if ($dir -ieq $ps7Docs -or $dir -ieq $ps7Prog) { return $false }
+                if ($dir -match '(?i)\\WindowsApps\\Microsoft\.PowerShell_[^\\]+\\Modules$') { return $false }
+                if ($dir -match '(?i)\\Program Files(?: \(x86\))?\\PowerShell\\\d+\\Modules$') { return $false }
+                $parent = Split-Path -Parent $dir
+                if ($parent -and (Test-Path -LiteralPath (Join-Path $parent 'pwsh.exe'))) { return $false }
+                return $true
+            }
+        )
+        $winPsModules = Join-Path $PSHOME 'Modules'
+        if ($cleaned -notcontains $winPsModules) { $cleaned += $winPsModules }
+        $env:PSModulePath = ($cleaned -join ';')
+    }
+}
 $script:UiChannelDir = ''
 $script:UiParentStopState = Get-Variable UiStopState -ValueOnly -ErrorAction SilentlyContinue
 $script:UiStopState = [pscustomobject]@{

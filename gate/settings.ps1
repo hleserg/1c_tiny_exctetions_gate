@@ -443,10 +443,38 @@ if ($added.Count -gt 0) {
 }
 
 $groups = @($catalog | ForEach-Object { $_[0] } | Select-Object -Unique)
+$siteMigrationMenu = Join-Path $Root 'site-migration\menu.ps1'
+$hasSiteMigration = Test-Path -LiteralPath $siteMigrationMenu -PathType Leaf
 while ($true) {
-    $groupIndex = Select-UiOne -Header ("Настройки: {0}" -f $configPath) -Items (@($groups) + @('Демонстрация экрана проверки входа', 'Готово')) `
-        -Hints (@($groups | ForEach-Object { '' }) + @('Откроется клиент тестовой базы. Результат демонстрационный.', ''))
-    if ($groupIndex -eq $groups.Count) { Show-Canary; continue }
+    $menuItems = @($groups)
+    $menuHints = @($groups | ForEach-Object { '' })
+    $migrationIndex = -1
+    if ($hasSiteMigration) {
+        $migrationIndex = $menuItems.Count
+        $menuItems += 'Перенос УТ и бухгалтерии (настройки баз)'
+        $menuHints += 'Приёмник ERP, источники УТ и бухгалтерии, бэкап и учётные данные.'
+    }
+    $canaryIndex = $menuItems.Count
+    $menuItems += 'Демонстрация экрана проверки входа'
+    $menuHints += 'Откроется клиент тестовой базы. Результат демонстрационный.'
+    $menuItems += 'Готово'
+    $menuHints += ''
+    $groupIndex = Select-UiOne -Header ("Настройки: {0}" -f $configPath) -Items $menuItems -Hints $menuHints
+    if ($groupIndex -eq $canaryIndex) { Show-Canary; continue }
+    if ($hasSiteMigration -and $groupIndex -eq $migrationIndex) {
+        $mergedCfg = Read-SettingsConfig
+        foreach ($siteKey in @($siteConfig.Keys)) {
+            $ownEmpty = $false
+            if ($mergedCfg.ContainsKey($siteKey)) {
+                $own = $mergedCfg[$siteKey]
+                $ownEmpty = ($null -eq $own) -or (($own -is [array]) -and @($own).Count -eq 0) -or (($own -is [string]) -and $own -eq '')
+            }
+            if (-not $mergedCfg.ContainsKey($siteKey) -or $ownEmpty) { $mergedCfg[$siteKey] = $siteConfig[$siteKey] }
+        }
+        try { & $siteMigrationMenu -GateRoot $Root -GateSettings $mergedCfg -SettingsOnly }
+        catch { Write-Host ("  Перенос данных: {0}" -f $_.Exception.Message) -ForegroundColor Red }
+        continue
+    }
     if ($groupIndex -lt 0 -or $groupIndex -ge $groups.Count) { break }
     $group = $groups[$groupIndex]
     while ($true) {
