@@ -1558,6 +1558,104 @@ function New-ActionsKit {
             Check ($frmMod -match 'РежимПараллельности = "Чтение" Или РежимПараллельности = "Метаданные"') 'ЗаданиеМожноРазделить не учитывает Чтение и Метаданные'
             Check ($frmMod -match 'ЧастьНРег = "regepfbatch"' -and $frmMod -match 'СтрНачинаетсяС\(ЧастьНРег, "manifest="\)') 'форма не разбирает regepfbatch / manifest='
         }
-    }
+    },
     # ** Хлебников С.Ю. 20261202 конец
+    @{
+        Name = 'deploy-contract-actions-with-sessions'
+        Text = 'выбор «Продолжить так» при сеансах в рабочей позволяет выполнить проверенные действия (отдельно, с расширениями и при -Resume) без ожидания и блокировки входа; выбор «Поставить блокировку» сохраняет прежний путь'
+        Run = {
+            param($Name)
+            $config = $deployConfig.Clone()
+            $config['ActionsRegister'] = 'ВыполненныеДействия'
+            $config['HistoryRegister'] = 'ЖурналОбновлений'
+            $sb = New-Sandbox $Name -Config $config
+            $runDir = Join-Path $sb 'runs\20261117-090000'
+            $actionDir = Join-Path $runDir 'actions'
+            New-Item -ItemType Directory -Path $actionDir -Force | Out-Null
+            $epf = Join-Path $actionDir 'ДействияПослеОбновления.epf'
+            [System.IO.File]::WriteAllBytes($epf, [byte[]]@(65, 66))
+            $ids = @('20261117-01-Первое')
+            $proof = @{ ids = $ids; sha256 = (Get-FileHash -LiteralPath $epf).Hash; commit = ''; branch = ''
+                done = $config.ActionsRegister; history = $config.HistoryRegister
+                dependencies = @{ '20261117-01-Первое' = @() } }
+            $snapshot = @{ ok = $true; extensions = @{ 'Адаптация' = @{ hash = 'h2'; version = '1.0.0.h2' }; 'Доработки' = @{ hash = 'hd'; version = '1.0.0.1' } }; processings = @{} }
+            $verdict = @{ baseKey = 'erp_temp_test'; verdict = 'GREEN'; kit = ''; kitDecision = 'kept'; kitSource = ''; steps = @(); gateVersion = 'test'
+                checkedState = $snapshot; requestedActionIds = $ids; verifiedActions = $proof; kitProcessings = @() }
+            [System.IO.File]::WriteAllText((Join-Path $runDir 'verdict.json'), (ConvertTo-Json -InputObject $verdict -Depth 6), $utf8)
+
+            $sessions = @(
+                @{ id = 5; base = 'erp_base'; app = '1CV8C'; user = 'Пользователь'; host = 'pc1' },
+                @{ id = 6; base = 'erp_temp_test'; app = '1CV8C'; user = 'Тест'; host = 'pc2' })
+
+            # 1) Только проверенные действия при живых сеансах: выбор «Продолжить так» не ждёт выхода и не ставит блокировку входа.
+            $com1 = New-ComState -TempHash 'h2' -ProdHash 'h2' -Sessions $sessions
+            $r1 = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Com $com1 -Answers @(
+                @{ Kind = 'one'; Header = 'Обновление erp_base'; Item = '^Выполнить только проверенные действия' },
+                $deployNameAnswer,
+                @{ Kind = 'one'; Header = 'В erp_base есть сеансы'; Item = '^Продолжить так.*без блокировки входа; действия могут упереться' })
+            Check-DeployCommon $r1
+            Check ($r1.ExitCode -eq 0) ("только действия с сеансами: код возврата {0}, ждали 0" -f $r1.ExitCode)
+            Check ((Get-Calls $r1 @('actions;in=')).Count -eq 1) 'только действия с сеансами: исполнитель действий не запущен'
+            Check (@($r1.Output | Where-Object { $_ -match 'Жду завершения сеансов' }).Count -eq 0) 'после «Продолжить так» скрипт ждал завершения сеансов'
+            Check (@($r1.ComLog | Where-Object { $_ -match 'TerminateSession' }).Count -eq 0) 'после «Продолжить так» завершались сеансы'
+            Check (@($r1.ComLog | Where-Object { $_ -match 'UpdateInfoBase erp_base .*sessionsDenied=1' }).Count -eq 0) 'после «Продолжить так» ставилась блокировка входа'
+            Check (@($r1.ComState.sessions | Where-Object { $_.id -eq 5 }).Count -eq 1) 'сеанс рабочей не сохранился после «Продолжить так»'
+            Check ((Get-Calls $r1 @('ENTERPRISE', 'canary-plain')).Count -eq 0) 'без блокировки входа не должен запускаться вход без кода разрешения'
+            $rec1 = Get-DeployRecord $sb
+            Check ($null -ne $rec1 -and $rec1.outcome -eq 'updated') 'итог выполнения действий с сеансами не updated'
+
+            # 2) Обновление расширения вместе с действиями при живых сеансах: выбор «Продолжить так» обновляет расширение и выполняет действия.
+            Reset-FakeState $sb
+            $com2 = New-ComState -TempHash 'h2' -ProdHash 'h1' -Sessions $sessions
+            $r2 = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Com $com2 -Answers @(
+                @{ Kind = 'one'; Header = 'Обновление erp_base'; Item = '^Обновить выбранные' },
+                @{ Kind = 'many'; Header = 'необновлённые расширения'; Indexes = @(0) },
+                $deployNameAnswer,
+                @{ Kind = 'one'; Header = 'В erp_base есть сеансы'; Item = '^Продолжить так.*обновление БД может упереться в монопольную блокировку, а действия' })
+            $r2Com = @($r2.ComLog | Select-Object -Skip @($r1.ComLog).Count)
+            Check-DeployCommon $r2
+            Check ($r2.ExitCode -eq 0) ("расширение+действия с сеансами: код возврата {0}, ждали 0" -f $r2.ExitCode)
+            Check ((Get-Calls $r2 @('/UpdateDBCfg', '-Extension Адаптация', 'fake\erp_base')).Count -eq 1) 'расширение не обновлено при продолжении с сеансами'
+            Check ((Get-Calls $r2 @('actions;in=')).Count -eq 1) 'действия после обновления расширения с сеансами не запущены'
+            Check (@($r2.Output | Where-Object { $_ -match 'Жду завершения сеансов' }).Count -eq 0) 'расширение+действия: после «Продолжить так» ждал сеансы'
+            Check (@($r2Com | Where-Object { $_ -match 'TerminateSession|sessionsDenied=1' }).Count -eq 0) 'расширение+действия: ставилась блокировка или завершались сеансы'
+
+            # 3) Продолжение (-Resume) после actionsFailed при живых сеансах: выбор «Продолжить так» завершает действия и проверки.
+            Reset-FakeState $sb
+            $failedCom = New-ComState -TempHash 'h2' -ProdHash 'h1'
+            $failRun = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Com $failedCom -Fake @{ actions = @(@{ fail = $ids[0] }) } -Answers @(
+                @{ Kind = 'one'; Header = 'Обновление erp_base'; Item = '^Обновить выбранные' },
+                @{ Kind = 'many'; Header = 'необновлённые расширения'; Indexes = @(0) },
+                $deployNameAnswer)
+            Check ($failRun.ExitCode -ne 0 -and (Get-DeployRecord $sb).outcome -eq 'actionsFailed') 'подготовка actionsFailed для -Resume не сработала'
+            Reset-FakeState $sb
+            $com3 = New-ComState -TempHash 'h2' -ProdHash 'h2' -Sessions $sessions
+            $r3 = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-Resume' -Com $com3 -Answers @(
+                $deployNameAnswer,
+                @{ Kind = 'one'; Header = 'В erp_base есть сеансы'; Item = '^Продолжить так' })
+            $r3Com = @($r3.ComLog | Select-Object -Skip @($failRun.ComLog).Count)
+            Check-DeployCommon $r3
+            Check ($r3.ExitCode -eq 0) ("-Resume с сеансами: код возврата {0}, ждали 0" -f $r3.ExitCode)
+            Check ((Get-Calls $r3 @('actions;in=')).Count -eq 1) '-Resume с сеансами: исполнитель действий не запущен'
+            Check ((Get-Calls $r3 @('/CheckCanApplyConfigurationExtensions')).Count -eq 1) '-Resume с сеансами: проверки исходного выпуска пропущены'
+            Check (@($r3.Output | Where-Object { $_ -match 'Жду завершения сеансов' }).Count -eq 0) '-Resume: после «Продолжить так» ждал сеансы'
+            Check (@($r3Com | Where-Object { $_ -match 'TerminateSession|sessionsDenied=1' }).Count -eq 0) '-Resume: ставилась блокировка или завершались сеансы'
+
+            # 4) Контроль: при выборе «Поставить блокировку» прежний путь сохраняется (блокировка входа, завершение сеанса рабочей, снятие в конце).
+            Reset-FakeState $sb
+            $com4 = New-ComState -TempHash 'h2' -ProdHash 'h2' -Sessions $sessions
+            $r4 = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Com $com4 -Answers @(
+                @{ Kind = 'one'; Header = 'Обновление erp_base'; Item = '^Выполнить только проверенные действия' },
+                $deployNameAnswer,
+                @{ Kind = 'one'; Header = 'В erp_base есть сеансы'; Item = '^Поставить блокировку' })
+            $r4Com = @($r4.ComLog | Select-Object -Skip @($r3.ComLog).Count)
+            Check-DeployCommon $r4
+            Check ($r4.ExitCode -eq 0) ("контроль с блокировкой: код возврата {0}, ждали 0" -f $r4.ExitCode)
+            Check ((Get-Calls $r4 @('actions;in=')).Count -eq 1) 'контроль: исполнитель действий не запущен'
+            Check (@($r4Com | Where-Object { $_ -match 'TerminateSession 5$' }).Count -eq 1) 'контроль: сеанс рабочей не завершён'
+            Check (@($r4Com | Where-Object { $_ -match 'TerminateSession 6$' }).Count -eq 0) 'контроль: завершён сеанс тестовой базы'
+            Check (@($r4Com | Where-Object { $_ -match 'UpdateInfoBase erp_base .*sessionsDenied=1' }).Count -gt 0) 'контроль: блокировка начала сеансов не ставилась'
+            Check ((Get-Calls $r4 @('ENTERPRISE', 'canary-plain')).Count -eq 1) 'контроль: после снятия блокировки входа не проверен вход без кода разрешения'
+        }
+    }
 )

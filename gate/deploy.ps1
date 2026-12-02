@@ -1190,6 +1190,7 @@ function Get-DeployWindowEnd {
 # ** Хлебников С.Ю. 20261120 конец
 $script:WarnLink = $null
 $script:AwaitProdSessions = $false
+$script:ContinueWithProdSessions = $false
 $sessionLockHours = [int](Get-Setting $cfg 'SessionLockHours' 2)
 if ($sessionLockHours -lt 1) { $sessionLockHours = 1 }
 # Предупреждение пользователей рабочей перед обновлением: за сколько минут до начала блокировки сеансов.
@@ -1471,6 +1472,7 @@ function Get-ComConnectionLine {
 }
 
 function Assert-ProdActionLock {
+    if ($script:ContinueWithProdSessions) { return }
     if ($null -eq $prepTarget) { throw 'для действий нужен доступ к свойствам рабочей базы' }
     try {
         $live = (Get-BaseInfo $prepLink $script:ProdBase $script:ProdUser $script:ProdPassword).InfoBase
@@ -7792,7 +7794,7 @@ if (-not $Prepare) {
 }
 # ** Хлебников С.Ю. 20261120 конец
 
-# Только обновлению расширений нужен монопольный доступ. Свои изменения возвращаем через finally.
+# Подготовка рабочей базы (запрет регламентных заданий, проверка конфигураторов и сеансов). Свои изменения возвращаем через finally.
 $needExclusive = (($selected.Count -gt 0 -or $null -ne $prodActions -or $resumeChecks) -and -not $Prepare)
 if ($needExclusive) { $script:ProdLockState = New-GateLockState }
 try {
@@ -7966,9 +7968,19 @@ if ($needExclusive) {
             Write-UiFold -Title ("Сеансы в {0}: {1}" -f $script:ProdBase, $others.Count) -Summary $kindSummary -Lines $sessionTexts -Style 'warn' -ConsoleLimit 5
         }
         $script:LastSessionCount = $others.Count
+        $continueLabel = 'Продолжить так (обновление БД может упереться в монопольную блокировку)'
+        if ($selected.Count -gt 0 -and $null -ne $prodActions) {
+            $continueLabel = 'Продолжить так (обновление БД может упереться в монопольную блокировку, а действия — в блокировки данных)'
+        }
+        elseif ($selected.Count -eq 0 -and $null -ne $prodActions) {
+            $continueLabel = 'Продолжить так (без блокировки входа; действия могут упереться в блокировки данных)'
+        }
+        elseif ($selected.Count -eq 0 -and $resumeChecks) {
+            $continueLabel = 'Продолжить так (без блокировки входа; проверки пойдут при работающих пользователях)'
+        }
         $sessionKeys = @('1', '2', '3')
         $sessionLabels = @(
-            'Продолжить так (обновление БД может упереться в монопольную блокировку)',
+            $continueLabel,
             'Выйти',
             ("Поставить блокировку начала сеансов на {0} ч, завершить сеансы и продолжить" -f $sessionLockHours))
         $sessionDefault = ''
@@ -8003,7 +8015,11 @@ if ($needExclusive) {
             }
             else { Set-ProdSessionLock $prepTarget -Warn }
         }
-        if ($answer -eq '1') { Write-Line '  продолжаю с сеансами в базе' }
+        if ($answer -eq '1') {
+            $script:ContinueWithProdSessions = $true
+            $script:DeploySessionsReport = 'не ставилась (продолжено с сеансами)'
+            Write-Line '  продолжаю с сеансами в базе'
+        }
     }
 }
 else {
@@ -8190,7 +8206,7 @@ if ($Prepare -and -not $failed) {
 }
 # Дальше рабочая меняется: при предупреждении пользователей - дождаться закрытия базы.
 if (-not $failed -and $null -ne $script:WarnLockAt) { Wait-ProdWarnLock }
-if (-not $failed -and ($script:AwaitProdSessions -or $null -ne $prodActions -or $resumeChecks)) {
+if (-not $failed -and -not $script:ContinueWithProdSessions -and ($script:AwaitProdSessions -or $null -ne $prodActions -or $resumeChecks)) {
     $address = Get-ProdSessionAddress $prepLink
     Wait-DeploySessions $prepLink $script:ProdBase $address
     if ($null -ne $prodActions -or $null -ne $prepTarget) { Assert-ProdActionLock }
@@ -8552,7 +8568,8 @@ if ($outcome -eq 'updated' -and $null -ne $prodActions) {
             if ($problems.Count) { throw ($problems -join [Environment]::NewLine) }
         }
         if ($resumeChecksOnly) {
-            Add-Light 'OK' 'Действия после обновления' 'Ранее закончены. Записи регистра подтверждены под блокировкой.'
+            $resumeActionsText = if ($script:ContinueWithProdSessions) { 'Ранее закончены. Записи регистра подтверждены без блокировки входа.' } else { 'Ранее закончены. Записи регистра подтверждены под блокировкой.' }
+            Add-Light 'OK' 'Действия после обновления' $resumeActionsText
         } else {
             $paramsFile = Join-Path $workActions 'params.txt'
             $outFile = Join-Path $workActions 'result.txt'
