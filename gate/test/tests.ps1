@@ -11,6 +11,8 @@
          ... -Only epf      только тесты, в имени которых есть «epf»
          ... -Keep          не удалять песочницы (для разбора)
          ... -Extra <файл>  добавить тесты площадки (приватный репозиторий)
+         ... -ShardIndex 1 -ShardCount 8  запустить один шард (для параллельного CI)
+         ... -ListOnly      только вывести имена выбранных тестов
 Итог - в консоли и в test\last-run.txt: его и присылать.
 #>
 param(
@@ -18,16 +20,29 @@ param(
     [switch]$Keep,
     [int]$TimeoutSec = 300,
     # Тесты площадки из приватного репозитория: файл, который возвращает массив тестов в том же виде.
-    [string]$Extra = ''
+    [string]$Extra = '',
+    [int]$ShardIndex = 0,
+    [int]$ShardCount = 1,
+    [switch]$ListOnly
 )
 
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
+if ($ShardCount -lt 1) { throw ("ShardCount должен быть не меньше 1 (получено {0})." -f $ShardCount) }
+if ($ShardCount -gt 1) {
+    if ($ShardIndex -lt 1 -or $ShardIndex -gt $ShardCount) {
+        throw ("ShardIndex должен быть от 1 до {0} (получено {1})." -f $ShardCount, $ShardIndex)
+    }
+}
+elseif ($ShardIndex -ne 0 -and $ShardIndex -ne 1) {
+    throw ("При ShardCount=1 допустим ShardIndex 0 или 1 (получено {0})." -f $ShardIndex)
+}
+
 $here = $PSScriptRoot
 $ciRoot = Split-Path -Parent $here
 $fakeExe = Join-Path $here 'fake1c.exe'
-if (-not (Test-Path -LiteralPath $fakeExe)) { throw "Нет подставной 1С: $fakeExe" }
+if (-not $ListOnly -and -not (Test-Path -LiteralPath $fakeExe)) { throw "Нет подставной 1С: $fakeExe" }
 $workRoot = Join-Path $env:TEMP ('ci-tests\{0}-{1}' -f (Get-Date -Format 'yyyyMMdd_HHmmss'), $PID)
 $utf8Bom = New-Object System.Text.UTF8Encoding($true)
 $utf8 = New-Object System.Text.UTF8Encoding($false)
@@ -6331,7 +6346,23 @@ $tests = @($tests) + @(. (Join-Path $here 'operator-support.tests.ps1'))
 if ($Extra) { $tests = @($tests) + @(. $Extra) }
 
 $selected = @($tests | Where-Object { -not $Only -or $_.Name -like "*$Only*" })
-$report.Add(('Тесты гейта без 1С, {0}, тестов {1}' -f (Get-Date -Format 'dd.MM.yyyy HH:mm'), $selected.Count))
+$totalSelected = $selected.Count
+if ($ShardCount -gt 1) {
+    $sharded = New-Object System.Collections.Generic.List[object]
+    for ($shardPos = 0; $shardPos -lt $selected.Count; $shardPos++) {
+        if (($shardPos % $ShardCount) -eq ($ShardIndex - 1)) {
+            $sharded.Add($selected[$shardPos])
+        }
+    }
+    $selected = $sharded.ToArray()
+}
+if ($ListOnly) {
+    foreach ($item in $selected) { Write-Output $item.Name }
+    exit 0
+}
+$shardNote = ''
+if ($ShardCount -gt 1) { $shardNote = (', шард {0}/{1} из {2}' -f $ShardIndex, $ShardCount, $totalSelected) }
+$report.Add(('Тесты гейта без 1С, {0}, тестов {1}{2}' -f (Get-Date -Format 'dd.MM.yyyy HH:mm'), $selected.Count, $shardNote))
 $report.Add(('Песочницы: {0}' -f $workRoot))
 $report.Add('')
 $passed = 0

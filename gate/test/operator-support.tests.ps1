@@ -150,4 +150,32 @@
             }
         }
     }
+    @{
+        Name = 'operator-support-tests-sharding'
+        Text = 'Шардинг tests.ps1 покрывает 100% тестов без пропусков и дубликатов и отклоняет неверный индекс шарда.'
+        Run = {
+            param($Name)
+            $testsFile = Join-Path $here 'tests.ps1'
+            $all = @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $testsFile -ListOnly)
+            Check ($LASTEXITCODE -eq 0 -and $all.Count -gt 20) ("tests.ps1 -ListOnly не вернул список тестов (код {0}, строк {1})" -f $LASTEXITCODE, $all.Count)
+            $combined = New-Object System.Collections.Generic.List[string]
+            for ($s = 1; $s -le 4; $s++) {
+                $part = @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $testsFile -ListOnly -ShardIndex $s -ShardCount 4)
+                Check ($LASTEXITCODE -eq 0 -and $part.Count -gt 0) ("шард {0}/4 не вернул тесты" -f $s)
+                foreach ($item in $part) { $combined.Add([string]$item) }
+            }
+            $unique = @($combined | Select-Object -Unique)
+            Check ($combined.Count -eq $all.Count -and $unique.Count -eq $all.Count) ("шарды дали {0} ({1} уник.), ждали {2}" -f $combined.Count, $unique.Count, $all.Count)
+            $prevErr = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                $null = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $testsFile -ListOnly -ShardIndex 5 -ShardCount 4 2>&1
+                $badCode = $LASTEXITCODE
+            }
+            finally {
+                $ErrorActionPreference = $prevErr
+            }
+            Check ($badCode -ne 0) 'tests.ps1 принял ShardIndex больше ShardCount'
+        }
+    }
 )
