@@ -461,11 +461,15 @@ function ConvertTo-CheckRecords {
     # Превращает лог проверки в набор записей для сравнения с эталоном.
     # Ошибка компиляции занимает две строки (заголовок и строка кода с меткой <<?>>): склеиваем их в одну запись.
     # Номера строк и версии расширений убираем, иначе известное замечание после любой правки выглядит новым.
-    param([string[]]$Lines)
+    # ** Хлебников С.Ю. 20261202 IgnorePattern исключает замечания тестовых, исключённых и сторонних расширений,
+    # в том числе строки «Неразрешимые ссылки», у которых конфигуратор не повторяет имя расширения.
+    param([string[]]$Lines, [string]$IgnorePattern = '')
     $set = New-Object 'System.Collections.Generic.SortedSet[string]' ([System.StringComparer]::Ordinal)
     $count = 0
     if ($null -ne $Lines) { $count = $Lines.Length }
     $index = 0
+    $currentExtension = ''
+    $metaPrefix = '^(?:Справочник|Документ|Отчет|Обработка|ОбщийМодуль|РегистрСведений|РегистрНакопления|РегистрБухгалтерии|РегистрРасчета|БизнесПроцесс|Задача|ПланВидовХарактеристик|ПланСчетов|ПланВидовРасчета|ПланОбмена|Роль|Подсистема|ОбщаяФорма|ОбщаяКоманда|ПодпискаНаСобытие|РегламентноеЗадание|Перечисление|Константа|ХранилищеНастроек|ЖурналДокументов|КритерийОтбора|ФункциональнаяОпция|ОпределяемыйТип|ОбщийРеквизит|Стиль|ЭлементСтиля|Язык|ВебСервис|HTTPСервис|XDTOПакет|Catalog|Document|Report|DataProcessor|CommonModule|InformationRegister|AccumulationRegister|AccountingRegister|CalculationRegister|BusinessProcess|Task|ChartOfCharacteristicTypes|ChartOfAccounts|ChartOfCalculationTypes|ExchangePlan|Role|Subsystem|CommonForm|CommonCommand|EventSubscription|ScheduledJob|Enum|Constant)\.'
     while ($index -lt $count) {
         $line = $Lines[$index]
         $index++
@@ -473,6 +477,10 @@ function ConvertTo-CheckRecords {
         $record = $line.Trim().Trim([char]0xFEFF)
         if ($record.Length -eq 0) { continue }
         if ($record.StartsWith('{')) {
+            if ($record -match '^\{([^\s\.\{\}]+)\s+') {
+                $extCand = $Matches[1]
+                if (($extCand + '.') -notmatch $metaPrefix) { $currentExtension = $extCand }
+            }
             $record = $record -replace '\(\d+\s*,\s*\d+\)\}', '()}'
             if ($index -lt $count -and $null -ne $Lines[$index] -and $Lines[$index].Contains('<<?>>')) {
                 $record = $record + ' :: ' + $Lines[$index].Trim()
@@ -482,10 +490,26 @@ function ConvertTo-CheckRecords {
         else {
             # "Расширение (1.2.3.4): текст" -> "Расширение: текст"
             $record = $record -replace '^(\S+) \([^)]*\): ', '$1: '
+            if ($record -match '^([^\s\.\:]+):\s+') {
+                $extCand = $Matches[1]
+                if (($extCand + '.') -notmatch $metaPrefix) { $currentExtension = $extCand }
+            }
+            elseif ($record -match '^([^\s\.]+)\s+([^\s]+)') {
+                $extCand = $Matches[1]
+                $objCand = $Matches[2]
+                if (($extCand + '.') -notmatch $metaPrefix -and $objCand -match $metaPrefix) {
+                    $currentExtension = $extCand
+                }
+            }
+        }
+        if ($IgnorePattern) {
+            if ($record -match $IgnorePattern) { continue }
+            if ($record.Contains('Неразрешимые ссылки') -and $currentExtension -and (($currentExtension + ' ') -match $IgnorePattern)) { continue }
         }
         [void]$set.Add($record)
     }
     return @($set)
+    # ** Хлебников С.Ю. 20261202 конец
 }
 
 function Get-RecordKind {
@@ -2276,7 +2300,11 @@ function Set-AcceptedBaseline {
     if (-not (Test-Path -LiteralPath $baselineTarget)) {
         New-Item -ItemType Directory -Path $baselineTarget | Out-Null
     }
-    $logFiles = @(Get-ChildItem -LiteralPath $acceptDir -Filter 'check*.log' -File)
+    # ** Хлебников С.Ю. 20261202 Принимаем только логи проверок конфигуратора; checked-state.log сюда не относится.
+    $logFiles = @(Get-ChildItem -LiteralPath $acceptDir -Filter 'check*.log' -File | Where-Object {
+        $_.Name -like 'checkconfig_*.log' -or $_.Name -like 'checkmodules_*.log' -or $_.Name -ieq 'checkcanapply.log'
+    })
+    # ** Хлебников С.Ю. 20261202 конец
     $acceptSelfCheck = Join-Path $acceptDir 'selfcheck-after.norm.txt'
     $acceptUnit = Join-Path $acceptDir 'unittests.txt'
     if ($logFiles.Count -eq 0 -and -not (Test-Path -LiteralPath $acceptSelfCheck) -and -not (Test-Path -LiteralPath $acceptUnit)) {
@@ -2321,11 +2349,20 @@ function Set-AcceptedBaseline {
             Write-AcceptResult $Report ("Пропущено: {0} - в том прогоне конфигуратор был занят, проверка не выполнялась" -f $file.Name) -Warning
             continue
         }
-        $acceptRecords = @(ConvertTo-CheckRecords $acceptLines)
-        if ($acceptRecords.Count -eq 0 -and -not (Test-Path -LiteralPath (Join-Path $acceptDir ($file.BaseName + '.norm.txt')))) {
-            Write-AcceptResult $Report ("Пропущено: {0} - в прогоне нет подтверждённого результата проверки" -f $file.Name) -Warning
-            continue
+        # ** Хлебников С.Ю. 20261202 Если в прогоне есть уже отфильтрованный *.norm.txt, берём его; иначе фильтруем как в Add-CheckStep.
+        $normSource = Join-Path $acceptDir ($file.BaseName + '.norm.txt')
+        if (Test-Path -LiteralPath $normSource) {
+            $acceptRecords = @([System.IO.File]::ReadAllLines($normSource, [System.Text.Encoding]::UTF8) | ForEach-Object { ([string]$_).TrimStart([char]0xFEFF) } | Where-Object { $_ -ne '' })
         }
+        else {
+            $acceptIgnore = Get-UtCheckIgnorePattern
+            $acceptRecords = @(ConvertTo-CheckRecords $acceptLines -IgnorePattern $acceptIgnore)
+            if ($acceptRecords.Count -eq 0) {
+                Write-AcceptResult $Report ("Пропущено: {0} - в прогоне нет подтверждённого результата проверки" -f $file.Name) -Warning
+                continue
+            }
+        }
+        # ** Хлебников С.Ю. 20261202 конец
         [System.IO.File]::WriteAllLines((Join-Path $baselineTarget ($file.BaseName + '.norm.txt')), [string[]]$acceptRecords, $Utf8Bom)
         Write-AcceptResult $Report ("Принято как известное: {0}, записей {1}" -f $file.BaseName, $acceptRecords.Count)
     }
@@ -2436,6 +2473,12 @@ if (Test-Path -LiteralPath $siteConfigPath) {
         }
         if (-not $cfg.ContainsKey($siteKey) -or $ownEmpty) { $cfg[$siteKey] = $siteConfig[$siteKey]; $script:SiteSettingKeys += [string]$siteKey }
     }
+    # ** Хлебников С.Ю. 20261202 Площадка может принудительно задать флаги проверки конфигурации на ранее установленных гейтах.
+    if ($siteConfig.ContainsKey('CheckConfigFlagsFromSite') -and [bool]$siteConfig['CheckConfigFlagsFromSite'] -and $siteConfig.ContainsKey('CheckConfigFlags')) {
+        $cfg['CheckConfigFlags'] = $siteConfig['CheckConfigFlags']
+        if ($script:SiteSettingKeys -notcontains 'CheckConfigFlags') { $script:SiteSettingKeys += 'CheckConfigFlags' }
+    }
+    # ** Хлебников С.Ю. 20261202 конец
 }
 
 $script:Server = [string](Get-Setting $cfg 'Server' '')
@@ -4366,6 +4409,14 @@ function Get-UtCheckIgnorePattern {
     # («YAXUNIT: Не найден метод ...» в проверке применимости - перехват обработчика, которого нет в конфигурации) не в счёт.
     $engine = [string](Get-Setting $cfg 'UnitTestEngine' 'YAXUNIT')
     if ($engine) { $parts.Add(('^\{{?\[?{0}\b' -f [regex]::Escape($engine))) }
+    # ** Хлебников С.Ю. 20261202 Исключённые (ExcludedExtensions) и сторонние (CheckIgnoreExtensions) расширения не засоряют эталон проверок.
+    foreach ($extension in @($excludedExtensions)) {
+        if ($extension) { $parts.Add(('^\{{?\[?{0}\b' -f [regex]::Escape([string]$extension))) }
+    }
+    foreach ($extension in @(Get-Setting $cfg 'CheckIgnoreExtensions' @() | Where-Object { $_ })) {
+        $parts.Add(('^\{{?\[?{0}\b' -f [regex]::Escape([string]$extension)))
+    }
+    # ** Хлебников С.Ю. 20261202 конец
     if ($parts.Count -eq 0) { return '' }
     return ('(' + ($parts.ToArray() -join ')|(') + ')')
 }
@@ -5792,21 +5843,22 @@ function Add-CheckStep {
     $badStatus = 'WARN'
     if ($Blocking) { $badStatus = 'FAIL' }
 
-    $records = @(ConvertTo-CheckRecords $Result.Lines)
-    if ($Result.ExitCode -eq 101 -and $records.Count -eq 0 -and -not $Result.TimedOut) {
+    # ** Хлебников С.Ю. 20261202 Фильтр исключает тестовые, исключённые и сторонние расширения (с учётом контекста строк без префикса).
+    $rawRecords = @(ConvertTo-CheckRecords $Result.Lines)
+    if ($Result.ExitCode -eq 101 -and $rawRecords.Count -eq 0 -and -not $Result.TimedOut) {
         # До исключения известных сообщений: у выполненной проверки с кодом 101 должна быть хотя бы одна запись.
         Add-StepResult -Name $Name -Status $badStatus -Detail 'Код 101, но в журнале конфигуратора нет замечаний или файл /Out отсутствует. Проверь право записи в папку прогона и повтори проверку. Сравнение с эталоном не выполнено.' -Log $Result.Log -Seconds $Result.Seconds
         return
     }
-    # Замечания по модулям тестовых расширений (Get-UtCheckIgnorePattern) - не в счёт: их видно в шаге «Модульные тесты».
-    $rawRecords = $records
+    $records = $rawRecords
     $utIgnored = 0
     if ($script:UtCheckIgnore) {
-        $kept = @($records | Where-Object { $_ -notmatch $script:UtCheckIgnore })
-        $utIgnored = $records.Count - $kept.Count
+        $kept = @(ConvertTo-CheckRecords $Result.Lines -IgnorePattern $script:UtCheckIgnore)
+        $utIgnored = $rawRecords.Count - $kept.Count
         $records = $kept
-        if ($utIgnored -gt 0) { Write-RunLog ("{0}: замечаний по модулям тестовых расширений не в счёт: {1}" -f $Name, $utIgnored) }
+        if ($utIgnored -gt 0) { Write-RunLog ("{0}: замечаний по тестовым и исключённым расширениям не в счёт: {1}" -f $Name, $utIgnored) }
     }
+    # ** Хлебников С.Ю. 20261202 конец
 
     if ($Result.TimedOut) {
         $detail = "Таймаут проверки конфигуратором через {0} с. Последние строки: {1}. Проверь журнал и длительность предыдущего прогона, затем повтори проверку (TimeoutCheckMin)." -f $Result.Seconds, (Get-LogTail $Result.Lines)
@@ -8345,7 +8397,9 @@ else {
     }
 
     $checkModulesFlags = [string](Get-Setting $cfg 'CheckModulesFlags' '-ThinClient -Server -ExternalConnection')
-    $checkConfigFlags = [string](Get-Setting $cfg 'CheckConfigFlags' '-ConfigLogIntegrity -IncorrectReferences -ThinClient -Server -ExternalConnection -ExtendedModulesCheck')
+    # ** Хлебников С.Ю. 20261202 Без -ExtendedModulesCheck: на расширениях он даёт тысячи ложных «Возможно ошибочное свойство/параметр».
+    $checkConfigFlags = [string](Get-Setting $cfg 'CheckConfigFlags' '-ConfigLogIntegrity -IncorrectReferences -ThinClient -Server -ExternalConnection')
+    # ** Хлебников С.Ю. 20261202 конец
     # Прогон 14.11 показал: проверка конфигурации находит те же ошибки компиляции, что и синтаксис-контроль,
     # поэтому отдельный синтаксис-контроль по умолчанию выключен (минус 12 минут).
     $runCheckModules = [bool](Get-Setting $cfg 'RunCheckModules' $false)
