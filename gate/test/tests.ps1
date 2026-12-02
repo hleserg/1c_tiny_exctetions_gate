@@ -5885,7 +5885,7 @@ exit 1
             $remaining = @($rows | Where-Object { $_.ref -ne $card.ref })
             $changes = @($files.Keys | Where-Object { $_ -like 'processings/Печать/*' } | ForEach-Object { [pscustomobject]@{Path=$_; Bytes=$null} })
             $changes += [pscustomobject]@{Path=$manifest; Bytes=$utf8.GetBytes((ConvertTo-Json -InputObject $remaining -Depth 5))}
-            $changes += [pscustomobject]@{Path='actions/01-Архив.bsl'; Bytes=$utf8.GetBytes('// @Действие Архивировать карточку')}
+            $changes += [pscustomobject]@{Path='actions/01-Архив.bsl'; Bytes=$utf8.GetBytes("// @Действие Архивировать карточку`n// @АрхивКарточки " + $card.ref)}
             $head = New-GhCommit $gh $base $changes 'Снять обработку и архивировать её карточку'
             Set-GhBranch $gh main $head
             $archive = @'
@@ -5903,6 +5903,19 @@ $card.use = 'Отключена'
                 $same = Invoke-Script @git -Arguments $mode
                 Check ($same.ExitCode -eq 0 -and ($same.Output -match '(загружать|выгружать) нечего') -and -not (Read-GitStateFile $sb).pendingCommit) ("архивная карточка повторно попала в PR при " + $mode)
             }
+            # На старой установке в state.json мог остаться уже закрытый ложный PR с деревом архива.
+            $legacy = New-GhCommit $gh $head @([pscustomobject]@{Path='processings/Печать~aabbaabb/Печать.xml';Bytes=$utf8.GetBytes('<archive/>')}) 'Снимок до обновления'
+            Set-GhBranch $gh 'temp/legacy' $legacy -Create
+            $oldPr = New-GhPull -Gh $gh -Head 'temp/legacy' -Base main -Title 'Снимок' -Body ''
+            New-Item -ItemType File -Path (Join-Path $gh.FakeDir ('pulls/{0}.closed' -f $oldPr.Number)) | Out-Null
+            $state = Read-GitStateFile $sb
+            $state.commit = $legacy
+            $state.pendingCommit = $legacy
+            $state.pendingBranch = 'temp/legacy'
+            $state.pendingNumber = $oldPr.Number
+            [IO.File]::WriteAllText((Join-Path $sb 'git/ext/state.json'), (ConvertTo-Json $state -Depth 6), $utf8Bom)
+            $same = Invoke-Script @git -Arguments '-GitImport -GitUnattended'
+            Check ($same.ExitCode -eq 0 -and (Read-GitStateFile $sb).commit -eq $head -and -not (Read-GitStateFile $sb).pendingCommit) 'старый закрытый PR снова стал основой снимка'
             $card.deleted = $true
             $card.use = 'Отключена'
             $other.title = 'Ручная настройка'

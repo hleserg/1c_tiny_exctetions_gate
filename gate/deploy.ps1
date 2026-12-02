@@ -4558,13 +4558,31 @@ function New-GitTempBranch {
     return [pscustomobject]@{ Branch = $branchName; Sha = $sha; Number = $pull.Number; Url = $pull.Url; Continued = $false }
 }
 
+function Get-GitComparisonBase {
+    # Закрытый без слияния снимок не должен стать родителем новой выгрузки. Сверяем живую базу целиком
+    # с общим предком и main. Если в закрытую ветку добавили чужой коммит, оставляем её на проверке.
+    param($Setup, $State, [string]$Head)
+    $known = [string]$State['commit']
+    if (-not $known -or $known -cne $State['pendingCommit'] -or [int]$State['pendingNumber'] -le 0 -or $known -ceq $Head) { return $known }
+    $pr = Get-GhPull $Setup.Gh ([int]$State['pendingNumber'])
+    if ($pr.State -eq 'closed' -and -not $pr.Merged -and $pr.Head -ceq $known -and
+        $pr.HeadRef -ceq $State['pendingBranch'] -and $pr.BaseRef -ceq $Setup.Branch) {
+        $base = ''
+        if (-not (Test-GhContains -Gh $Setup.Gh -Branch '' -Head $Head -Commit $known -MergeBase ([ref]$base)) -and $base) {
+            Write-RunLog ("git: PR #{0} закрыт без слияния, сверяю базу с {1} и {2}" -f $pr.Number,$base,$Head)
+            return $base
+        }
+    }
+    return $known
+}
+
 function Invoke-GitExport {
     # Первая и последующие выгрузки идут одним путём: снимок в новой ветке и PR.
     param($Setup, $State)
     $head = Get-GhHead -Gh $Setup.Gh -Branch $Setup.Branch
     if (-not $head.Sha) { throw ("В {0} нет ветки {1} для PR. Создай её с начальным коммитом, настрой проверки PR и повтори выгрузку." -f $Setup.Repo, $Setup.Branch) }
-    $base = $head.Sha
-    if ([string]$State['commit']) { $base = [string]$State['commit'] }
+    $base = Get-GitComparisonBase $Setup $State $head.Sha
+    if (-not $base) { $base = $head.Sha }
     $baseFiles = Get-GhFiles -Gh $Setup.Gh -Commit $base
     $headFiles = $baseFiles
     if ($base -ne $head.Sha) { $headFiles = Get-GhFiles -Gh $Setup.Gh -Commit $head.Sha }
@@ -5000,7 +5018,7 @@ function Select-GitCardChanges {
 
 function Save-GitRetiredCards {
     # Рассматриваем только переход из отслеживаемой карточки с известным файлом в удалённую из дерева.
-    param($Setup, $State, $Cards, $HeadFiles)
+    param($Setup, $State, $Cards, $HeadFiles, [string[]]$Done)
     if ($null -eq $Cards) { return }
     $expected = @{}
     foreach ($row in $Cards.Before.Values) {
@@ -5008,13 +5026,26 @@ function Save-GitRetiredCards {
         if (Get-GitFolderPrint $HeadFiles ('processings/' + $row.folder + '/')) { continue }
         $before = $Cards.Actual[$row.ref]
         $signature = Get-GitCardFingerprint $row
-        if (-not $signature -or (Get-GitCardFingerprint $before) -cne $signature) { continue }
+        if (-not $signature -or ((Get-GitCardFingerprint $before) -cne $signature -and $Cards.Proven[$row.ref] -ne 'registered')) { continue }
         $archived = $before.PSObject.Copy()
         $archived.use = 'Отключена'
         $archived.deleted = $true
         $archived.folder = $archived.objectName + '~' + $archived.ref.Substring(0,8)
         $expected[$archived.ref] = Get-GitCardFingerprint $archived
     }
+    if (-not $expected.Count) { return }
+    # Одна и та же пара флагов может появиться вручную во время прогона. Действие должно
+    # объявить свою карточку в исходнике точного коммита и действительно выполниться сейчас.
+    $declared = @{}
+    foreach ($id in $Done) {
+        $blob = $HeadFiles['actions/' + $id + '.bsl']
+        if (-not $blob) { continue }
+        $body = [Text.Encoding]::UTF8.GetString((Get-GhBlob $Setup.Gh $blob)).TrimStart([char]0xfeff)
+        foreach ($match in [regex]::Matches($body, '(?im)^[ \t]*//[ \t]+@АрхивКарточки[ \t]+([0-9a-f-]{36})[ \t]*\r?$')) {
+            $declared[$match.Groups[1].Value] = $true
+        }
+    }
+    foreach ($ref in @($expected.Keys)) { if (-not $declared.ContainsKey($ref)) { $expected.Remove($ref) } }
     if (-not $expected.Count) { return }
     $after = Export-Processings -BaseName $script:TempBase -User $script:TempUser -Password $script:TempPassword -Dir (Join-Path $script:RunDir 'retired') -All -Refs @($expected.Keys)
     if (-not $after.Ok) { Write-RunLog ('git: не подтверждены архивные карточки: ' + $after.Error); return }
@@ -5023,6 +5054,7 @@ function Save-GitRetiredCards {
     foreach ($ref in $expected.Keys) {
         if ($expected[$ref] -and (Get-GitCardFingerprint $actual[$ref]) -ceq $expected[$ref]) { $State['retiredCards'][$ref] = $expected[$ref] }
     }
+    Save-GitState $Setup $State
 }
 
 function Get-GitProcessingCardSettings {
@@ -5378,7 +5410,8 @@ function Invoke-GitImport {
         return 0
     }
     $headFiles = Get-GhFiles -Gh $Setup.Gh -Commit $head.Sha
-    $known = [string]$State['commit']
+    $known = Get-GitComparisonBase $Setup $State $head.Sha
+    $closedSnapshot = $known -and $known -cne [string]$State['commit']
     $knownFiles = $headFiles
     if ($known -and $known -ne $head.Sha) {
         try { $knownFiles = Get-GhFiles -Gh $Setup.Gh -Commit $known }
@@ -5472,7 +5505,7 @@ function Invoke-GitImport {
         }
         Write-Line ("Загружаю {0} поверх правок {1}: так решили." -f $Setup.Branch, $script:TempBase) 'Yellow'
     }
-    elseif (Test-GitPendingSourceChanges $Setup $State $head.Sha) {
+    elseif (-not $closedSnapshot -and (Test-GitPendingSourceChanges $Setup $State $head.Sha)) {
         if ($Unattended) {
             Write-Line ("Правки {0} из pull request #{1} ещё не в {2}: без человека {2} не гружу." -f $script:TempBase, $State['pendingNumber'], $Setup.Branch) 'Yellow'
             Save-GitImportResult -Setup $Setup -Ran $false -Run '' -Code 0 -Note ("pull request #{0} с правками temp не слит: main не грузил" -f $State['pendingNumber']) -Outcome 'pending' -Commit $head.Sha
@@ -5691,10 +5724,8 @@ function Invoke-GitImport {
         $rows = @([System.IO.File]::ReadAllLines($actionsResult, [System.Text.Encoding]::UTF8) | ForEach-Object { $_.TrimStart([char]0xFEFF) } | Where-Object { $_.StartsWith('action=') })
         $doneNow = @($rows | ForEach-Object { $parts = $_.Substring(7).Split([char[]]@('|'), 3); if ($parts.Length -gt 1 -and ($parts[1] -eq 'done' -or $parts[1] -eq 'already')) { $parts[0] } })
         $failedActions = @($rows | ForEach-Object { $parts = $_.Substring(7).Split([char[]]@('|'), 3); if ($parts.Length -lt 2 -or ($parts[1] -ne 'done' -and $parts[1] -ne 'already')) { $parts[0] } })
-        if (@($rows | Where-Object { $_ -match '^action=[^|]+\|done\|' }).Count) {
-            Save-GitRetiredCards $Setup $State $cards $headFiles
-            Save-GitState $Setup $State
-        }
+        $performed = @($rows | ForEach-Object { if ($_ -match '^action=([^|]+)\|done\|') { $Matches[1] } })
+        if ($performed.Count) { Save-GitRetiredCards $Setup $State $cards $headFiles $performed }
         $knownDone = @($State['actionsDone'])
         $added = @($doneNow | Where-Object { $knownDone -notcontains $_ })
         if ($added.Count -gt 0) {

@@ -9221,12 +9221,11 @@ for ($procIndex = 0; $procIndex -lt $kitProcessings.Count; $procIndex++) {
         Add-StepResult -Name $registerName -Status 'OK' -Detail ($detail + '; объект подключён, проверка завершена') -Log $session.ResultFile -Seconds $session.Seconds
         $proc.Loaded = $true
         $proc.LoadedSha256 = $actualSha
-        if ($values.ContainsKey('cardsafemode') -and $values.ContainsKey('carddeleted') -and $values.ContainsKey('targetsnew')) {
-            $registered = [ordered]@{
-                ref=$proc.Ref; folder=$proc.TargetFolder; objectName=$proc.ObjectName; title=$values['title']; kind=$values['kind']
-                use=$values['publication']; safeMode=($values['cardsafemode'] -eq '1'); deleted=($values['carddeleted'] -eq '1')
-                targets=@($values['targetsnew'] -split ',' | Where-Object { $_ } | Sort-Object -Unique)
-                version=$proc.NewVersion; file=$proc.FileName; fileHash=('sha256:' + $actualSha)
+        if ($values['cardjson']) {
+            $registered = ConvertFrom-Json -InputObject $values['cardjson']
+            $registered.targets = @($registered.targets | Where-Object { $_ } | Sort-Object -Unique)
+            foreach ($pair in @{ref=$proc.Ref; folder=$proc.TargetFolder; file=$proc.FileName; fileHash=('sha256:' + $actualSha)}.GetEnumerator()) {
+                $registered | Add-Member -NotePropertyName $pair.Key -NotePropertyValue $pair.Value
             }
             $proc.RegisteredCard = ConvertTo-Json -InputObject $registered -Compress -Depth 4
         }
