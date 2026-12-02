@@ -5924,6 +5924,29 @@ $card.use = 'Отключена'
                 @{Kind='one'; Header='Гейт расширений'; Item='^Выход'})
             Check-DeployCommon $menu -LocksExpected $false
             Check ($menu.ExitCode -eq 0 -and ($menu.Output -match 'загружать нечего') -and -not (Read-GitStateFile $sb).pendingCommit) 'пункт главного меню создал повторный снимок'
+            # Старая установка могла уже записать в state.json открытый PR со всей выгрузкой архива.
+            $work = Join-Path $sb 'git/ext/work'
+            $legacyFiles = @(Get-ChildItem -LiteralPath (Join-Path $work 'processings/Печать~aabbaabb') -File -Recurse | ForEach-Object {
+                [pscustomobject]@{Path=$_.FullName.Substring($work.Length + 1).Replace('\','/'); Bytes=[IO.File]::ReadAllBytes($_.FullName)}
+            })
+            $legacyFiles += [pscustomobject]@{Path=$manifest;Bytes=[IO.File]::ReadAllBytes((Join-Path $work $manifest))}
+            $snapshotCommit = New-GhCommit $gh $head $legacyFiles 'Полный снимок прежнего гейта'
+            Set-GhBranch $gh 'temp/open-archive' $snapshotCommit -Create
+            $openPr = New-GhPull $gh 'temp/open-archive' main 'Снимок' ''
+            $state = Read-GitStateFile $sb
+            $state.commit = $snapshotCommit; $state.pendingCommit = $snapshotCommit; $state.pendingBranch = 'temp/open-archive'; $state.pendingNumber = $openPr.Number
+            $stateFile = Join-Path $sb 'git/ext/state.json'
+            [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $state -Depth 7), $utf8Bom)
+            $open = Invoke-Script @git -Arguments '-GitImport -GitUnattended'
+            Check ($open.ExitCode -eq 0 -and (Read-GitStateFile $sb).commit -eq $head -and -not (Read-GitStateFile $sb).pendingCommit) 'доказанный старый снимок заблокировал загрузку'
+            Check ((Get-GhPull $gh $openPr.Number).State -eq 'open') 'гейт закрыл открытый PR'
+            # Дополнительная ручная правка внутри той же ветки: даже при той же карточке ветка остаётся на проверке.
+            $mixed = New-GhCommit $gh $snapshotCommit @([pscustomobject]@{Path='actions/manual.bsl'; Bytes=$utf8.GetBytes('// ручное действие')}) 'Ручное действие'
+            Set-GhBranch $gh 'temp/open-archive' $mixed
+            $state.commit=$mixed; $state.pendingCommit=$mixed
+            [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $state -Depth 7), $utf8Bom)
+            $blocked = Invoke-Script @git -Arguments '-GitImport -GitUnattended'
+            Check ($blocked.ExitCode -eq 0 -and ($blocked.Output -match 'ещё не в main') -and (Read-GitStateFile $sb).pendingCommit -eq $mixed) 'смешанный открытый PR потерял защиту'
             # На старой установке в state.json мог остаться уже закрытый ложный PR с деревом архива.
             $legacy = New-GhCommit $gh $head @([pscustomobject]@{Path='processings/Печать~aabbaabb/Печать.xml';Bytes=$utf8.GetBytes('<archive/>')}) 'Снимок до обновления'
             Set-GhBranch $gh 'temp/legacy' $legacy -Create
