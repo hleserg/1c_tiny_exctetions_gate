@@ -143,6 +143,7 @@ param(
     # в тестовой базе после загрузки и канареечного входа. Без ключа - папка actions комплекта.
     [Parameter(ParameterSetName = 'Run')]
     [string]$ActionsDir = '',
+    [string]$GitCardWatchFile = '',
 
     # Папка канала интерфейса ci.exe: его задаёт сам ci.exe, руками не нужен.
     [Parameter(ParameterSetName = 'Run')]
@@ -5991,6 +5992,9 @@ function Invoke-GateActionsStep {
     $lines.Add(('kind=' + (Get-GateActionsKind)))
     $lines.Add(('items=' + $items))
     foreach ($action in $script:GateActions) { $lines.Add(('action=' + $action.Id)) }
+    if ($GitCardWatchFile) {
+        foreach ($ref in [IO.File]::ReadAllLines($GitCardWatchFile)) { $lines.Add(('watch-card=' + [guid]::Parse($ref).ToString())) }
+    }
     [System.IO.File]::WriteAllLines($paramsFile, [string[]]$lines, $Utf8Bom)
 
     $testedHash = (Get-FileHash -LiteralPath $script:GateActionsEpf -Algorithm SHA256).Hash

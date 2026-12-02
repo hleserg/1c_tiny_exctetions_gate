@@ -645,7 +645,7 @@ $gitBootstrapAnswers = @(
 
 # Заглушка run.ps1 для «Загрузить из git»: записывает, с каким комплектом её позвали, и итог прогона - всё загрузилось.
 $gitRunStub = @'
-param([string]$Kit = '', [string]$KitSource = '', [string]$KitBranch = '', [string]$ActionsDir = '', [string]$Config = '', [string]$UiChannel = '', [string]$OnNotGreen = '', [string]$OnSessions = '')
+param([string]$Kit = '', [string]$GitCardWatchFile = '', [string]$KitSource = '', [string]$KitBranch = '', [string]$ActionsDir = '', [string]$Config = '', [string]$UiChannel = '', [string]$OnNotGreen = '', [string]$OnSessions = '')
 $dir = Join-Path $PSScriptRoot ('runs\' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
 New-Item -ItemType Directory -Path $dir -Force | Out-Null
 $lines = @(('Kit=' + $Kit), ('KitSource=' + $KitSource), ('KitBranch=' + $KitBranch), ('ActionsFrom=' + $ActionsDir), ('OnNotGreen=' + $OnNotGreen), ('OnSessions=' + $OnSessions))
@@ -5885,12 +5885,15 @@ exit 1
             $remaining = @($rows | Where-Object { $_.ref -ne $card.ref })
             $changes = @($files.Keys | Where-Object { $_ -like 'processings/Печать/*' } | ForEach-Object { [pscustomobject]@{Path=$_; Bytes=$null} })
             $changes += [pscustomobject]@{Path=$manifest; Bytes=$utf8.GetBytes((ConvertTo-Json -InputObject $remaining -Depth 5))}
-            $changes += [pscustomobject]@{Path='actions/01-Архив.bsl'; Bytes=$utf8.GetBytes("// @Действие Архивировать карточку`n// @АрхивКарточки " + $card.ref)}
+            $changes += [pscustomobject]@{Path='actions/01-Архив.bsl'; Bytes=$utf8.GetBytes('// @Действие Архивировать карточку')}
             $head = New-GhCommit $gh $base $changes 'Снять обработку и архивировать её карточку'
             Set-GhBranch $gh main $head
             $archive = @'
 $com = [IO.File]::ReadAllText($env:CI_FAKE_COM) | ConvertFrom-Json
 $card = $com.bases.erp_temp_test.processings[0]
+if ([IO.File]::ReadAllLines($GitCardWatchFile) -contains $card.ref) {
+    [IO.File]::AppendAllText((Join-Path $dir 'actions.txt'), ('archived=01-Архив|' + $card.ref + '|' + $card.use + [Environment]::NewLine), (New-Object Text.UTF8Encoding($false)))
+}
 $card.deleted = $true
 $card.use = 'Отключена'
 [IO.File]::WriteAllText($env:CI_FAKE_COM, (ConvertTo-Json $com -Depth 10), (New-Object Text.UTF8Encoding($false)))

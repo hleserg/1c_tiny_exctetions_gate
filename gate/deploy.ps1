@@ -1914,10 +1914,10 @@ function Export-Processings {
     # с File = ''.
     # Внешнее соединение - в фоне, со строкой хода и таймаутом (ComTimeoutSec, втрое: файлов бывает много):
     # раньше синхронный вызов вешал экран, и до кнопки остановки скрипт не доходил.
-    param([string]$BaseName, [string]$User, [string]$Password, [string]$Dir, [switch]$All, [switch]$WithDates, [switch]$ForGit, [string[]]$Refs = @())
+    param([string]$BaseName, [string]$User, [string]$Password, [string]$Dir, [switch]$All, [switch]$WithDates, [switch]$ForGit)
     New-Item -ItemType Directory -Path $Dir -Force | Out-Null
     $reader = {
-        param([string]$Line, [string]$Dir, [string]$FakeScript, [string]$FakeFile, [bool]$All, [bool]$ReadDates, [string[]]$ExcludedProcessings, [string[]]$Refs)
+        param([string]$Line, [string]$Dir, [string]$FakeScript, [string]$FakeFile, [bool]$All, [bool]$ReadDates, [string[]]$ExcludedProcessings)
         if ($FakeScript) { . $FakeScript; $connector = New-FakeComConnector $FakeFile }
         else { $connector = New-Object -ComObject V83.COMConnector }
         $connection = $null
@@ -1950,7 +1950,6 @@ function Export-Processings {
                 if ($kind -match 'тч[её]т') { $extension = '.erf' }
                 # ** Хлебников С.Ю. 20261124 Одно имя может относиться к нескольким карточкам.
                 $refId = [guid]::Parse([string]$connection.String($selection.Get(8).UUID())).ToString()
-                if ($Refs -and $Refs -notcontains $refId) { continue }
                 $refDir = Join-Path $Dir $refId
                 New-Item -ItemType Directory -Path $refDir -Force | Out-Null
                 $file = Join-Path $refDir ($objName + $extension)
@@ -2082,7 +2081,7 @@ function Export-Processings {
     }
     $progressTitle = "Читаю внешние отчёты и обработки из $BaseName"
     if ($ForGit) { $progressTitle += ' для сверки с Git' }
-    $call = Invoke-UiBackground -ProgressTitle $progressTitle -Script $reader -Arguments @((Get-ComConnectionLine $BaseName $User $Password), $Dir, $script:FakeComScript, [string]$env:CI_FAKE_COM, [bool]$All, [bool](($All -and -not $Refs) -or $WithDates), $excludedProcessings, $Refs) `
+    $call = Invoke-UiBackground -ProgressTitle $progressTitle -Script $reader -Arguments @((Get-ComConnectionLine $BaseName $User $Password), $Dir, $script:FakeComScript, [string]$env:CI_FAKE_COM, [bool]$All, [bool]($All -or $WithDates), $excludedProcessings) `
         -Title ("Выгрузить обработки {0}" -f $BaseName) -TimeoutSec ($comTimeoutSec * 3)
     $message = $call.Error
     if ($Password -and $message) { $message = $message.Replace($Password, '***') }
@@ -4923,8 +4922,9 @@ function Get-GitCardProof {
 function Get-GitCardComparison {
     param($Setup, $State, $Snapshot, $BaseFiles, $HeadFiles)
     $path = 'processings/manifest.json'
-    if (-not $Snapshot.Files.ContainsKey($path) -or -not $BaseFiles.ContainsKey($path)) { return $null }
-    $before = Read-GitCardRows (Get-GhBlob $Setup.Gh $BaseFiles[$path])
+    if (-not $Snapshot.Files.ContainsKey($path)) { return $null }
+    $before = [ordered]@{}
+    if ($BaseFiles.ContainsKey($path)) { $before = Read-GitCardRows (Get-GhBlob $Setup.Gh $BaseFiles[$path]) }
     $head = $before
     if ($BaseFiles[$path] -ne $HeadFiles[$path]) {
         $head = [ordered]@{}
@@ -4944,7 +4944,7 @@ function Get-GitCardComparison {
             if ($file.StartsWith($prefix, [StringComparison]::Ordinal)) { $Snapshot.Files.Remove($file) }
         }
     }
-    return @{ Before=$before; Head=$head; Actual=$actual; Proven=$proven; Loaded=$State['loadedProcessings'] }
+    return @{ Before=$before; Head=$head; Actual=$actual; HasManifest=$BaseFiles.ContainsKey($path); Proven=$proven; Loaded=$State['loadedProcessings'] }
 }
 
 function Get-GitCardValue {
@@ -5011,16 +5011,17 @@ function Select-GitCardChanges {
         $file = Join-Path (Split-Path -Parent $Snapshot.Files[$manifest]) 'manifest.changes.json'
         $bytes = [Text.Encoding]::UTF8.GetBytes((Format-GitCardRows $result))
         [IO.File]::WriteAllBytes($file, $bytes)
-        $changesOut += [pscustomobject]@{ Path=$manifest; Kind='change'; File=$file; Sha=(Get-GitBlobSha $bytes) }
+        $kind = if ($Cards.HasManifest) { 'change' } else { 'add' }
+        $changesOut += [pscustomobject]@{ Path=$manifest; Kind=$kind; File=$file; Sha=(Get-GitBlobSha $bytes) }
     }
     return ,@($changesOut)
 }
 
-function Save-GitRetiredCards {
+function Get-GitRetirementCandidates {
     # Рассматриваем только переход из отслеживаемой карточки с известным файлом в удалённую из дерева.
-    param($Setup, $State, $Cards, $HeadFiles, [string[]]$Done)
-    if ($null -eq $Cards) { return }
+    param($Cards, $HeadFiles)
     $expected = @{}
+    if ($null -eq $Cards) { return $expected }
     foreach ($row in $Cards.Before.Values) {
         if ((Get-UiField $row 'deleted' $true) -or -not (Get-UiField $row 'folder' '') -or $Cards.Head.Contains($row.ref) -or -not $Cards.Actual.Contains($row.ref)) { continue }
         if (Get-GitFolderPrint $HeadFiles ('processings/' + $row.folder + '/')) { continue }
@@ -5033,28 +5034,7 @@ function Save-GitRetiredCards {
         $archived.folder = $archived.objectName + '~' + $archived.ref.Substring(0,8)
         $expected[$archived.ref] = Get-GitCardFingerprint $archived
     }
-    if (-not $expected.Count) { return }
-    # Одна и та же пара флагов может появиться вручную во время прогона. Действие должно
-    # объявить свою карточку в исходнике точного коммита и действительно выполниться сейчас.
-    $declared = @{}
-    foreach ($id in $Done) {
-        $blob = $HeadFiles['actions/' + $id + '.bsl']
-        if (-not $blob) { continue }
-        $body = [Text.Encoding]::UTF8.GetString((Get-GhBlob $Setup.Gh $blob)).TrimStart([char]0xfeff)
-        foreach ($match in [regex]::Matches($body, '(?im)^[ \t]*//[ \t]+@АрхивКарточки[ \t]+([0-9a-f-]{36})[ \t]*\r?$')) {
-            $declared[$match.Groups[1].Value] = $true
-        }
-    }
-    foreach ($ref in @($expected.Keys)) { if (-not $declared.ContainsKey($ref)) { $expected.Remove($ref) } }
-    if (-not $expected.Count) { return }
-    $after = Export-Processings -BaseName $script:TempBase -User $script:TempUser -Password $script:TempPassword -Dir (Join-Path $script:RunDir 'retired') -All -Refs @($expected.Keys)
-    if (-not $after.Ok) { Write-RunLog ('git: не подтверждены архивные карточки: ' + $after.Error); return }
-    $json = Get-GitProcessingManifest -Items $after.Items -Folders (Get-GitProcessingFolders $after.Items)
-    $actual = Read-GitCardRows ([Text.Encoding]::UTF8.GetBytes($json))
-    foreach ($ref in $expected.Keys) {
-        if ($expected[$ref] -and (Get-GitCardFingerprint $actual[$ref]) -ceq $expected[$ref]) { $State['retiredCards'][$ref] = $expected[$ref] }
-    }
-    Save-GitState $Setup $State
+    return $expected
 }
 
 function Get-GitProcessingCardSettings {
@@ -5672,6 +5652,12 @@ function Invoke-GitImport {
         if ($toLoad.Count -gt 0) { $runArgs += @('-OnNotGreen', 'Keep') }
         $runArgs += @('-OnSessions', 'Continue')
     }
+    $retiring = Get-GitRetirementCandidates $cards $headFiles
+    if ($retiring.Count -and $actionFiles.Count) {
+        $watchFile = Join-Path $script:RunDir 'git-card-refs.txt'
+        [IO.File]::WriteAllLines($watchFile, [string[]]@($retiring.Keys | Sort-Object), $Utf8Bom)
+        $runArgs += @('-GitCardWatchFile', (& $quote $watchFile))
+    }
     $before = @{}
     if (Test-Path -LiteralPath $runsRoot) { foreach ($dir in @(Get-ChildItem -LiteralPath $runsRoot -Directory)) { $before[$dir.Name] = $true } }
     if ($toLoad.Count -gt 0) { Write-Line ("Прогон гейта с комплектом из git: {0}" -f $kitDir) 'Cyan' }
@@ -5721,14 +5707,24 @@ function Invoke-GitImport {
     $actionsResult = Join-Path $fresh[0].FullName 'actions.txt'
     $failedActions = @()
     if (Test-Path -LiteralPath $actionsResult) {
-        $rows = @([System.IO.File]::ReadAllLines($actionsResult, [System.Text.Encoding]::UTF8) | ForEach-Object { $_.TrimStart([char]0xFEFF) } | Where-Object { $_.StartsWith('action=') })
+        $lines = [IO.File]::ReadAllLines($actionsResult, [Text.Encoding]::UTF8)
+        $rows = @($lines | Where-Object { $_.StartsWith('action=') })
         $doneNow = @($rows | ForEach-Object { $parts = $_.Substring(7).Split([char[]]@('|'), 3); if ($parts.Length -gt 1 -and ($parts[1] -eq 'done' -or $parts[1] -eq 'already')) { $parts[0] } })
         $failedActions = @($rows | ForEach-Object { $parts = $_.Substring(7).Split([char[]]@('|'), 3); if ($parts.Length -lt 2 -or ($parts[1] -ne 'done' -and $parts[1] -ne 'already')) { $parts[0] } })
         $performed = @($rows | ForEach-Object { if ($_ -match '^action=([^|]+)\|done\|') { $Matches[1] } })
-        if ($performed.Count) { Save-GitRetiredCards $Setup $State $cards $headFiles $performed }
+        $savedArchive = $false
+        foreach ($line in $lines) {
+            if ($line -cmatch '^archived=([^|]+)\|([0-9a-fA-F-]{36})\|([^|]+)$') {
+                $id, $ref, $publication = $Matches[1], $Matches[2], $Matches[3]
+                if ($performed -ccontains $id -and $retiring.ContainsKey($ref) -and $publication -ceq $cards.Actual[$ref].use) {
+                    $State['retiredCards'][$ref] = $retiring[$ref]
+                    $savedArchive = $true
+                }
+            }
+        }
         $knownDone = @($State['actionsDone'])
         $added = @($doneNow | Where-Object { $knownDone -notcontains $_ })
-        if ($added.Count -gt 0) {
+        if ($added.Count -gt 0 -or $savedArchive) {
             $State['actionsDone'] = @(@($knownDone + $added) | Sort-Object -Unique)
             Save-GitState $Setup $State
         }
