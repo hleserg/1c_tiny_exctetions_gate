@@ -1536,8 +1536,12 @@ func (g *arcadeGame) renderGameOver(m model) string {
 	lines = append(lines, centerLine(styleDim.Render("Звание: ")+styleArcadeGold.Render(arcadeRank(g.score)), innerW))
 	lines = append(lines, centerLine(styleDim.Render(arcadeEpitaph(g.score)), innerW))
 	if g.gateAlert != "" {
+		alert := g.gateAlert
+		if maxAlert := max(4, innerW-2); ansi.StringWidth(alert) > maxAlert {
+			alert = ansi.Truncate(alert, maxAlert, "…")
+		}
 		lines = append(lines, "")
-		lines = append(lines, centerLine(styleBadgeOk.Render(" "+g.gateAlert+" "), innerW))
+		lines = append(lines, centerLine(styleBadgeOk.Render(" "+alert+" "), innerW))
 	}
 	lines = append(lines, "")
 
@@ -1791,7 +1795,10 @@ func renderGridRow(row []cell) string {
 
 func centerLine(s string, width int) string {
 	w := lipgloss.Width(s)
-	if w >= width {
+	if w > width {
+		return ansi.Truncate(s, max(0, width), "…")
+	}
+	if w == width {
 		return s
 	}
 	left := (width - w) / 2

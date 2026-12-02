@@ -399,8 +399,9 @@ func TestArcadeResponsiveLayoutAndMouseButtons(t *testing.T) {
 		m.arcade.gateAlert = "ГЕЙТ: ВЕРДИКТ: ЗЕЛЁНЫЙ — нажми Esc"
 		assertFitsWindow(t, "boss-paused", m)
 
-		// Экран Game Over + клик «ЕЩЁ РАЗ».
+		// Экран Game Over с реальным длинным баннером вердикта + клик «ЕЩЁ РАЗ».
 		m.arcade.triggerGameOver("тест")
+		m.arcade.onGateVerdict("ВЕРДИКТ: ЗЕЛЁНЫЙ. Подробности в журнале.")
 		assertFitsWindow(t, "gameover", m)
 		rx, ry := onScreen(t, m, "ЕЩЁ РАЗ")
 		m = mouse(m, rx+1, ry, tea.MouseButtonLeft)
