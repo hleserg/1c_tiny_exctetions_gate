@@ -3827,16 +3827,46 @@ function Get-GitSetup {
     }
 }
 
+function ConvertTo-GitStateMap {
+    param($Source)
+    $map = [hashtable]::new([StringComparer]::Ordinal)
+    if ($null -eq $Source) { return $map }
+    if ($Source -is [System.Collections.IDictionary]) {
+        foreach ($key in $Source.Keys) {
+            $val = $Source[$key]
+            if ($val -is [System.Collections.IDictionary] -or $val -is [pscustomobject]) { $map[[string]$key] = ConvertTo-GitStateMap $val }
+            elseif ($null -ne $val) { $map[[string]$key] = [string]$val }
+            else { $map[[string]$key] = '' }
+        }
+        return $map
+    }
+    if ($Source -is [pscustomobject]) {
+        foreach ($prop in $Source.PSObject.Properties) {
+            $val = $prop.Value
+            if ($val -is [System.Collections.IDictionary] -or $val -is [pscustomobject]) { $map[[string]$prop.Name] = ConvertTo-GitStateMap $val }
+            elseif ($null -ne $val) { $map[[string]$prop.Name] = [string]$val }
+            else { $map[[string]$prop.Name] = '' }
+        }
+    }
+    return $map
+}
+
 function Read-GitState {
     # commit - чему соответствует temp; pending* - pull request с правками temp, ещё не слитый в main; actionsDone -
-    # действия после обновления (actions/*.bsl), которые прогоны гейта выполнили в temp или нашли выполненными.
+    # действия после обновления (actions/*.bsl), которые прогоны гейта выполнили в temp или нашли выполненными;
+    # loadedExtensions/loadedProcessings - что сам гейт уже загрузил в temp (в том числе в прогоне без verdict.json).
     param($Setup)
-    $state = [ordered]@{ repo = $Setup.Repo; commit = ''; how = ''; run = ''; time = ''; pendingBranch = ''; pendingNumber = 0; pendingUrl = ''; pendingCommit = ''; actionsDone = @() }
+    $state = [ordered]@{
+        repo = $Setup.Repo; commit = ''; how = ''; run = ''; time = ''; pendingBranch = ''; pendingNumber = 0; pendingUrl = ''; pendingCommit = ''; actionsDone = @()
+        loadedExtensions = [hashtable]::new([StringComparer]::Ordinal); loadedProcessings = [hashtable]::new([StringComparer]::Ordinal)
+    }
     if (Test-Path -LiteralPath $Setup.StatePath) {
         try {
             $read = [System.IO.File]::ReadAllText($Setup.StatePath, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF) | ConvertFrom-Json
             foreach ($name in @($state.Keys)) { if ($null -ne $read.PSObject.Properties[$name]) { $state[$name] = $read.$name } }
             $state['actionsDone'] = @(@($state['actionsDone']) | ForEach-Object { [string]$_ } | Where-Object { $_ })
+            $state['loadedExtensions'] = ConvertTo-GitStateMap $state['loadedExtensions']
+            $state['loadedProcessings'] = ConvertTo-GitStateMap $state['loadedProcessings']
         }
         catch { Write-RunLog ("git: state.json не прочитан: {0}" -f $_.Exception.Message) }
     }
@@ -3844,6 +3874,8 @@ function Read-GitState {
         foreach ($name in @('commit', 'how', 'run', 'pendingBranch', 'pendingUrl', 'pendingCommit')) { $state[$name] = '' }
         $state['pendingNumber'] = 0
         $state['actionsDone'] = @()
+        $state['loadedExtensions'] = [hashtable]::new([StringComparer]::Ordinal)
+        $state['loadedProcessings'] = [hashtable]::new([StringComparer]::Ordinal)
         $state['repo'] = $Setup.Repo
     }
     return $state
@@ -3852,7 +3884,7 @@ function Read-GitState {
 function Save-GitState {
     param($Setup, $State)
     $State['time'] = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
-    [System.IO.File]::WriteAllText($Setup.StatePath, (ConvertTo-Json -InputObject $State), $Utf8Bom)
+    [System.IO.File]::WriteAllText($Setup.StatePath, (ConvertTo-Json -InputObject $State -Depth 6), $Utf8Bom)
 }
 
 function Get-GitShort {
@@ -4235,6 +4267,22 @@ function Select-GitTracked {
     return [pscustomobject]@{ Extensions = $extensions; Processings = @(); HasProcessings = $withProcessings }
 }
 
+function Clear-GitLoadedForChanges {
+    # После выгрузки правок в PR основой для затронутых объектов становится новый снимок State.commit:
+    # прежнюю пообъектную запись загрузки снимаем, чтобы повторная сверка и обратный откат правки работали точно.
+    param($State, $Changes)
+    foreach ($ch in @($Changes)) {
+        if ($null -eq $ch) { continue }
+        $chPath = [string]$ch.Path
+        if ($chPath -cmatch '^extensions/([^/]+)/' -and $State.Contains('loadedExtensions') -and $null -ne $State['loadedExtensions'] -and $State['loadedExtensions'].ContainsKey($Matches[1])) {
+            $State['loadedExtensions'].Remove($Matches[1])
+        }
+        elseif ($chPath -cmatch '^processings/([^/]+)/' -and $State.Contains('loadedProcessings') -and $null -ne $State['loadedProcessings'] -and $State['loadedProcessings'].ContainsKey($Matches[1])) {
+            $State['loadedProcessings'].Remove($Matches[1])
+        }
+    }
+}
+
 function New-GitTempBranch {
     # Снимок temp поверх Base. Только новая ветка и PR. Отмечаем снимок в state.json после создания PR.
     # Открытый PR выгрузки, и снимок - поверх его же коммита: новый коммит в ту же ветку, второго PR нет.
@@ -4263,6 +4311,7 @@ function New-GitTempBranch {
             $State['commit'] = $sha
             $State['how'] = 'export'
             $State['pendingCommit'] = $sha
+            Clear-GitLoadedForChanges -State $State -Changes $Changes
             Save-GitState $Setup $State
             Write-Line ("Дописал в открытый pull request #{0} (ветка {1}): коммит {2}. Дождись CI для новой версии PR." -f $open.Number, $open.HeadRef, (Get-GitShort $sha)) 'Green'
             return [pscustomobject]@{ Branch = $open.HeadRef; Sha = $sha; Number = $open.Number; Url = $open.Url; Continued = $true }
@@ -4308,6 +4357,7 @@ function New-GitTempBranch {
     $State['pendingNumber'] = $pull.Number
     $State['pendingUrl'] = $pull.Url
     $State['pendingCommit'] = $sha
+    Clear-GitLoadedForChanges -State $State -Changes $Changes
     Save-GitState $Setup $State
     Write-Line ("Выгрузил: ветка {0}, коммит {1}, pull request #{2}: {3}" -f $branchName, (Get-GitShort $sha), $pull.Number, $pull.Url) 'Green'
     Write-Line ("Чтобы включить снимок в {0}, проверь изменения, дождись успешного CI и выбери Create a merge commit." -f $Setup.Branch)
@@ -4351,7 +4401,7 @@ function Invoke-GitExport {
     # ** Хлебников С.Ю. 20261123 конец
     $snapshot = Get-TempSnapshot -Setup $Setup -Extensions $tracked.Extensions -WithProcessings:$tracked.HasProcessings
     foreach ($item in $snapshot.Missing) { Write-Line ("  в {0} нет: {1} - в git остаётся как есть" -f $script:TempBase, $item) 'Yellow' }
-    $comparison = Get-GitSnapshotComparison $Setup $snapshot.Files $baseFiles $headFiles $base $head.Sha
+    $comparison = Get-GitSnapshotComparison $Setup $snapshot.Files $baseFiles $headFiles $base $head.Sha $State $snapshot
     $changes = Compare-GitSnapshot -Local $snapshot.Files -Remote $comparison.Known -Prefixes $snapshot.Prefixes -Ignore (Get-GitSkippedPaths $snapshot $baseFiles) -LocalShas $comparison.LocalShas
     $manifest = 'processings/manifest.json'
     if ($base -ne $head.Sha) {
@@ -4474,6 +4524,10 @@ function Get-GitDumpComparisonText {
             }
         }
     }
+    elseif ($Kind -eq 'xml') {
+        if ($xml.LastChild.NodeType -eq 'Whitespace') { $null = $xml.RemoveChild($xml.LastChild) }
+        return $xml.OuterXml.Replace("`r`n", "`n")
+    }
     elseif ($Kind -eq 'criterion') {
         $nodes = $xml.SelectNodes('/m:MetaDataObject/m:FilterCriterion/m:Properties/m:Type/v:Type', $ns)
         if ($nodes.Count -eq 0) { return $null }
@@ -4552,9 +4606,40 @@ function Get-GitDumpComparisonText {
                     if ($space.NodeType -eq 'Whitespace') { $null = $type.RemoveChild($space) }
                 }
             }
+            # Конфигуратор дописывает значение по умолчанию formatted="false" у заголовков формы. formatted="true" сохраняется.
+            foreach ($title in $form.SelectNodes('.//f:Title[@formatted="false"]', $ns)) {
+                $title.RemoveAttribute('formatted')
+            }
+            # Конфигуратор дописывает значение по умолчанию <CheckBoxType>Auto</CheckBoxType> у флажков формы.
+            foreach ($cb in $form.SelectNodes('.//f:CheckBoxField/f:CheckBoxType[not(@* | *) and text()="Auto"]', $ns)) {
+                Remove-GitXmlDumpNode $cb
+            }
         }
     }
     if ($Kind -in @('form', 'schema')) {
+        # Имя префикса пространства имён в v8:Type (например cfg: и d4p1:) при том же URI значения не меняет.
+        foreach ($typeNode in $xml.SelectNodes('//v:Type', $ns)) {
+            if ($typeNode.ChildNodes.Count -ne 1 -or $typeNode.FirstChild.NodeType -ne 'Text') { continue }
+            $text = $typeNode.InnerText
+            if ($text -cnotmatch '^([A-Za-z_][A-Za-z0-9_.-]*):(.+)$') { continue }
+            $prefix = $Matches[1]
+            $localName = $Matches[2]
+            $uri = $typeNode.GetNamespaceOfPrefix($prefix)
+            if (-not $uri) { continue }
+            $typeNode.InnerText = '{' + $uri + '}' + $localName
+            foreach ($attr in @($typeNode.Attributes)) {
+                if ($attr.Prefix -ceq 'xmlns' -and $attr.LocalName -ceq $prefix -and $attr.Value -ceq $uri) {
+                    $null = $typeNode.RemoveAttributeNode($attr)
+                }
+            }
+        }
+        if ($Kind -eq 'schema') {
+            foreach ($attr in @($xml.DocumentElement.Attributes)) {
+                if ($attr.Prefix -ceq 'xmlns' -and $attr.Value -ceq 'http://v8.1c.ru/8.1/data/enterprise/current-config' -and -not $xml.DocumentElement.OuterXml.Contains($attr.LocalName + ':')) {
+                    $null = $xml.DocumentElement.RemoveAttributeNode($attr)
+                }
+            }
+        }
         # Убираем отступы только между узлами. Текст, CDATA и xml:space="preserve" сохраняются.
         foreach ($element in $xml.SelectNodes('//*[* and not(text()[normalize-space()])]')) {
             $children = @($element.ChildNodes)
@@ -4620,6 +4705,9 @@ function Get-GitDumpComparisonKind {
         if ($Local.ContainsKey($module) -and $Remote.ContainsKey($module)) { return 'module' }
         return 'document'
     }
+    if ($Path -match '^(?:extensions|processings)/[^/]+/.+\.xml$' -and
+        $Path -notmatch '^extensions/[^/]+/Configuration\.xml$' -and
+        $Path -notmatch '/Roles/[^/]+/Ext/Rights\.xml$') { return 'xml' }
     return ''
 }
 
@@ -4683,7 +4771,7 @@ function Get-GitRelativeFiles {
 }
 
 function Test-GitPublishedProcessing {
-    param($Setup, [string]$Folder, [hashtable]$Files, [string]$KnownCommit, [string]$HeadCommit, [hashtable]$Before, [hashtable]$Current)
+    param($Setup, [string]$Folder, [hashtable]$Files, [string]$KnownCommit, [string]$HeadCommit, [hashtable]$Before, [hashtable]$Current, [hashtable]$Local = $null, [hashtable]$Cache = $null)
     $expected = Get-GitRelativeFiles $Files $Folder
     if ($expected.Count -eq 0) { return $false }
     # При старой выгрузке в PR не попадали файлы из main. Для неизменённого пути снимка допускаем
@@ -4703,7 +4791,21 @@ function Test-GitPublishedProcessing {
             if ($tree.Count -ne $expected.Count) { return $false }
             foreach ($rel in $tree.Keys) {
                 if (-not $expected.ContainsKey($rel)) { return $false }
-                if ($tree[$rel] -ne $expected[$rel] -and $tree[$rel] -ne $alternates[$rel]) { return $false }
+                if ($tree[$rel] -eq $expected[$rel] -or $tree[$rel] -eq $alternates[$rel]) { continue }
+                $path = $Folder + '/' + $rel
+                $kind = Get-GitDumpComparisonKind $path $Files $Files
+                if (-not $kind) { return $false }
+                $cacheKey = $kind + '/' + $expected[$rel] + '/' + $tree[$rel]
+                $matched = $false
+                if ($null -ne $Cache -and $Cache.ContainsKey($cacheKey)) { $matched = [bool]$Cache[$cacheKey] }
+                else {
+                    $bytes = $null
+                    if ($null -ne $Local -and $Local.ContainsKey($path)) { $bytes = [IO.File]::ReadAllBytes($Local[$path]) }
+                    else { $bytes = Get-GhBlob -Gh $Setup.Gh -Sha $expected[$rel] }
+                    $matched = Test-GitDumpComparisonMatch $Setup $bytes $kind $tree[$rel]
+                    if ($null -ne $Cache) { $Cache[$cacheKey] = $matched }
+                }
+                if (-not $matched) { return $false }
             }
             return $true
         })
@@ -4713,19 +4815,90 @@ function Test-GitPublishedProcessing {
 
 function Get-GitSnapshotComparison {
     # Хеши выгрузки считаем один раз. Совпадающие пары XML для основы снимка и main читаем один раз.
-    param($Setup, [hashtable]$Local, [hashtable]$KnownFiles, [hashtable]$HeadFiles, [string]$KnownCommit, [string]$HeadCommit)
+    param($Setup, [hashtable]$Local, [hashtable]$KnownFiles, [hashtable]$HeadFiles, [string]$KnownCommit, [string]$HeadCommit, $State = $null, $Snapshot = $null)
     $localShas = @{}
     foreach ($path in $Local.Keys) {
         Test-UiStop
         $localShas[$path] = Get-GitBlobSha ([IO.File]::ReadAllBytes($Local[$path]))
     }
+    $knownSource = $KnownFiles
+    $publishedVersion = $false
+    # Если прежний прогон оборвался после загрузки расширения (до verdict.json), базой для этого расширения
+    # служит фактически загруженный гейтом коммит, а не устаревший общий state.commit.
+    if ($null -ne $State -and $State.Contains('loadedExtensions') -and $State['loadedExtensions'].Count -gt 0) {
+        $commitCache = @{}
+        $clonedKnown = $false
+        foreach ($extName in @($State['loadedExtensions'].Keys)) {
+            $rec = $State['loadedExtensions'][$extName]
+            if ($null -eq $rec -or -not ($rec -is [System.Collections.IDictionary])) { continue }
+            $extCommit = [string]$rec['commit']
+            if (-not $extCommit -or $extCommit -eq $KnownCommit) { continue }
+            $extFiles = $null
+            if ($commitCache.ContainsKey($extCommit)) { $extFiles = $commitCache[$extCommit] }
+            else {
+                try { $extFiles = Get-GhFiles -Gh $Setup.Gh -Commit $extCommit }
+                catch { Write-RunLog ("git: коммит {0} загруженного расширения {1} не прочитан: {2}" -f (Get-GitShort $extCommit), $extName, $_.Exception.Message); $extFiles = $null }
+                $commitCache[$extCommit] = $extFiles
+            }
+            if ($null -eq $extFiles) { continue }
+            if (-not $clonedKnown) { $knownSource = $KnownFiles.Clone(); $clonedKnown = $true }
+            $extPrefix = 'extensions/' + $extName + '/'
+            foreach ($k in @($knownSource.Keys)) {
+                if (([string]$k).StartsWith($extPrefix, [StringComparison]::Ordinal)) { $knownSource.Remove($k) }
+            }
+            foreach ($k in @($extFiles.Keys)) {
+                if (([string]$k).StartsWith($extPrefix, [StringComparison]::Ordinal)) { $knownSource[$k] = $extFiles[$k] }
+            }
+            $publishedVersion = $true
+        }
+    }
     $cache = @{}
-    $known = Get-GitDumpComparisonFiles $Setup $Local $localShas $KnownFiles $cache
+    $known = Get-GitDumpComparisonFiles $Setup $Local $localShas $knownSource $cache
     $head = $known
-    if (-not [object]::ReferenceEquals($KnownFiles, $HeadFiles)) {
+    if (-not [object]::ReferenceEquals($knownSource, $HeadFiles)) {
         $head = Get-GitDumpComparisonFiles $Setup $Local $localShas $HeadFiles $cache
     }
-    $publishedVersion = $false
+    # Если бинарный файл обработки в базе по SHA-256 побайтно совпадает с тем, что сам гейт записал в temp,
+    # ручных правок исходников в базе точно нет. Если и в main папка не менялась, повторная сборка не нужна.
+    if ($null -ne $State -and $null -ne $Snapshot -and $State.Contains('loadedProcessings') -and $State['loadedProcessings'].Count -gt 0 -and
+        $null -ne $Snapshot.PSObject.Properties['Processings'] -and $null -ne $Snapshot.PSObject.Properties['Folders']) {
+        $procByFolder = @{}
+        foreach ($item in @($Snapshot.Processings)) {
+            $itemRef = [string]$item.Ref
+            if (-not $itemRef -or -not $Snapshot.Folders.ContainsKey($itemRef)) { continue }
+            $itemFolder = [string]$Snapshot.Folders[$itemRef]
+            $itemHash = ([string]$item.Hash).Replace('-', '').ToLowerInvariant()
+            if ($itemFolder -and $itemHash) { $procByFolder[$itemFolder] = @{ ref = $itemRef; sha256 = $itemHash } }
+        }
+        $headIsSameRef = [object]::ReferenceEquals($known, $head)
+        $knownCloned = $false
+        $headCloned = $false
+        foreach ($folder in @($State['loadedProcessings'].Keys)) {
+            $rec = $State['loadedProcessings'][$folder]
+            if ($null -eq $rec -or -not ($rec -is [System.Collections.IDictionary])) { continue }
+            $recSha = ([string]$rec['sha256']).ToLowerInvariant()
+            $recRef = [string]$rec['ref']
+            $recPrint = [string]$rec['sourcePrint']
+            if ($recSha -notmatch '^[0-9a-f]{64}$' -or -not $procByFolder.ContainsKey($folder)) { continue }
+            $cur = $procByFolder[$folder]
+            if ($cur.sha256 -cne $recSha) { continue }
+            if ($recRef -and $cur.ref -cne $recRef) { continue }
+            $prefix = 'processings/' + $folder + '/'
+            $localRel = Get-GitRelativeFiles $localShas ('processings/' + $folder)
+            if ($localRel.Count -eq 0) { continue }
+            if (-not $knownCloned) { $known = $known.Clone(); $knownCloned = $true }
+            foreach ($rel in (Get-GitRelativeFiles $known ('processings/' + $folder)).Keys) { $known.Remove($prefix + $rel) }
+            foreach ($rel in $localRel.Keys) { $known[$prefix + $rel] = $localRel[$rel] }
+            $publishedVersion = $true
+            $headPrint = Get-GitFolderPrint $HeadFiles $prefix
+            if ($recPrint -and $recPrint -ceq $headPrint) {
+                if ($headIsSameRef -or -not $headCloned) { $head = $head.Clone(); $headCloned = $true; $headIsSameRef = $false }
+                foreach ($rel in (Get-GitRelativeFiles $head ('processings/' + $folder)).Keys) { $head.Remove($prefix + $rel) }
+                foreach ($rel in $localRel.Keys) { $head[$prefix + $rel] = $localRel[$rel] }
+            }
+            Write-RunLog ("git: обработка {0} по SHA-256 ({1}) совпадает с загруженной гейтом" -f $folder, $recSha.Substring(0, 12))
+        }
+    }
     if ($KnownCommit -and $HeadCommit -and $KnownCommit -ne $HeadCommit) {
         # Для загрузки остаются байты текущего main. История влияет только на поиск прямых правок.
         $known = $known.Clone()
@@ -4734,7 +4907,7 @@ function Get-GitSnapshotComparison {
             if ($path -cmatch '^(processings/[^/]+)/' -and $localShas[$path] -ne $known[$path] -and $localShas[$path] -ne $head[$path]) { $folders[$Matches[1]] = $true }
         }
         foreach ($folder in $folders.Keys) {
-            if (-not (Test-GitPublishedProcessing $Setup $folder $localShas $KnownCommit $HeadCommit)) { continue }
+            if (-not (Test-GitPublishedProcessing $Setup $folder $localShas $KnownCommit $HeadCommit $null $null $Local $cache)) { continue }
             foreach ($rel in (Get-GitRelativeFiles $known $folder).Keys) { $known.Remove($folder + '/' + $rel) }
             foreach ($rel in (Get-GitRelativeFiles $localShas $folder).Keys) { $path = $folder + '/' + $rel; $known[$path] = $localShas[$path] }
             $publishedVersion = $true
@@ -4860,7 +5033,7 @@ function Invoke-GitImport {
     # ** Хлебников С.Ю. 20261124 конец
     # manifest.json правкой temp не считается: версия и хеш обработки меняются от самой загрузки из git. В ветку с
     # правками он идёт, если правки есть.
-    $comparison = Get-GitSnapshotComparison $Setup $snapshot.Files $knownFiles $headFiles $known $head.Sha
+    $comparison = Get-GitSnapshotComparison $Setup $snapshot.Files $knownFiles $headFiles $known $head.Sha $State $snapshot
     $localShas = $comparison.LocalShas
     $compareKnown = $comparison.Known
     $compareHead = $comparison.Head
@@ -5040,7 +5213,7 @@ function Invoke-GitImport {
             if (Test-Path -LiteralPath $target) { $target = Join-Path $kitDir ('epf_' + $entry.Name) }
         }
         Move-Item -LiteralPath (Join-Path (Join-Path $source $folder) $entry.Name) -Destination $target
-        if ($entry.Kind -eq 'processing' -and $entry.Ref) { Write-GitKitTarget -Path $target -Ref $entry.Ref -Folder $entry.Name -Sha256 '' }
+        if ($entry.Kind -eq 'processing') { Write-GitKitTarget -Path $target -Ref $entry.Ref -Folder $entry.Name -Sha256 '' }
     }
     $actionsDir = ''
     if ($actionFiles.Count -gt 0) {
@@ -5109,6 +5282,7 @@ function Invoke-GitImport {
     }
     $verdictFile = Join-Path $fresh[0].FullName 'verdict.json'
     if (-not (Test-Path -LiteralPath $verdictFile)) {
+        Save-GitLoadedObjects -Setup $Setup -State $State -RunDir $fresh[0].FullName -RunId $fresh[0].Name -Commit $head.Sha -HeadFiles $headFiles -ToLoad $toLoad.ToArray() -Verdict $null
         Write-Line ("Прогон {0} без итога: состояние git не меняю, temp смотреть по прогону." -f $fresh[0].Name) 'Yellow'
         Save-GitImportResult -Setup $Setup -Ran $true -Run $fresh[0].Name -Code $runCode -Note 'прогон без итога' -Outcome 'noverdict' -Commit $head.Sha
         return $runCode
@@ -5128,10 +5302,12 @@ function Invoke-GitImport {
         Save-GitImportResult -Setup $Setup -Ran $true -Run $fresh[0].Name -Code $runCode -Note ('откат: ' + $decision) -Outcome 'rolledback' -Commit $head.Sha
     }
     elseif ($notLoaded.Count -gt 0) {
+        Save-GitLoadedObjects -Setup $Setup -State $State -RunDir $fresh[0].FullName -RunId $fresh[0].Name -Commit $head.Sha -HeadFiles $headFiles -ToLoad $toLoad.ToArray() -Verdict $result
         Write-Line ("Загрузилось не всё ({0}): {1} не соответствует {2}, состояние git не меняю." -f ($notLoaded -join ', '), $script:TempBase, $Setup.Branch) 'Yellow'
         Save-GitImportResult -Setup $Setup -Ran $true -Run $fresh[0].Name -Code $runCode -Note ('загрузилось не всё: ' + ($notLoaded -join ', ')) -Outcome 'partial' -Commit $head.Sha
     }
     else {
+        Save-GitLoadedObjects -Setup $Setup -State $State -RunDir $fresh[0].FullName -RunId $fresh[0].Name -Commit $head.Sha -HeadFiles $headFiles -ToLoad $toLoad.ToArray() -Verdict $result -SkipExtensions
         Set-GitLoaded -Setup $Setup -State $State -Commit $head.Sha -Run $fresh[0].Name
         Write-Line ("{0} теперь на {1}, коммит {2} (прогон {3}, вердикт {4})." -f $script:TempBase, $Setup.Branch, (Get-GitShort $head.Sha), $fresh[0].Name, $result.verdict) 'Green'
         Save-GitImportResult -Setup $Setup -Ran $true -Run $fresh[0].Name -Code $runCode -Note ('загрузка из git, коммит ' + (Get-GitShort $head.Sha)) -Outcome 'loaded' -Commit $head.Sha
@@ -5499,12 +5675,86 @@ function Invoke-GitTypical {
     [System.IO.File]::WriteAllText($statePath, (ConvertTo-Json -InputObject $state), $Utf8Bom)
 }
 
+function Save-GitLoadedObjects {
+    # Сохраняет пообъектно, что сам гейт уже успел загрузить в temp в этом прогоне (если отката не было).
+    # Для обработок пишем SHA-256 бинарного файла и отпечаток исходников в Git, для расширений - загруженный коммит.
+    param($Setup, $State, [string]$RunDir, [string]$RunId, [string]$Commit, [hashtable]$HeadFiles, $ToLoad, $Verdict = $null, [switch]$SkipExtensions)
+    if (-not $Commit) { return }
+    $rollbackLogs = @(Get-ChildItem -LiteralPath $RunDir -Filter 'rollback_*.log' -File -ErrorAction SilentlyContinue)
+    if ($rollbackLogs.Count -gt 0) { return }
+    $items = @()
+    $processings = @()
+    if ($null -ne $Verdict) {
+        $verdictRun = [string](Get-UiField $Verdict 'runId' '')
+        if ($verdictRun -and $verdictRun -ne $RunId) { return }
+        $decision = [string](Get-UiField $Verdict 'kitDecision' '')
+        if ($decision -eq 'rolledBack' -or $decision -eq 'rollbackFailed') { return }
+        if ($null -ne $Verdict.PSObject.Properties['kitItems']) { $items = @($Verdict.kitItems | Where-Object { $null -ne $_ }) }
+        if ($null -ne $Verdict.PSObject.Properties['kitProcessings']) { $processings = @($Verdict.kitProcessings | Where-Object { $null -ne $_ }) }
+    }
+    else {
+        $resumeFile = Join-Path $RunDir 'resume.json'
+        if (-not (Test-Path -LiteralPath $resumeFile)) { return }
+        try {
+            $resume = [System.IO.File]::ReadAllText($resumeFile, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF) | ConvertFrom-Json
+            $resumeRun = [string](Get-UiField $resume 'runId' '')
+            if ($resumeRun -and $resumeRun -ne $RunId) { return }
+            $kit = Get-UiField $resume 'kit' $null
+            if ($null -eq $kit) { return }
+            $items = @((Get-UiField $kit 'items' @()) | Where-Object { $null -ne $_ })
+            $processings = @((Get-UiField $kit 'processings' @()) | Where-Object { $null -ne $_ })
+        }
+        catch { Write-RunLog ("git: resume.json прогона {0} не прочитан: {1}" -f $RunId, $_.Exception.Message); return }
+    }
+    if (-not $State.Contains('loadedExtensions') -or $null -eq $State['loadedExtensions']) { $State['loadedExtensions'] = [hashtable]::new([StringComparer]::Ordinal) }
+    if (-not $State.Contains('loadedProcessings') -or $null -eq $State['loadedProcessings']) { $State['loadedProcessings'] = [hashtable]::new([StringComparer]::Ordinal) }
+    $wantedExt = @{}
+    $wantedProc = @()
+    if ($null -ne $ToLoad) {
+        foreach ($entry in $ToLoad) {
+            if ($null -eq $entry) { continue }
+            if ($entry.Kind -eq 'extension') { $wantedExt[[string]$entry.Name] = $true }
+            elseif ($entry.Kind -eq 'processing') { $wantedProc += $entry }
+        }
+    }
+    $changed = $false
+    if (-not $SkipExtensions) {
+        foreach ($item in $items) {
+            if (-not [bool](Get-UiField $item 'loaded' $false)) { continue }
+            $name = [string](Get-UiField $item 'name' '')
+            if (-not $name -or -not $wantedExt.ContainsKey($name)) { continue }
+            $State['loadedExtensions'][$name] = [ordered]@{ commit = $Commit; sourcePrint = (Get-GitFolderPrint $HeadFiles ('extensions/' + $name + '/')) }
+            $changed = $true
+        }
+    }
+    foreach ($proc in $processings) {
+        if (-not [bool](Get-UiField $proc 'loaded' $false)) { continue }
+        $sha = ([string](Get-UiField $proc 'loadedSha256' '')).ToLowerInvariant()
+        if ($sha -notmatch '^[0-9a-f]{64}$') { continue }
+        $folder = [string](Get-UiField $proc 'folder' '')
+        $ref = [string](Get-UiField $proc 'ref' '')
+        if (-not $folder) {
+            $procName = [string](Get-UiField $proc 'name' '')
+            $match = @($wantedProc | Where-Object { ($ref -and $_.Ref -eq $ref) -or ($procName -and $_.Name -eq $procName) } | Select-Object -First 1)
+            if ($match.Count -gt 0) { $folder = [string]$match[0].Name }
+        }
+        if (-not $folder) { continue }
+        $prefix = 'processings/' + $folder + '/'
+        $sourcePrint = Get-GitFolderPrint $HeadFiles $prefix
+        if (-not $sourcePrint) { continue }
+        $State['loadedProcessings'][$folder] = [ordered]@{ commit = $Commit; ref = $ref; sha256 = $sha; sourcePrint = $sourcePrint }
+        $changed = $true
+    }
+    if ($changed) { Save-GitState $Setup $State }
+}
+
 function Set-GitLoaded {
     # Сюда попадаем после сверки или завершённой загрузки. Оператор подтвердил замену либо коммит PR уже в main.
     param($Setup, $State, [string]$Commit, [string]$Run)
     $State['commit'] = $Commit
     $State['how'] = 'load'
     $State['run'] = $Run
+    $State['loadedExtensions'] = [hashtable]::new([StringComparer]::Ordinal)
     if ([string]$State['pendingCommit']) {
         foreach ($name in @('pendingBranch', 'pendingUrl', 'pendingCommit')) { $State[$name] = '' }
         $State['pendingNumber'] = 0

@@ -3691,7 +3691,9 @@ function Set-ResumeKitFields {
             $proc.IsNew = [string](Get-UiField $old 'isNew' 'unknown')
             $proc.Ref = [string](Get-UiField $old 'ref' '')
             $proc.ObjectName = [string](Get-UiField $old 'objectName' '')
+            $proc.TargetFolder = [string](Get-UiField $old 'folder' $proc.TargetFolder)
             $proc.AppliedSha256 = [string](Get-UiField $old 'appliedSha256' '')
+            $proc.LoadedSha256 = [string](Get-UiField $old 'loadedSha256' '')
             $proc | Add-Member -NotePropertyName KeepRoot -NotePropertyValue $true -Force
         }
         if ($script:ResumeRun.Reused.ContainsKey('load')) {
@@ -3716,7 +3718,7 @@ function Save-RunState {
             [ordered]@{
                 name = $_.Name; kind = $_.Kind; path = $_.Path; hash = [string]$_.Hash; inboxItem = [string]$_.InboxItem; file = [string]$_.File
                 fileName = [string]$_.FileName; objectName = [string]$_.ObjectName; ref = [string]$_.Ref; isNew = [string]$_.IsNew
-                targetRef = [string]$_.TargetRef; expectedTargetHash = [string]$_.ExpectedTargetHash; expectSha256 = [string]$_.ExpectSha256; appliedSha256 = [string]$_.AppliedSha256
+                targetRef = [string]$_.TargetRef; folder = [string]$_.TargetFolder; expectedTargetHash = [string]$_.ExpectedTargetHash; expectSha256 = [string]$_.ExpectSha256; appliedSha256 = [string]$_.AppliedSha256; loadedSha256 = [string]$_.LoadedSha256
                 oldVersion = [string]$_.OldVersion; newVersion = [string]$_.NewVersion; oldB64 = [string]$_.OldB64; oldFile = [string]$_.OldFile
                 tried = [bool]$_.Tried; touched = [bool]$_.Touched; loaded = [bool]$_.Loaded
             } })
@@ -7652,6 +7654,7 @@ function New-KitProcessing {
     # <путь>.gate.json (кладёт «Загрузить из git», раздел 5.26): в какой элемент справочника писать и какой sha256
     # должен быть у файла. Без него - как раньше: элемент с тем же именем объекта.
     $targetRef = ''
+    $targetFolder = ''
     $expectSha = ''
     $expectedTargetHash = ''
     $sidecar = $path.TrimEnd('\') + '.gate.json'
@@ -7659,6 +7662,7 @@ function New-KitProcessing {
         try {
             $target = [System.IO.File]::ReadAllText($sidecar, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF) | ConvertFrom-Json
             if ($null -ne $target.PSObject.Properties['ref']) { $targetRef = [string]$target.ref }
+            if ($null -ne $target.PSObject.Properties['folder']) { $targetFolder = [string]$target.folder }
             if ($null -ne $target.PSObject.Properties['expectedTargetHash']) {
                 $expectedTargetHash = [string]$target.expectedTargetHash
                 if (-not $targetRef -or $expectedTargetHash -notmatch '^(absent|[a-f0-9]{64})$' -or [string]$target.sha256 -notmatch '^[a-f0-9]{64}$' -or $Entry.Kind -ne 'epf') {
@@ -7674,7 +7678,7 @@ function New-KitProcessing {
         Name = $name; Kind = [string]$Entry.Kind; Path = $path; Xml = $xml; FileName = $fileName; File = $source
         IsReport = $isReport; What = $what; Tried = $false; Touched = $false; Loaded = $false; IsNew = 'unknown'; Ref = ''; ObjectName = ''
         OldVersion = ''; NewVersion = ''; OldB64 = ''; OldFile = ''; InboxItem = (Get-EntryInboxItem $Entry)
-        TargetRef = $targetRef; ExpectSha256 = $expectSha; ExpectedTargetHash = $expectedTargetHash; AppliedSha256 = ''; Registration = ''
+        TargetRef = $targetRef; TargetFolder = $targetFolder; ExpectSha256 = $expectSha; ExpectedTargetHash = $expectedTargetHash; AppliedSha256 = ''; LoadedSha256 = ''; Registration = ''
     }
 }
 
@@ -8415,6 +8419,7 @@ foreach ($item in $kitItems) {
     $proceed = Add-SimpleStep -Name ("Обновить конфигурацию БД {0}" -f $item.Name) -Result $result -Blocking $true
     # Загружено - только когда и загрузка, и обновление БД прошли: по этому «Загрузить из git» решает, на main ли temp.
     $item.Loaded = $proceed
+    if ($item.Loaded) { Save-RunState }
     if (-not $proceed -and $null -ne $script:UpdateBlockers -and @($script:UpdateBlockers).Count -gt 0) {
         $lastStep = $script:Steps[$script:Steps.Count - 1]
         $lastStep.detail = $lastStep.detail + '. Мешали: ' + (@($script:UpdateBlockers) -join '; ')
@@ -8464,10 +8469,14 @@ for ($procIndex = 0; $procIndex -lt $kitProcessings.Count; $procIndex++) {
         $proc.File = $builtFile
     }
 
-    # Файл целиком (раздел 5.26): ставится только с тем sha256, что записан в git.
-    if ($null -ne $proc.PSObject.Properties['ExpectSha256'] -and $proc.ExpectSha256) {
+    # SHA-256 загружаемого файла считаем всегда: для binaries сверяем с git, для остальных запоминаем после записи.
+    $actualSha = ''
+    if ($proc.File -and (Test-Path -LiteralPath $proc.File)) {
         $sha = [System.Security.Cryptography.SHA256]::Create()
         try { $actualSha = -join @($sha.ComputeHash([System.IO.File]::ReadAllBytes($proc.File)) | ForEach-Object { $_.ToString('x2') }) } finally { $sha.Dispose() }
+    }
+    # Файл целиком (раздел 5.26): ставится только с тем sha256, что записан в git.
+    if ($null -ne $proc.PSObject.Properties['ExpectSha256'] -and $proc.ExpectSha256) {
         if ($actualSha -ne $proc.ExpectSha256) {
             Add-StepResult -Name $registerName -Status 'FAIL' -Detail ("SHA-256 файла {0}, а в Git записан {1}. Регистрация остановлена до записи. Получи заново файл из проверяемого коммита и сверь его контрольную сумму." -f $actualSha, $proc.ExpectSha256)
             $proceed = $false
@@ -8557,6 +8566,8 @@ for ($procIndex = 0; $procIndex -lt $kitProcessings.Count; $procIndex++) {
     else {
         Add-StepResult -Name $registerName -Status 'OK' -Detail ($detail + '; объект подключён, проверка завершена') -Log $session.ResultFile -Seconds $session.Seconds
         $proc.Loaded = $true
+        $proc.LoadedSha256 = $actualSha
+        Save-RunState
     }
 }
 
@@ -9129,7 +9140,7 @@ function Write-RunSummary {
         kit         = $Kit
         kitItems    = @($kitItems | ForEach-Object { [pscustomobject]@{ name = $_.Name; kind = $_.Kind; version = $_.Version; source = $_.Source; label = $_.Label; path = $_.Path; wasInBase = $_.WasInBase; loadTried = [bool]$_.LoadTried; touched = [bool]$_.Touched; loaded = [bool]$_.Loaded } })
         kitSource   = $KitSource
-        kitProcessings = @($kitProcessings | ForEach-Object { [pscustomobject]@{ name = $_.Name; kind = $_.Kind; fileName = $_.FileName; isReport = $_.IsReport; path = $_.Path; file = $_.File; objectName = $_.ObjectName; ref = $_.Ref; isNew = $_.IsNew; oldVersion = $_.OldVersion; newVersion = $_.NewVersion; oldB64 = $_.OldB64; oldFile = $_.OldFile; touched = $_.Touched; tried = [bool]$_.Tried; loaded = [bool]$_.Loaded; targetRef = [string](Get-UiField $_ 'TargetRef' ''); expectSha256 = [string](Get-UiField $_ 'ExpectSha256' ''); registration = [string](Get-UiField $_ 'Registration' '') } })
+        kitProcessings = @($kitProcessings | ForEach-Object { [pscustomobject]@{ name = $_.Name; kind = $_.Kind; fileName = $_.FileName; isReport = $_.IsReport; path = $_.Path; file = $_.File; objectName = $_.ObjectName; ref = $_.Ref; isNew = $_.IsNew; oldVersion = $_.OldVersion; newVersion = $_.NewVersion; oldB64 = $_.OldB64; oldFile = $_.OldFile; touched = $_.Touched; tried = [bool]$_.Tried; loaded = [bool]$_.Loaded; targetRef = [string](Get-UiField $_ 'TargetRef' ''); folder = [string](Get-UiField $_ 'TargetFolder' ''); expectSha256 = [string](Get-UiField $_ 'ExpectSha256' ''); loadedSha256 = [string](Get-UiField $_ 'LoadedSha256' ''); registration = [string](Get-UiField $_ 'Registration' '') } })
         verdict     = $verdict
         failed      = $failed.Count
         warned      = $warned.Count
