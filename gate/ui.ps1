@@ -53,6 +53,11 @@ $script:UiTelemetryLogCategory = ''
 $script:UiProgressSent = $null
 $script:UiKeys = @('1', '2', '3', '4', '5', '6', '7', '8', '9') + @([char[]]'abcdefghijklmnopqrstuvwxyz' | ForEach-Object { [string]$_ })
 
+function Set-UiOperation {
+    param($Operation)
+    $script:UiOperation = $Operation
+}
+
 function Initialize-Ui {
     # Channel - папка канала ci.exe: тогда меню и вопросы рисует ci.exe. Без него - меню консоли, клавишами.
     param([string]$Channel = '')

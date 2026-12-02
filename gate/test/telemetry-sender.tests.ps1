@@ -93,8 +93,8 @@
         $gh = Get-FakeGh $sb
         . (Join-Path $sb 'publish.ps1') -Config (Join-Path $sb 'unused')
         . (Join-Path $sb 'operations.ps1')
-        $op = Start-GateOperation $settings $testProfile 'Prepare' -LocalOnly
-        Write-OperationEvent $op 'finish' @{status='completed'}
+        $op = Start-GateOperation $settings $testProfile 'update-gate' -LocalOnly
+        Write-OperationEvent $op 'finish' @{status='updated';exitCode=10}
         $oldFake = $env:CI_FAKE_GITHUB
         $oldGetHead = (Get-Command Get-GhHead).ScriptBlock
         $probe = @{attempts=0; sleeps=@()}
@@ -119,6 +119,8 @@
         Check ($probe.attempts -eq 3 -and ($probe.sleeps -join ',') -eq '2,71') 'отправитель не учёл backoff и время повторного запроса GitHub'
         $tree = Get-GhFiles $gh (Get-GhHead $gh 'gate-runs').Sha
         $prefix = 'operations/' + (Split-Path -Leaf $op.Dir) + '/'
+        $final = $utf8.GetString((Get-GhBlob $gh $tree[$prefix+'status.json'])) | ConvertFrom-Json
+        Check ($final.status -eq 'completed' -and $final.outcome -eq 'updated' -and $final.exitCode -eq 10) 'код перезапуска обновлённого гейта принят за ошибку'
         Check ($tree.ContainsKey($prefix+'00001-finish.json') -and [IO.File]::Exists((Join-Path $op.Dir 'finished.sent'))) 'после восстановления связи потерялся итог'
     }
 }
@@ -159,5 +161,42 @@
         Write-OperationEvent $op 'step' @{run=$oldRun}
         $a = Read-OperationQueue $spool $firstRoute @() $true $true $false
         Check (-not @($a.Changes | Where-Object Path -like 'live/*').Count) 'при RunProgressToGit=false отправляется текстовое зеркало'
+    }
+}
+
+@{
+    Name = 'telemetry-sender-current-eta'
+    Text = 'Повторный замер на том же шаге заменяет устаревшие оценки, при завершении время до конца отсутствует'
+    Run = {
+        param($Name)
+        $sb = New-GitSandbox $Name -Extra @{RunProgressToGit=$true;RunFilesRepo='owner/ext'}
+        $profileFile = Join-Path $sb 'config.psd1'
+        $settings = Import-PowerShellDataFile $profileFile
+        $gh = Get-FakeGh $sb
+        . (Join-Path $sb 'publish.ps1') -Config (Join-Path $sb 'unused')
+        . (Join-Path $sb 'operations.ps1')
+        $op = Start-GateOperation $settings $profileFile 'run' -LocalOnly
+        $spool = Get-OperationRoot $settings
+        $route = Get-OperationRoute $settings
+        $initial = @{title='Загрузка';status='running';step=1;total=1;stepEtaSeconds=4;etaSeconds=9;etaUnknown=1}
+        Write-OperationEvent $op 'step' $initial
+        Send-OperationBatch $gh 'gate-runs' (Read-OperationQueue $spool $route @() $false)
+
+        Write-OperationEvent $op 'step' @{title='Загрузка';status='running';step=1;total=1;stepEtaSeconds=1}
+        $batch = Read-OperationQueue $spool $route @() $false
+        $state = $batch.Checkpoints[$op.Dir]
+        Check ($state.stepEtaSeconds -eq 1 -and -not $state.Contains('etaSeconds') -and -not $state.Contains('etaUnknown')) 'исчезнувшая оценка всего прогона осталась в снимке'
+        Send-OperationBatch $gh 'gate-runs' $batch
+
+        Write-OperationEvent $op 'step' @{title='Загрузка';status='running';step=1;total=1}
+        $batch = Read-OperationQueue $spool $route @() $false
+        Check (-not $batch.Checkpoints[$op.Dir].Contains('stepEtaSeconds')) 'после превышения обычной длительности показывается старая оценка шага'
+        Send-OperationBatch $gh 'gate-runs' $batch
+
+        Write-OperationEvent $op 'step' $initial
+        Write-OperationEvent $op 'finish' @{status='warning';exitCode=2}
+        $batch = Read-OperationQueue $spool $route @() $false
+        $final = $batch.Checkpoints[$op.Dir]
+        Check ($final.status -eq 'warning' -and $final.exitCode -eq 2 -and -not $final.Contains('stepEtaSeconds') -and -not $final.Contains('etaSeconds') -and -not $final.Contains('etaUnknown')) 'итог с предупреждением сохранил ETA или был принят за ошибку'
     }
 }

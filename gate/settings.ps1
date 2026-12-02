@@ -45,7 +45,7 @@ if (-not (Test-Path -LiteralPath $configPath)) {
 $settingsOperation = $null
 try { $settingsOperation = Start-GateOperation (Read-PublishConfig $configPath) $configPath 'settings' }
 catch { Write-Warning 'Не удалось открыть журнал настроек. Проверьте файлы профиля.' }
-$script:UiOperation = $settingsOperation
+Set-UiOperation $settingsOperation
 $settingsOutcome = 'failed'
 try {
 Write-OperationEvent $settingsOperation 'step' @{title='Настройки гейта'}

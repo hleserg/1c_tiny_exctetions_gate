@@ -84,6 +84,39 @@ exit 7
         }
     }
     @{
+        Name='telemetry-other-nightly-warning'
+        Text='Жёлтый прогон даёт WARN и код 2; ошибка загрузки видна отдельно при успешном запасном прогоне'
+        Run={
+            param($Name)
+            foreach ($importFailure in @($false,$true)) {
+                $cfg = @{RunFilesRepo='owner/private'; PublishOperations=$true; NightlyDeniedFrom=0; NightlyDeniedTo=0}
+                $code = 2
+                $verdict = 'YELLOW'
+                if ($importFailure) { $cfg.ExtensionsRepo = 'owner/ext'; $code = 0; $verdict = 'GREEN' }
+                $sb = New-Sandbox ($Name + '-' + $verdict) $cfg
+                Disable-TestOperationSender $sb
+                [IO.File]::WriteAllText((Join-Path $sb 'deploy.ps1'), 'exit 3', $utf8Bom)
+                $child = @'
+param($OnNotGreen,$OnSessions,$ParentOperationId)
+$dir = Join-Path $PSScriptRoot 'runs/20010101-120000'
+[void][IO.Directory]::CreateDirectory($dir)
+[IO.File]::WriteAllText((Join-Path $dir 'verdict.json'), '{"verdict":"VERDICT"}')
+exit CODE
+'@
+                [IO.File]::WriteAllText((Join-Path $sb 'run.ps1'), $child.Replace('VERDICT',$verdict).Replace('CODE',[string]$code), $utf8Bom)
+                $result = Invoke-Script -Sandbox $sb -Script 'nightly.ps1'
+                $events = @(Read-TestEntryEvents $sb 'nightly')
+                $errors = @($events | Where-Object event -eq 'fail')
+                $last = [IO.File]::ReadAllText((Join-Path $sb 'nightly/last.json')) | ConvertFrom-Json
+                Check ($result.ExitCode -eq $code -and $last.exitCode -eq $code -and $last.verdict -eq $verdict) 'код или вердикт ночного скрипта изменился'
+                Check ($events[-2].event -eq 'warn' -and $events[-1].status -eq 'warning' -and $events[-1].exitCode -eq $code) 'нет предупреждения и его финального состояния'
+                if ($importFailure) {
+                    Check ($errors.Count -eq 1 -and $errors[0].stage -eq 'import' -and $errors[0].exitCode -eq 3) 'потеряна ошибка загрузки перед запасным прогоном'
+                } else { Check ($errors.Count -eq 0) 'жёлтый вердикт опубликован как ошибка' }
+            }
+        }
+    }
+    @{
         Name='telemetry-other-worker'
         Text='Изолированный Work регистрирует отказ проверки профиля до 1С без запуска отправщика и без реквизитов базы'
         Run={

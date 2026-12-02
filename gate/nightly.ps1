@@ -173,6 +173,7 @@ if (Test-Path -LiteralPath $runsRoot) { foreach ($dir in @(Get-ChildItem -Litera
 $output = @()
 $exitCode = 0
 $gitRan = $false
+$importFailed = $false
 $mode = 'Текущее состояние базы'
 $commit = ''
 $importRun = ''
@@ -189,7 +190,6 @@ if ($extensionsRepo -and (Test-Path -LiteralPath (Join-Path $Root 'deploy.ps1'))
     $output += @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root 'deploy.ps1') -GitImport -GitUnattended @childArguments 2>&1)
     $exitCode = $LASTEXITCODE
     $ErrorActionPreference = 'Stop'
-    if ($exitCode -ne 0) { Write-OperationEvent $nightOperation 'warn' @{stage='import';status='failed'} }
     if (Test-Path -LiteralPath $importFile) {
         try {
             $import = [System.IO.File]::ReadAllText($importFile, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF) | ConvertFrom-Json
@@ -204,6 +204,10 @@ if ($extensionsRepo -and (Test-Path -LiteralPath (Join-Path $Root 'deploy.ps1'))
         catch { $output += ('Не удалось прочитать итог загрузки из Git. Проверьте файл {0} и вывод импорта в {1}. {2}' -f $importFile, $logFile, $_.Exception.Message) }
     }
     else { $output += 'Загрузка из git не дошла до итога (см. вывод выше): ночной прогон - «как есть».' }
+    if (-not $gitRan -and $exitCode -ne 0) {
+        $importFailed = $true
+        Write-OperationEvent $nightOperation 'fail' @{stage='import';status='failed';exitCode=$exitCode}
+    }
 }
 if (-not $gitRan) {
     $ErrorActionPreference = 'Continue'
@@ -245,12 +249,17 @@ $record = [ordered]@{
 $modeText = $mode
 if ($commit) { $modeText += (' · ' + $commit) }
 Write-Host ("Ночной прогон: {4}, вердикт {0}, прогон {1}, код {2}. Вывод - {3}" -f $verdict, $runId, $exitCode, $logFile, $modeText)
-if ($exitCode -eq 0) { $nightOutcome = 'completed' }
+# Код 2 у обычного run.ps1 означает жёлтый вердикт. У импорта дополнительно сверяем итог его прогона.
+if ($exitCode -eq 2 -and (-not $gitRan -or $verdict -eq 'YELLOW')) { $nightOutcome = 'warning' }
+elseif ($exitCode -eq 0) {
+    $nightOutcome = if ($importFailed -or $verdict -eq 'YELLOW') { 'warning' } else { 'completed' }
+}
 exit $exitCode
 } catch {
     $exitCode = 1
     throw
 } finally {
+    if ($nightOutcome -eq 'warning') { Write-OperationEvent $nightOperation 'warn' @{status='warning';exitCode=$exitCode} }
     if ($nightOutcome -eq 'failed') { Write-OperationEvent $nightOperation 'fail' @{status='failed';exitCode=$exitCode} }
     $fields = @{status=$nightOutcome;exitCode=$exitCode}
     if ($runId) {

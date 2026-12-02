@@ -282,8 +282,15 @@ function Update-OperationSnapshot {
     if (($Record.Contains('title') -and $Record.title -ne $State['title']) -or ($Record.Contains('step') -and $Record.step -ne $State['step'])) {
         foreach ($key in 'step','done','unitsTotal','stepEtaSeconds','etaSeconds','etaUnknown') { $State.Remove($key) }
     }
-    foreach ($key in 'parentOperationId','run','title','step','total','steps','done','unitsTotal','stepEtaSeconds','etaSeconds','etaUnknown','artifacts','pendingArtifacts') {
+    foreach ($key in 'parentOperationId','run','title','step','total','steps','done','unitsTotal','artifacts','pendingArtifacts') {
         if ($Record.Contains($key)) { $State[$key] = $Record[$key] }
+    }
+    # У очередного замера на том же шаге оценка может исчезнуть, например при
+    # превышении обычного времени. Служебные события между замерами её не меняют.
+    $sample = $Record.event -eq 'step' -and $Record['status'] -in @('running','OK','WARN','FAIL','SKIP')
+    foreach ($key in 'stepEtaSeconds','etaSeconds','etaUnknown') {
+        if ($Record.event -ne 'finish' -and $Record.Contains($key)) { $State[$key] = $Record[$key] }
+        elseif ($sample -or $Record.event -eq 'finish') { $State.Remove($key) }
     }
     if ($Record['status'] -eq 'waitingForOperator') {
         $State.status = 'waitingForOperator'
@@ -307,6 +314,12 @@ function Update-OperationSnapshot {
         $State.status = switch ($Record['status']) {
             { $_ -in @('warning','crashed','failed','cancelled','interrupted') } { $_; break }
             { $_ -in @('blocked','partial','pending','difference') } { 'warning'; break }
+            'updated' {
+                # update.ps1 возвращает 10, чтобы ci.exe перезапустил обновлённый гейт.
+                if (-not $Record['exitCode'] -or ($Record.operation -eq 'update-gate' -and $Record['exitCode'] -eq 10)) { 'completed' }
+                else { 'failed' }
+                break
+            }
             default { if ($Record['exitCode']) { 'failed' } else { 'completed' } }
         }
         $State.wait = $null

@@ -3,6 +3,52 @@
 
 @(
     @{
+        Name = 'operation-report-isolate-local-errors'
+        Text = 'повреждённый запрос, чужой профиль и занятая папка пропускаются; при общей недоступности GitHub отправляется один запрос'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name -Config @{RunReportRepo='owner/reports'; GitHubTokenPassFile='token.dat'}
+            $config = Join-Path $sb 'config.psd1'
+            $publisher = Join-Path $sb 'publish.ps1'
+            . (Join-Path $sb 'operation-report.ps1')
+            $previousHttp = $env:CI_FAKE_HTTP
+            $lease = $null
+            try {
+                $env:CI_FAKE_HTTP = (New-Item -ItemType Directory -Path (Join-Path $sb 'http')).FullName
+                [IO.File]::WriteAllText((Join-Path $sb 'token.dat'), (ConvertTo-SecureString 'fixture-key' -AsPlainText -Force | ConvertFrom-SecureString))
+                $markers = @()
+                foreach ($n in 1..5) {
+                    $dir = (New-Item -ItemType Directory -Force -Path (Join-Path $sb ('runs/20200101-00000{0}/dispatch' -f $n))).FullName
+                    $marker = Join-Path $dir 'end.pending'
+                    $markers += $marker
+                    Save-GateReportJson $marker @{kind='crash';reason='Ошибка проверки';repo='owner/reports'}
+                }
+                $damaged = '{bad-"fixture-sensitive-value"'
+                [IO.File]::WriteAllText($markers[0], $damaged)
+                Save-GateReportJson $markers[1] @{kind='crash';reason='';repo='owner/another'}
+                $lease = [IO.File]::Open((Join-Path (Split-Path -Parent $markers[2]) 'queue.lock'), 'OpenOrCreate','ReadWrite','None')
+                $offline = Join-Path $env:CI_FAKE_HTTP 'dispatch-fail.txt'
+                [IO.File]::WriteAllText($offline, 'offline')
+                $diagnostic = @(& $publisher -Pending -Config $config 3>&1) -join ' '
+                $requests = [IO.File]::ReadAllLines((Join-Path $env:CI_FAKE_HTTP 'requests.log'))
+                Check ($requests.Count -eq 1) 'при недоступном GitHub очередь должна остановиться после первого POST'
+                Check (-not $diagnostic.Contains('fixture-sensitive-value')) 'в диагностике напечатаны байты повреждённого запроса'
+                Remove-Item -LiteralPath $offline
+                & $publisher -Pending -Config $config
+                $arrived = @(Get-ChildItem $env:CI_FAKE_HTTP -Filter 'dispatch-*.json' | Sort-Object Name | ForEach-Object {
+                    ([IO.File]::ReadAllText($_.FullName) | ConvertFrom-Json).client_payload.run
+                })
+                Check (($arrived -join ',') -eq '20200101-000004,20200101-000005') 'ошибка одного прогона помешала доставить исправные отчёты'
+                Check ([IO.File]::ReadAllText($markers[0]) -ceq $damaged) 'повреждённый запрос должен остаться на диске без изменений'
+                Check ([IO.File]::Exists($markers[1]) -and [IO.File]::Exists($markers[2])) 'чужой или занятый запрос потерян'
+                Check (-not [IO.File]::Exists($markers[3]) -and -not [IO.File]::Exists($markers[4])) 'принятые запросы не удалены из очереди'
+            } finally {
+                if ($lease) { $lease.Dispose() }
+                $env:CI_FAKE_HTTP = $previousHttp
+            }
+        }
+    }
+    @{
         Name = 'operation-report-background'
         Text = 'фоновая отправка: ошибка вердикта, очередь аварии, досылка по порядку, откат отправителя во время самообновления'
         Run = {

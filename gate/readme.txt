@@ -2165,7 +2165,7 @@ durationSeconds, user, gateVersion. Для старых прогонов без 
   операции до присвоения номера прогона. Для монитора рядом лежат status.json и отдельные
   события. По heartbeatAt видна свежесть записи, по waitId — ответ на конкретный вопрос.
   При RunProgressToGit ход прогона доступен по прежнему пути live/<номер>.txt. Контракт событий
-  и пример чтения изменений ветки приведены в docs/operation-telemetry.md репозитория ядра;
+  и пример чтения изменений ветки приведены в файле operation-telemetry.md рядом с гейтом;
 - папка runs/<прогон>/ - все текстовые файлы папки прогона целиком, с подпапками
   (.txt, .log, .json, .jsonl, .md, .csv, .tsv): report.txt, summary.txt, run.log,
   selfcheck-*.journal.txt, *.new.txt, coverage.txt, actions\log.txt и прочие. Не выкладываются

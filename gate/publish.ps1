@@ -72,10 +72,12 @@ if ($InstalledRoot) {
 function Get-PublishToken {
     # Токен GitHub из файла DPAPI (как пароли гейта). В вывод и журналы не попадает.
     param([string]$PassFile)
-    if (-not $PassFile) { throw 'нет токена GitHub: «Настройки - Обновление гейта и git», GitHubTokenPassFile' }
-    $path = $PassFile
-    if (-not [System.IO.Path]::IsPathRooted($path)) { $path = Join-Path $Root $path }
-    return (Read-GateTokenFile $path)
+    try {
+        if (-not $PassFile) { throw 'нет токена GitHub: «Настройки - Обновление гейта и git», GitHubTokenPassFile' }
+        $path = $PassFile
+        if (-not [System.IO.Path]::IsPathRooted($path)) { $path = Join-Path $Root $path }
+        return (Read-GateTokenFile $path)
+    } catch { $_.Exception.Data['GateReportSharedFailure'] = $true; throw }
 }
 
 #endregion
@@ -588,7 +590,9 @@ function Send-RunEvent {
             $hint = ''
             if ($code -eq 401) { $hint = ': токен не подходит или истёк' }
             elseif ($code -eq 403 -or $code -eq 404) { $hint = (': у токена нет права Contents: write на {0} или нет такого репозитория' -f $Repo) }
-            throw ("GitHub ответил {0}{1} ({2})" -f $code, $hint, $apiText)
+            $failure = [InvalidOperationException]::new(("GitHub ответил {0}{1} ({2})" -f $code, $hint, $apiText))
+            if ($code -in @(400, 413, 422)) { $failure.Data['GateReportBadPayload'] = $true }
+            throw $failure
         }
     }
     finally { $response.Close() }
@@ -684,7 +688,11 @@ function Send-ReportParts {
         $packet.body = $parts[$i]
         $json = ConvertTo-Json -InputObject @{ event_type = 'gate-run'; client_payload = $packet } -Compress -Depth 6
         if ($Utf8NoBom.GetByteCount($json) -gt $PayloadLimitBytes) { throw 'Размер части отчёта после упаковки превышает предел GitHub. Откройте локальный отчёт и передайте его номер разработчику гейта для проверки разбиения.' }
-        Send-RunEvent -Repo $Repo -Token $Token -Json $json
+        try { Send-RunEvent -Repo $Repo -Token $Token -Json $json }
+        catch {
+            if (-not $_.Exception.Data['GateReportBadPayload']) { $_.Exception.Data['GateReportSharedFailure'] = $true }
+            throw
+        }
         $State['sentPart'] = $i + 1
         Save-PublishState $Dir $State
     }
@@ -703,24 +711,24 @@ function Publish-Operation {
             catch [IO.IOException] {
                 # Досылка могла взять блокировку до появления result.json. Финальный фоновый
                 # процесс перечитает его после выхода досылки. Старый синхронный режим не ждёт.
-                if ($Recover -or -not (Test-GateBackgroundReport $Settings) -or [datetime]::UtcNow -ge $deadline) { return $true }
+                if ($Recover -or -not (Test-GateBackgroundReport $Settings) -or [datetime]::UtcNow -ge $deadline) { return 'deferred' }
                 Start-Sleep -Milliseconds 100
             }
         }
         $launch = (Read-TextFile (Join-Path $Dir 'operation.json')) | ConvertFrom-Json
-        if ($launch.repo -ne $Repo) { return $true }
+        if ($launch.repo -ne $Repo) { return 'deferred' }
         $state = Get-PublishState $Dir
-        if ($state['sent'] -and $state['wanted'] -eq $state['sent']) { return $true }
+        if ($state['sent'] -and $state['wanted'] -eq $state['sent']) { return 'sent' }
         $resultPath = Join-Path $Dir 'result.json'
         if (-not [IO.File]::Exists($resultPath)) {
-            if (-not $Recover -or (Test-RunAlive $Dir)) { return $true }
+            if (-not $Recover -or (Test-RunAlive $Dir)) { return 'deferred' }
             $forward = Read-TextFile (Join-Path $Dir 'forward.json')
             if ($forward) {
                 $runId = ($forward | ConvertFrom-Json).run
                 if ($runId -match '^\d{8}-\d{6}$') {
                     $runPath = Join-Path (Get-GateReportRoot $Settings) $runId
                     $runLaunch = Read-TextFile (Join-Path $runPath 'run-launch.json')
-                    if ([IO.File]::Exists((Join-Path $runPath 'pid.txt')) -and $runLaunch -and (Get-JsonText ($runLaunch | ConvertFrom-Json) 'origin') -eq (Split-Path -Leaf $Dir)) { return $true }
+                    if ([IO.File]::Exists((Join-Path $runPath 'pid.txt')) -and $runLaunch -and (Get-JsonText ($runLaunch | ConvertFrom-Json) 'origin') -eq (Split-Path -Leaf $Dir)) { return 'deferred' }
                 }
             }
             $last = [IO.File]::GetLastWriteTimeUtc((Join-Path $Dir 'operation.json'))
@@ -741,8 +749,9 @@ function Publish-Operation {
         $state['sent'] = $kind
         $state['error'] = ''
         Save-PublishState $Dir $state
-        return $true
+        return 'sent'
     } catch {
+        $sharedFailure = $_.Exception.Data['GateReportSharedFailure']
         $reason = $_.Exception.Message
         if ($null -eq $secrets) { $secrets = Get-PublishSecrets -Settings $Settings -Token '' }
         $message = 'Не удалось отправить итог операции {0} в {1}. {2}. После исправления запустите publish.ps1 -Pending с тем же профилем или дождитесь следующего запуска гейта.' -f (Split-Path -Leaf $Dir), $Repo, $reason
@@ -752,12 +761,13 @@ function Publish-Operation {
             Save-PublishState $Dir $state
         }
         Write-Warning $message
-        return $false
+        if ($sharedFailure) { return 'unavailable' }
+        return 'deferred'
     } finally { if ($null -ne $lease) { $lease.Dispose() } }
 }
 
 function Publish-Run {
-    # Отправить итог одного прогона. Возвращает $true, если ушло. Сбой - в выводе и в run.log, не исключением.
+    # sent - доставлено, deferred - проблема этой папки, unavailable - недоступен общий сервис или токен.
     # Файлы прогона (RunFilesRepo) уходят до события: ссылка на них - в тексте итога; их сбой событию не мешает.
     param([string]$Dir, [string]$Kind, [string]$Reason, [string]$Repo, [string]$TokenFile, [hashtable]$Settings = @{}, [switch]$Retry)
     try { $lease = [IO.File]::Open((Join-Path $Dir 'publish.lock'), 'OpenOrCreate', 'ReadWrite', 'None') }
@@ -768,11 +778,11 @@ function Publish-Run {
             $masked = Protect-GateReportText $Reason (Get-PublishSecrets -Settings $Settings -Token '')
             Save-GateReportJson (Join-Path $Dir 'end.pending') @{ kind = $Kind; reason = $masked }
         }
-        return $false
+        return 'deferred'
     }
     try {
         $state = Get-PublishState $Dir
-        if ($Retry -and $state['wanted'] -eq $Kind -and $state['sent'] -eq $Kind) { return $true }
+        if ($Retry -and $state['wanted'] -eq $Kind -and $state['sent'] -eq $Kind) { return 'sent' }
         if ($state['wanted'] -ne $Kind -or $state['sent'] -eq $Kind) { $state['sentPart'] = 0 }
         $secrets = Get-PublishSecrets -Settings $Settings -Token ''
         $Reason = Protect-GateReportText $Reason $secrets
@@ -794,21 +804,23 @@ function Publish-Run {
             $sentMsg = "Итог прогона {0} ушёл в GitHub ({1})." -f (Split-Path -Leaf $Dir), $Repo
             if ($null -ne (Get-Command -Name 'Write-UiStyled' -CommandType Function -ErrorAction SilentlyContinue)) { Write-UiStyled -Text $sentMsg -Color 'DarkGray' } else { Write-Host $sentMsg -ForegroundColor DarkGray }
             Write-PublishLog $Dir ("Итог прогона ушёл в GitHub ({0}): {1}" -f $Repo, $Kind)
-            return $true
+            return 'sent'
         }
         catch {
+            $sharedFailure = $_.Exception.Data['GateReportSharedFailure']
             $state['error'] = Protect-GateReportText $_.Exception.Message $secrets -LiteralValues @($token)
             Save-PublishState $Dir $state
             $failMsg = "Итог прогона {0} в GitHub не ушёл: {1}. После исправления запустите publish.ps1 -Pending с тем же профилем. Гейт также повторит отправку при следующем запуске." -f (Split-Path -Leaf $Dir), $state['error']
             if ($null -ne (Get-Command -Name 'Write-UiStyled' -CommandType Function -ErrorAction SilentlyContinue)) { Write-UiStyled -Text $failMsg -Color 'Yellow' } else { Write-Host $failMsg -ForegroundColor Yellow }
             Write-PublishLog $Dir ("Итог прогона в GitHub не ушёл ({0}): {1}" -f $Kind, $state['error'])
-            return $false
+            if ($sharedFailure) { return 'unavailable' }
+            return 'deferred'
         }
     } finally { $lease.Dispose() }
 }
 
 function Send-QueuedRunReport {
-    param([string]$Dir, [string]$Repo, [string]$TokenFile, [hashtable]$Settings)
+    param([string]$Dir, [string]$Repo, [string]$TokenFile, [hashtable]$Settings, [switch]$SkipBusy)
     $outbox = Join-Path $Dir 'dispatch'
     # Второй процесс может прийти при отправке вердикта. Очередь и запись принятой части
     # переживают остановку отправителя; процесс прогона этой блокировки не ждёт.
@@ -818,7 +830,7 @@ function Send-QueuedRunReport {
     while (-not $lease) {
         try { $lease = [IO.File]::Open($leasePath, 'OpenOrCreate', 'ReadWrite', 'None') }
         catch [IO.IOException] {
-            if ([datetime]::UtcNow -ge $deadline) { return $false }
+            if ($SkipBusy -or [datetime]::UtcNow -ge $deadline) { return 'deferred' }
             Start-Sleep -Milliseconds 200
         }
     }
@@ -826,13 +838,22 @@ function Send-QueuedRunReport {
         foreach ($name in 'verdict.pending','end.pending') {
             $path = Join-Path $outbox $name
             $text = Read-TextFile $path
-            if (-not $text) { continue }
+            if (-not $text -and -not [IO.File]::Exists($path)) { continue }
             $request = $text | ConvertFrom-Json
-            if ($request.repo -ne $Repo) { return $false }
-            if (-not (Publish-Run $Dir $request.kind $request.reason $Repo $TokenFile $Settings -Retry)) { return $false }
+            $kinds = @('final','crash')
+            if ($name -eq 'verdict.pending') { $kinds = @('verdict') }
+            if (-not $request.repo -or $request.kind -notin $kinds -or $request.reason -isnot [string]) {
+                throw 'Повреждён запрос очереди отчётов.'
+            }
+            if ($request.repo -ne $Repo) { return 'deferred' }
+            $delivery = Publish-Run $Dir $request.kind $request.reason $Repo $TokenFile $Settings -Retry
+            if ($delivery -ne 'sent') { return $delivery }
             [IO.File]::Delete($path)
         }
-        return $true
+        return 'sent'
+    } catch {
+        Write-Warning ("Досылка прогона {0} отложена. Проверьте файлы в папке dispatch. Запрос сохранён." -f (Split-Path -Leaf $Dir))
+        return 'deferred'
     } finally { $lease.Dispose() }
 }
 
@@ -931,7 +952,9 @@ if ($Pending) {
     if (Test-Path -LiteralPath $operations) {
         foreach ($dir in @(Get-ChildItem -LiteralPath $operations -Directory | Sort-Object Name)) {
             if (-not [IO.File]::Exists((Join-Path $dir.FullName 'operation.json'))) { continue }
-            if (-not (Publish-Operation $dir.FullName $repoName $tokenFile $cfg -Recover)) { break }
+            try { $delivery = Publish-Operation $dir.FullName $repoName $tokenFile $cfg -Recover }
+            catch { Write-Warning ("Проверьте локальную очередь операции {0}." -f $dir.Name); continue }
+            if ($delivery -eq 'unavailable') { return }
         }
     }
     $border = (Get-Date).AddDays(-14)
@@ -949,38 +972,42 @@ if ($Pending) {
     # RunFilesRepo задним числом не выкладываются.
     $filesOn = [bool][string](Get-PublishSetting $cfg 'RunFilesRepo' '')
     foreach ($candidate in $candidates) {
-        $launch = Read-TextFile (Join-Path $candidate.FullName 'run-launch.json')
-        if ($launch) {
-            $destination = Get-JsonText ($launch | ConvertFrom-Json) 'repo'
-            if ($destination -and $destination -ne $repoName) { continue }
-        }
-        $outbox = Join-Path $candidate.FullName 'dispatch'
-        if ([IO.File]::Exists((Join-Path $outbox 'verdict.pending')) -or [IO.File]::Exists((Join-Path $outbox 'end.pending'))) {
-            if (-not (Send-QueuedRunReport $candidate.FullName $repoName $tokenFile $cfg)) { break }
-        }
-        $state = Get-PublishState $candidate.FullName
-        $wanted = $state['wanted']
-        $reason = $state['message']
-        $deferred = Read-TextFile (Join-Path $candidate.FullName 'end.pending')
-        if ($deferred) {
-            $saved = $deferred | ConvertFrom-Json
-            $wanted = $saved.kind
-            $reason = $saved.reason
-        }
-        $finished = @('final', 'crash', 'broken') -contains $wanted
-        $eventDone = $finished -and $state['sent'] -eq $wanted
-        $filesPending = $filesOn -and $state['filesWanted'] -and $state['filesSent'] -ne $state['filesWanted']
-        if ($eventDone -and -not $filesPending) { continue }
-        if (Test-RunAlive $candidate.FullName) { continue }
-        if ($eventDone) {
-            $filesSent = Publish-PendingRunFiles -Dir $candidate.FullName -TokenFile $tokenFile -Settings $cfg
-            if (-not $filesSent) { break }
-            continue
-        }
-        $kind = 'broken'
-        if ($finished) { $kind = $wanted }
-        $sent = Publish-Run -Dir $candidate.FullName -Kind $kind -Reason $reason -Repo $repoName -TokenFile $tokenFile -Settings $cfg -Retry
-        if (-not $sent) { break }
+        try {
+            $launch = Read-TextFile (Join-Path $candidate.FullName 'run-launch.json')
+            if ($launch) {
+                $destination = Get-JsonText ($launch | ConvertFrom-Json) 'repo'
+                if ($destination -and $destination -ne $repoName) { continue }
+            }
+            $outbox = Join-Path $candidate.FullName 'dispatch'
+            if ([IO.File]::Exists((Join-Path $outbox 'verdict.pending')) -or [IO.File]::Exists((Join-Path $outbox 'end.pending'))) {
+                $delivery = Send-QueuedRunReport $candidate.FullName $repoName $tokenFile $cfg -SkipBusy
+                if ($delivery -eq 'unavailable') { break }
+                if ($delivery -eq 'deferred') { continue }
+            }
+            $state = Get-PublishState $candidate.FullName
+            $wanted = $state['wanted']
+            $reason = $state['message']
+            $deferred = Read-TextFile (Join-Path $candidate.FullName 'end.pending')
+            if ($deferred) {
+                $saved = $deferred | ConvertFrom-Json
+                $wanted = $saved.kind
+                $reason = $saved.reason
+            }
+            $finished = @('final', 'crash', 'broken') -contains $wanted
+            $eventDone = $finished -and $state['sent'] -eq $wanted
+            $filesPending = $filesOn -and $state['filesWanted'] -and $state['filesSent'] -ne $state['filesWanted']
+            if ($eventDone -and -not $filesPending) { continue }
+            if (Test-RunAlive $candidate.FullName) { continue }
+            if ($eventDone) {
+                $filesSent = Publish-PendingRunFiles -Dir $candidate.FullName -TokenFile $tokenFile -Settings $cfg
+                if (-not $filesSent) { break }
+                continue
+            }
+            $kind = 'broken'
+            if ($finished) { $kind = $wanted }
+            $sent = Publish-Run -Dir $candidate.FullName -Kind $kind -Reason $reason -Repo $repoName -TokenFile $tokenFile -Settings $cfg -Retry
+            if ($sent -eq 'unavailable') { break }
+        } catch { Write-Warning ("Досылка прогона {0} отложена. Проверьте его локальные файлы состояния." -f $candidate.Name) }
     }
     return
 }
