@@ -93,6 +93,7 @@ type canary struct {
 }
 
 type processing struct {
+	CardJSON        string   `json:"cardjson"`
 	Status          string   `json:"status"`
 	Message         string   `json:"message"`
 	ObjName         string   `json:"objname"`
@@ -1030,6 +1031,9 @@ func processingRun(mode string, r processing, dir string, p map[string]string) {
 		lines = append(lines, "message="+r.Message)
 	}
 	if mode == "regepf" {
+		if r.CardJSON != "" {
+			lines = append(lines, "cardjson="+r.CardJSON)
+		}
 		if r.Old != "" {
 			_ = os.WriteFile(dir+"old.b64", []byte(base64.StdEncoding.EncodeToString([]byte(r.Old))), 0o644)
 			lines = append(lines, "oldsaved=1")

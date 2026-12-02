@@ -1405,7 +1405,9 @@ function Original-Save-ProcessWindows {
             $xml = Add-InboxFile $sb 'Печать_выгрузка\Печать.xml' $epfDump
             $kitSub = Split-Path -Parent $xml
             [IO.File]::WriteAllText(($kitSub + '.gate.json'), '{"ref":"","folder":"Печать","sha256":""}', $utf8)
-            $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}"' -f $kitSub)
+            $savedCard = @{objectName='Печать'; title='Печать актов'; version='2'; kind='Печатная форма'; use='Используется'; deleted=$false; safeMode=$true; targets=@('Документ.Акт')}
+            $fake = @{regepf=@(@{status='done'; cardjson=(ConvertTo-Json -InputObject $savedCard -Compress)})}
+            $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}"' -f $kitSub) -Fake $fake
             Check-Common $r; Check-Verdict $r 'GREEN' 0
             Check-Step $r 'Собрать Печать из файлов' 'OK'
             Check-Step $r 'Записать в справочник Печать' 'OK'
@@ -1416,6 +1418,9 @@ function Original-Save-ProcessWindows {
             $resume = Get-Content -Raw -Encoding UTF8 (Join-Path $r.RunDir 'resume.json') | ConvertFrom-Json
             $rp = $resume.kit.processings[0]
             Check ($rp.folder -eq 'Печать' -and $rp.loadedSha256 -eq $expectedSha) 'в resume.json не сохранились folder и loadedSha256 собранной обработки'
+            $card = ConvertFrom-Json -InputObject $vp.registeredCard
+            Check ($rp.registeredCard -ceq $vp.registeredCard -and $card.ref -eq $vp.ref -and $card.fileHash -ceq ('sha256:' + $expectedSha) -and
+                ($card.targets -join ',') -ceq 'Документ.Акт') 'сохранённое назначение, ссылка или фактический SHA регистрации потерялись'
         }
     },
     @{
@@ -5197,6 +5202,7 @@ function Original-Save-ProcessWindows {
             Check ($save.ExitCode -eq 0 -and $cards -ne $base) 'явная выгрузка пропустила переименование карточки'
             $same = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
             Check ($same.ExitCode -eq 0 -and ($same.Output -match 'ещё не в main')) 'импорт не дождался решения по переименованию карточки'
+            $com.bases.erp_temp_test.processings[0].title = $row.title
             $module = 'extensions/Доработки/CommonModules/Д/Ext/Module.bsl'
             $changes = @(
                 [pscustomobject]@{Path=$module; Bytes=$utf8.GetBytes('Изменённый модуль')},

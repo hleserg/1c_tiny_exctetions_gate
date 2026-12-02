@@ -4047,7 +4047,7 @@ function Read-GitState {
     param($Setup)
     $state = [ordered]@{
         repo = $Setup.Repo; commit = ''; how = ''; run = ''; time = ''; pendingBranch = ''; pendingNumber = 0; pendingUrl = ''; pendingCommit = ''; actionsDone = @(); actionDependenciesBlob = ''
-        retiredCards = @{}
+        retiredCards = @{}; reviewCardBlob = ''
         loadedExtensions = [hashtable]::new([StringComparer]::Ordinal); loadedProcessings = [hashtable]::new([StringComparer]::Ordinal)
     }
     if (Test-Path -LiteralPath $Setup.StatePath) {
@@ -4069,6 +4069,7 @@ function Read-GitState {
         $state['loadedExtensions'] = [hashtable]::new([StringComparer]::Ordinal)
         $state['loadedProcessings'] = [hashtable]::new([StringComparer]::Ordinal)
         $state['retiredCards'] = @{}
+        $state['reviewCardBlob'] = ''
         $state['repo'] = $Setup.Repo
     }
     return $state
@@ -4481,6 +4482,7 @@ function New-GitTempBranch {
     # Открытый PR выгрузки, и снимок - поверх его же коммита: новый коммит в ту же ветку, второго PR нет.
     param($Setup, $State, [string]$Base, $Changes, [string]$Note = '')
     $stamp = Get-Date
+    $manifestChange = @($Changes | Where-Object { $_.Path -ceq 'processings/manifest.json' -and $_.Kind -ne 'delete' })
     $subject = "Правки $script:TempBase"
     $titleSubject = 'Правки temp'
     $intro = "Правки, сделанные прямо в $script:TempBase, - выгружены гейтом («Выгрузить temp в git»)."
@@ -4504,6 +4506,7 @@ function New-GitTempBranch {
             $State['commit'] = $sha
             $State['how'] = 'export'
             $State['pendingCommit'] = $sha
+            if ($manifestChange.Count) { $State['reviewCardBlob'] = $manifestChange[0].Sha }
             Clear-GitLoadedForChanges -State $State -Changes $Changes
             Save-GitState $Setup $State
             Write-Line ("Дописал в открытый pull request #{0} (ветка {1}): коммит {2}. Дождись CI для новой версии PR." -f $open.Number, $open.HeadRef, (Get-GitShort $sha)) 'Green'
@@ -4550,6 +4553,7 @@ function New-GitTempBranch {
     $State['pendingNumber'] = $pull.Number
     $State['pendingUrl'] = $pull.Url
     $State['pendingCommit'] = $sha
+    $State['reviewCardBlob'] = if ($manifestChange.Count) { $manifestChange[0].Sha } else { '' }
     Clear-GitLoadedForChanges -State $State -Changes $Changes
     Save-GitState $Setup $State
     Write-Line ("Выгрузил: ветка {0}, коммит {1}, pull request #{2}: {3}" -f $branchName, (Get-GitShort $sha), $pull.Number, $pull.Url) 'Green'
@@ -4563,7 +4567,8 @@ function Get-GitComparisonBase {
     param($Setup, $State, [string]$Head)
     $known = [string]$State['commit']
     if (-not $known -or $known -cne $State['pendingCommit'] -or [int]$State['pendingNumber'] -le 0 -or $known -ceq $Head) { return $known }
-    $pr = Get-GhPull $Setup.Gh ([int]$State['pendingNumber'])
+    try { $pr = Get-GhPull $Setup.Gh ([int]$State['pendingNumber']) }
+    catch { Write-RunLog ("git: статус PR #{0} не прочитан, сохраняю основу {1}: {2}" -f $State['pendingNumber'],$known,$_.Exception.Message); return $known }
     if ($pr.State -eq 'closed' -and -not $pr.Merged -and $pr.Head -ceq $known -and
         $pr.HeadRef -ceq $State['pendingBranch'] -and $pr.BaseRef -ceq $Setup.Branch) {
         $base = ''
@@ -4885,7 +4890,8 @@ function Format-GitCardRows {
     $blocks = foreach ($row in @($Rows.Values | Sort-Object folder)) {
         $fields = foreach ($property in $row.PSObject.Properties) {
             $v = $property.Value
-            if ($v -is [string]) { $json = ConvertTo-GhJsonString $v }
+            if ($null -eq $v) { $json = 'null' }
+            elseif ($v -is [string]) { $json = ConvertTo-GhJsonString $v }
             elseif ($property.Name -eq 'targets' -and $null -ne $v) {
                 $json = '[' + ((@($v) | ForEach-Object { ConvertTo-GhJsonString $_ }) -join ', ') + ']'
             }
@@ -4944,12 +4950,14 @@ function Get-GitCardComparison {
             if ($file.StartsWith($prefix, [StringComparison]::Ordinal)) { $Snapshot.Files.Remove($file) }
         }
     }
-    return @{ Before=$before; Head=$head; Actual=$actual; HasManifest=$BaseFiles.ContainsKey($path); Proven=$proven; Loaded=$State['loadedProcessings'] }
+    $excluded = @(Get-Setting $cfg 'ExcludedProcessings' @())
+    return @{ Before=$before; Head=$head; Actual=$actual; Excluded=$excluded; HasManifest=$BaseFiles.ContainsKey($path); Proven=$proven; Loaded=$State['loadedProcessings'] }
 }
 
 function Get-GitCardValue {
     param($Row, [string]$Name)
     if ($null -eq $Row -or $null -eq $Row.PSObject.Properties[$Name]) { return '' }
+    if ($null -eq $Row.PSObject.Properties[$Name].Value) { return 'null' }
     return ConvertTo-Json -InputObject $Row.PSObject.Properties[$Name].Value -Depth 8 -Compress
 }
 
@@ -4966,7 +4974,7 @@ function Select-GitCardChanges {
     $result = [ordered]@{}
     $changed = $false
     foreach ($ref in $Cards.Before.Keys) {
-        if ($Cards.Actual.Contains($ref) -or -not $Cards.Head.Contains($ref)) { $result[$ref] = $Cards.Before[$ref] }
+        if ($Cards.Actual.Contains($ref) -or -not $Cards.Head.Contains($ref) -or $Cards.Before[$ref].objectName -in $Cards.Excluded) { $result[$ref] = $Cards.Before[$ref] }
         else { $changed = $true }
     }
     foreach ($ref in $Cards.Actual.Keys) {
@@ -4987,19 +4995,27 @@ function Select-GitCardChanges {
             }
             continue
         }
-        if ($Cards.Proven[$ref] -eq 'registered') { continue }
         $fields = @('objectName','title','kind','use','safeMode','deleted','targets','folder','file')
         $written = $null
+        $atRegistration = $null
         if ($row.folder) {
             $record = $Cards.Loaded[[string]$row.folder]
             if ($null -ne $record -and $record['ref'] -eq $ref) {
-                if ($record['cardJson']) { $written = ConvertFrom-Json -InputObject $record['cardJson']; $fields += 'version' }
+                if ($record['cardJson']) {
+                    $written = ConvertFrom-Json -InputObject $record['cardJson']
+                    if ($record['gitCardJson']) { $atRegistration = ConvertFrom-Json -InputObject $record['gitCardJson'] }
+                    $fields += 'version'
+                }
                 if (('sha256:' + $record['sha256']) -cne $row.fileHash) { $fields += 'fileHash' }
             }
         }
         foreach ($field in $fields) {
             $value = Get-GitCardValue $row $field
-            if (($null -ne $written -and $value -ceq (Get-GitCardValue $written $field)) -or -not $value -or $value -ceq (Get-GitCardValue $old $field) -or $value -ceq (Get-GitCardValue $head $field)) { continue }
+            $oldValue = Get-GitCardValue $old $field
+            if (-not $value -or $value -ceq $oldValue -or $value -ceq (Get-GitCardValue $head $field)) { continue }
+            # После публикации ручной правки прежняя квитанция не должна скрывать возврат к прежнему значению.
+            if ($null -ne $written -and $null -ne $atRegistration -and $value -ceq (Get-GitCardValue $written $field) -and
+                $oldValue -ceq (Get-GitCardValue $atRegistration $field)) { continue }
             if ($field -eq 'targets' -and $row.PSObject.Properties['targetsError']) { throw 'Назначение изменённой карточки прочитать не удалось.' }
             # Копия нужна: строка основы ещё используется для проверки результата действий.
             if ([object]::ReferenceEquals($result[$ref], $old)) { $result[$ref] = $old.PSObject.Copy() }
@@ -5039,7 +5055,7 @@ function Get-GitRetirementCandidates {
 
 function Get-GitProcessingCardSettings {
     # JSON в XML-представлении .NET сохраняет типы значений настроек.
-    param([byte[]]$Bytes)
+    param([byte[]]$Bytes, [string[]]$Fields)
     Add-Type -AssemblyName System.Runtime.Serialization
     $xml = New-Object System.Xml.XmlDocument
     $xml.PreserveWhitespace = $true
@@ -5054,7 +5070,7 @@ function Get-GitProcessingCardSettings {
         $ref = $row.SelectSingleNode('ref').InnerText
         if (-not $ref -or $cards.ContainsKey($ref)) { return $null }
         $settings = @{}
-        foreach ($name in @('objectName', 'title', 'kind', 'use', 'safeMode', 'deleted', 'targets')) {
+        foreach ($name in $Fields) {
             $node = $row.SelectSingleNode($name)
             if ($node -and $node.GetAttribute('type') -ne 'null') { $settings[$name] = $node.OuterXml }
         }
@@ -5064,14 +5080,14 @@ function Get-GitProcessingCardSettings {
 }
 
 function Test-GitProcessingCardChanges {
-    param([hashtable]$Current, [hashtable]$Previous, [hashtable]$Published)
+    param([hashtable]$Current, [hashtable]$Previous, [hashtable]$Published, [string[]]$Fields)
     if ($null -eq $Current -or $null -eq $Previous -or $null -eq $Published) {
         throw 'Не удалось сравнить настройки карточек в processings/manifest.json.'
     }
     foreach ($ref in @($Current.Keys) + @($Previous.Keys)) {
         if (-not $Current.ContainsKey($ref)) { if ($Published.ContainsKey($ref)) { return $true }; continue }
         if (-not $Previous.ContainsKey($ref) -and -not $Published.ContainsKey($ref)) { return $true }
-        foreach ($name in @('objectName','title','kind','use','safeMode','deleted','targets')) {
+        foreach ($name in $Fields) {
             $value = $Current[$ref][$name]
             if ($Previous.ContainsKey($ref) -and $value -ceq $Previous[$ref][$name]) { continue }
             if (-not $Published.ContainsKey($ref) -or $value -cne $Published[$ref][$name]) { return $true }
@@ -5339,13 +5355,15 @@ function Test-GitPendingSourceChanges {
         if (-not $before.ContainsKey($path)) { return $true }
         if ($after[$path] -eq $before[$path]) { continue }
         if ($path -ceq 'processings/manifest.json') {
-            $pendingCards = Get-GitProcessingCardSettings (Get-GhBlob $Setup.Gh $after[$path])
-            $baseCards = Get-GitProcessingCardSettings (Get-GhBlob $Setup.Gh $before[$path])
+            $fields = @('objectName','title','kind','use','safeMode','deleted','targets','folder','file')
+            if ($State['reviewCardBlob'] -ceq $after[$path]) { $fields += 'fileHash','version' }
+            $pendingCards = Get-GitProcessingCardSettings (Get-GhBlob $Setup.Gh $after[$path]) $fields
+            $baseCards = Get-GitProcessingCardSettings (Get-GhBlob $Setup.Gh $before[$path]) $fields
             if ($null -eq $baseCards -or $null -eq $pendingCards) { return $true }
             if ($null -eq $targetFiles) { $targetFiles = Get-GhFiles $Setup.Gh $Head }
             if (-not $targetFiles.ContainsKey($path)) { return $true }
-            $mainCards = Get-GitProcessingCardSettings (Get-GhBlob $Setup.Gh $targetFiles[$path])
-            if (Test-GitProcessingCardChanges $pendingCards $baseCards $mainCards) { return $true }
+            $mainCards = Get-GitProcessingCardSettings (Get-GhBlob $Setup.Gh $targetFiles[$path]) $fields
+            if (Test-GitProcessingCardChanges $pendingCards $baseCards $mainCards $fields) { return $true }
             continue
         }
         if ($path -cmatch '/Roles/[^/]+/Ext/Rights\.xml$' -and (Get-Setting $cfg 'GitRoleDumpPairs' @())) {
@@ -6189,6 +6207,7 @@ function Save-GitLoadedObjects {
             $changed = $true
         }
     }
+    $gitCards = $null
     foreach ($proc in $processings) {
         if (-not [bool](Get-UiField $proc 'loaded' $false)) { continue }
         $sha = ([string](Get-UiField $proc 'loadedSha256' '')).ToLowerInvariant()
@@ -6203,7 +6222,7 @@ function Save-GitLoadedObjects {
         if (-not $folder) { continue }
         $prefix = 'processings/' + $folder + '/'
         $sourcePrint = Get-GitFolderPrint $HeadFiles $prefix
-        if (-not $sourcePrint) { continue }
+        if (-not $sourcePrint -and -not $HeadFiles.ContainsKey(('binaries/' + $folder + '/' + [string](Get-UiField $proc 'fileName' '')))) { continue }
         $record = [ordered]@{ commit = $Commit; ref = $ref; sha256 = $sha; sourcePrint = $sourcePrint }
         $cardJson = [string](Get-UiField $proc 'registeredCard' '')
         if ($cardJson) {
@@ -6212,6 +6231,10 @@ function Save-GitLoadedObjects {
                 $row.folder = $folder
                 $record['card'] = Get-GitCardFingerprint $row
                 $record['cardJson'] = ConvertTo-Json -InputObject $row -Compress -Depth 5
+                if ($HeadFiles.ContainsKey('processings/manifest.json')) {
+                    if ($null -eq $gitCards) { $gitCards = Read-GitCardRows (Get-GhBlob $Setup.Gh $HeadFiles['processings/manifest.json']) }
+                    if ($gitCards.Contains($ref)) { $record['gitCardJson'] = ConvertTo-Json -InputObject $gitCards[$ref] -Compress -Depth 5 }
+                }
             }
         }
         $State['loadedProcessings'][$folder] = $record
