@@ -6557,6 +6557,86 @@ $card.use = 'Отключена'
         }
     },
     @{
+        Name = 'menu-update-release-range'
+        Text = 'меню обновления показывает изменения между установленной и выбранной версиями, включая вторую страницу GitHub'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name -Config @{ UpdateRepo = 'owner/repo' }
+            $http = (New-Item -ItemType Directory -Path (Join-Path $sb 'fake-http')).FullName
+            $first = Join-Path $http 'https___api.github.com_repos_owner_repo_releases_per_page_30'
+            $second = $first + '_page_2'
+            $makeRelease = {
+                param($Version, $Notes)
+                @{ tag_name = 'gate-' + $Version; body = $Notes; draft = $false; prerelease = $false; published_at = '2099-01-01'
+                    assets = @(@{ name = 'ci-gate_test.zip'; size = 1; url = 'https://api.github.com/unused' }) }
+            }
+            $old = & $makeRelease '20000101.000000' 'УЖЕ УСТАНОВЛЕНО'
+            $early = & $makeRelease '20000102.000000' "Старое описание`n- Первая правка"
+            $middle = & $makeRelease '20000103.000000' "Что нового после 20000102.000000:`nЯдро гейта:`n- Общая запись`n- Вторая правка"
+            $target = & $makeRelease '20000104.000000' ("Что нового после 20000103.000000:`nЯдро гейта:`n- Общая запись`n- Последняя правка`n" + ('я' * 70000))
+            $above = & $makeRelease '20000105.000000' 'ВЫШЕ ЦЕЛИ'
+            $pre = & $makeRelease '20000102.111111' 'ПРЕДРЕЛИЗ'
+            $pre.prerelease = $true
+            $wrong = & $makeRelease '20000102.000001-test' 'ЧУЖОЙ ТЕГ'
+            $draft = & $makeRelease '20000102.222222' 'ЧЕРНОВИК'
+            $draft.draft = $true
+            $empty = & $makeRelease '20000102.333333' 'БЕЗ КОМПЛЕКТА'
+            $empty.assets = @()
+            $page = @($above, $target, $middle, $pre, $wrong, $draft, $empty) + (@($wrong) * 23)
+            [IO.File]::WriteAllText($first, (ConvertTo-Json -InputObject $page -Depth 5), $utf8)
+            [IO.File]::WriteAllText($second, (ConvertTo-Json -InputObject @($middle,$old,$early) -Depth 5), $utf8)
+            $run = Join-Path $sb 'run.ps1'
+            $versionLine = [regex]'Версия [0-9]{8}\.[0-9]{6}\.'
+            [IO.File]::WriteAllText($run, $versionLine.Replace([IO.File]::ReadAllText($run), 'Версия 20000101.000000.', 1), $utf8Bom)
+            $result = Invoke-Script -Sandbox $sb -Answers @(
+                @{ Kind = 'one'; Header = 'Гейт расширений'; Item = '^Обновить гейт из GitHub' },
+                @{ Kind = 'one'; Header = 'Обновление гейта из'; Item = '^20000104' },
+                @{ Kind = 'confirm'; Header = 'Поставить 20000104'; Yes = $false },
+                @{ Kind = 'one'; Header = 'Результат - выше'; Index = 0 },
+                @{ Kind = 'one'; Header = 'Гейт расширений'; Item = '^Выход$' })
+            Check ($result.ExitCode -eq 0 -and $result.Unexpected.Count -eq 0 -and $result.UnusedAnswers -eq 0) ('путь через меню: ' + ($result.Questions -join ' | '))
+            $readView = {
+                param($Result)
+                $views = @($Result.Output | Where-Object { $_.StartsWith('@@ui:') } | ForEach-Object { $_.Substring(5) | ConvertFrom-Json } | Where-Object { $_.kind -eq 'view' })
+                Check ($views.Count -eq 1) 'ждали один экран изменений'
+                if ($views.Count) { $views[0] }
+            }
+            $view = & $readView $result
+            $text = $view.lines -join "`n"
+            Check ($text -match '(?s)gate-20000102.*Старое описание.*Первая правка.*gate-20000103.*Вторая правка.*gate-20000104.*Последняя правка') 'потеряны изменения или порядок версий'
+            Check ([regex]::Matches($text, 'Общая запись').Count -eq 1 -and [regex]::Matches($text, 'gate-20000103').Count -eq 1) 'повтор изменения или релиза на стыке страниц'
+            Check ($text -notmatch 'ВЫШЕ ЦЕЛИ|УЖЕ УСТАНОВЛЕНО|ПРЕДРЕЛИЗ|ЧУЖОЙ ТЕГ|ЧЕРНОВИК|БЕЗ КОМПЛЕКТА') 'в сводке посторонний релиз'
+            Check ($text.Length -lt 65536 -and $text -match 'сокращено') 'длинное описание без ограничения или предупреждения'
+            $preview = {
+                param($Version, $Question)
+                $r = Invoke-Script -Sandbox $sb -Script 'update.ps1' -Answers @(
+                    @{ Kind = 'one'; Header = 'Обновление гейта из'; Item = ('^' + $Version) },
+                    @{ Kind = 'confirm'; Header = $Question; Yes = $false })
+                Check ($r.ExitCode -eq 0 -and $r.Unexpected.Count -eq 0 -and $r.UnusedAnswers -eq 0) ('выбор версии: ' + ($r.Questions -join ' | '))
+                & $readView $r
+            }
+            $adjacent = & $preview '20000102' 'Поставить 20000102'
+            Check ($adjacent.header -eq 'Что в 20000102.000000' -and $adjacent.lines.Count -eq 4 -and $adjacent.lines[-1] -eq '- Первая правка') 'изменилось обычное описание соседней версии'
+            [IO.File]::WriteAllText($second, (ConvertTo-Json -InputObject @($old) -Depth 5), $utf8)
+            $gap = & $preview '20000104' 'Поставить 20000104'
+            Check (($gap.lines -join ' ') -match '20000102.000000' -and ($gap.lines -join ' ') -match 'неполна') 'потеря промежуточного релиза прошла незаметно'
+            Remove-Item -LiteralPath $second
+            $partial = & $preview '20000104' 'Поставить 20000104'
+            Check (($partial.lines -join ' ') -match 'страниц' -and ($partial.lines -join ' ') -match 'Последняя правка') 'сбой второй страницы скрыл доступные изменения'
+            [IO.File]::WriteAllText($run, ([IO.File]::ReadAllText($run).Replace('Версия 20000101.000000.', 'Версия 20000105.000000.')), $utf8Bom)
+            $rollback = & $preview '20000103' 'более старый'
+            Check ($rollback.header -eq 'Что в 20000103.000000' -and ($rollback.lines -join ' ') -notmatch 'Последняя правка') 'при откате показан диапазон'
+            $above.body = ''
+            [IO.File]::WriteAllText($first, (ConvertTo-Json -InputObject @($above) -Depth 5), $utf8)
+            $same = & $preview '20000105' 'Поставить 20000105'
+            Check ($same.header -eq 'Что в 20000105.000000' -and ($same.lines -join ' ') -match 'Описание релиза отсутствует') 'переустановка без описания'
+            Remove-Item -LiteralPath $first
+            $offline = Invoke-Script -Sandbox $sb -Script 'update.ps1'
+            Check ($offline.ExitCode -eq 1 -and $offline.Questions.Count -eq 0 -and ($offline.Output -join ' ') -match 'Не удалось получить список') 'ошибка первой страницы не остановила выбор'
+            Check (-not ([IO.File]::ReadAllText((Join-Path $http 'requests.log')) -match '/unused')) 'предпросмотр скачал комплект'
+        }
+    },
+    @{
         Name = 'menu-startup-update'
         Text = 'при запуске ci предлагается новая версия; отказ оставляет обычное меню и не ставит комплект'
         Run = {

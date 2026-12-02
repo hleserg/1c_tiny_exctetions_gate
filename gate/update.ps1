@@ -170,31 +170,116 @@ function Get-InstalledVersion {
 }
 
 function Get-GateReleases {
-    # Релизы гейта (не черновики) с файлом ci-gate_*.zip, новые первыми: Tag, Version, Date, Notes, Asset.
     param([string]$Api, [string]$Repo, [string]$Prefix, [string]$Token)
-    $text = Invoke-UpdateHttp -Url ('{0}/repos/{1}/releases?per_page=30' -f $Api.TrimEnd('/'), $Repo) -Token $Token
-    $result = New-Object System.Collections.Generic.List[object]
-    # Без @() вокруг ConvertFrom-Json: в PowerShell 5.1 массив JSON выходит одним объектом - получился бы массив в массиве.
-    $parsed = ConvertFrom-Json $text
-    foreach ($release in @($parsed)) {
-        if ($release.draft) { continue }
-        if ($Startup -and (($release.PSObject.Properties['prerelease'] -and $release.prerelease) -or
-                ([string]$release.tag_name -notmatch ('^' + [regex]::Escape($Prefix) + '\d{8}\.\d{6}$')))) { continue }
-        $tagName = [string]$release.tag_name
-        if (-not $tagName.StartsWith($Prefix)) { continue }
-        $asset = $null
-        foreach ($candidate in @($release.assets)) { if ([string]$candidate.name -like 'ci-gate_*.zip') { $asset = $candidate; break } }
-        if ($null -eq $asset) { continue }
-        $digest = ''
-        if ($asset.PSObject.Properties.Name -contains 'digest' -and $asset.digest) { $digest = [string]$asset.digest }
-        $notes = ''
-        if ($release.PSObject.Properties.Name -contains 'body' -and $release.body) { $notes = [string]$release.body }
-        $result.Add([pscustomobject]@{
-                Tag = $tagName; Version = $tagName.Substring($Prefix.Length); Date = [string]$release.published_at; Notes = $notes
+    $baseUrl = '{0}/repos/{1}/releases?per_page=30' -f $Api.TrimEnd('/'), $Repo
+    $tagPattern = '^' + [regex]::Escape($Prefix) + '[0-9]{8}\.[0-9]{6}\z'
+    $byVersion = @{}
+    $warning = ''
+    for ($page = 1; $page -le 10; $page++) {
+        $url = $baseUrl
+        if ($page -gt 1) { $url += '&page=' + $page }
+        Test-UiStop
+        try {
+            $text = Invoke-UpdateHttp -Url $url -Token $Token
+            if (-not $text.TrimStart().StartsWith('[')) { throw 'GitHub вернул некорректный список релизов.' }
+            # В Windows PowerShell 5.1 ConvertFrom-Json возвращает массив одним объектом.
+            $parsed = ConvertFrom-Json $text
+        }
+        catch {
+            if (-not $byVersion.Count) { throw }
+            $warning = 'История неполна: не удалось получить страницу {0} релизов.' -f $page
+            break
+        }
+        if ($null -eq $parsed) { break }
+        foreach ($release in @($parsed)) {
+            if ($release.draft -or ($release.PSObject.Properties['prerelease'] -and $release.prerelease)) { continue }
+            $tagName = [string]$release.tag_name
+            if ($tagName -cnotmatch $tagPattern) { continue }
+            $version = $tagName.Substring($Prefix.Length)
+            if ($byVersion.ContainsKey($version)) { continue }
+            $asset = $null
+            foreach ($candidate in @($release.assets)) { if ($candidate -and [string]$candidate.name -like 'ci-gate_*.zip') { $asset = $candidate; break } }
+            if ($null -eq $asset) { continue }
+            $digest = ''
+            if ($asset.PSObject.Properties['digest']) { $digest = [string]$asset.digest }
+            $notes = ''
+            if ($release.PSObject.Properties['body']) { $notes = [string]$release.body }
+            $byVersion[$version] = [pscustomobject]@{
+                Tag = $tagName; Version = $version; Date = [string]$release.published_at; Notes = Limit-ReleaseNotes $notes 16384
                 AssetUrl = [string]$asset.url; AssetName = [string]$asset.name; Digest = $digest; Size = [long]$asset.size
-            })
+            }
+        }
+        if (@($parsed).Count -lt 30) { break }
+        if (($Startup -or $Latest) -and $byVersion.Count) { break }
+        if ($page -eq 10) { $warning = 'История неполна: просмотрено 10 страниц релизов.' }
     }
-    return , @($result.ToArray() | Sort-Object Version -Descending)
+    return @{ Releases = @($byVersion.Values | Sort-Object Version -Descending); Warning = $warning }
+}
+
+function Limit-ReleaseNotes {
+    param([string]$Notes, [int]$Limit)
+    if ($Notes.Length -le $Limit) { return $Notes }
+    $marker = "`n[Описание сокращено]"
+    $length = $Limit - $marker.Length
+    if ([char]::IsHighSurrogate($Notes[$length - 1])) { $length-- }
+    return ($Notes.Substring(0, $length) + $marker)
+}
+
+function Show-GateReleaseNotes {
+    param($Catalog, $Candidate, [string]$Installed)
+    $range = @($Candidate)
+    $warning = ''
+    if ($Installed -and $Candidate.Version -gt $Installed) {
+        $range = @($Catalog.Releases | Where-Object { $_.Version -gt $Installed -and $_.Version -le $Candidate.Version } | Sort-Object Version)
+        $warning = $Catalog.Warning
+        if (-not $warning -and $Catalog.Releases[-1].Version -gt $Installed -and
+            $range[0].Notes -notmatch ('(?m)^Что нового после ' + [regex]::Escape($Installed) + ':\s*$')) {
+            $warning = 'История может быть неполна: установленная версия старше доступных релизов.'
+        }
+    }
+    $header = 'Что в {0}' -f $Candidate.Version
+    if ($range.Count -gt 1) { $header = 'Что нового: {0} → {1}' -f $Installed, $Candidate.Version }
+    $lines = New-Object System.Collections.Generic.List[string]
+    if ($warning) { $lines.Add($warning); $lines.Add('') }
+    $seen = @{}
+    $previous = $Installed
+    # Делим объём между версиями: даже одно длинное описание не скроет следующие заголовки.
+    $limit = [Math]::Min(16384, [Math]::Floor(65536 / $range.Count))
+    foreach ($release in $range) {
+        $lines.Add(('{0}, опубликован {1}' -f $release.Tag, $release.Date))
+        $lines.Add('')
+        $body = $release.Notes.Replace("`r", '')
+        $since = [regex]::Match($body, '(?m)^Что нового после ([0-9]{8}\.[0-9]{6}):[ \t]*$')
+        if ($since.Success -and $previous -and $since.Groups[1].Value -gt $previous -and $since.Groups[1].Value -lt $release.Version) {
+            $lines.Add(('История неполна: отсутствует описание релиза {0}.' -f $since.Groups[1].Value))
+        }
+        if ($range.Count -gt 1) {
+            # В новом формате две служебные строки с SHA, потом разделы ядра и площадки.
+            # Старые выпуски в том числе описывали изменения в самих строках с SHA.
+            $sections = [regex]::Match($body, '(?m)^Что нового(?: после [0-9]{8}\.[0-9]{6})?:\s*\n(?=(?:Ядро гейта|Площадка):\s*$)')
+            if ($sections.Success) { $body = $body.Substring($sections.Index + $sections.Length) }
+        }
+        $section = ''
+        $pendingSection = ''
+        if ([string]::IsNullOrWhiteSpace($body)) { $body = 'Описание релиза отсутствует.' }
+        $contentStart = $lines.Count
+        foreach ($line in (Limit-ReleaseNotes $body $limit).Split("`n")) {
+            if ($range.Count -gt 1) {
+                if ($line -in @('Ядро гейта:', 'Площадка:')) { $section = $line; $pendingSection = $line; continue }
+                if ($line -match '^\s*[-*]\s+(.+)') {
+                    $key = $section + "`n" + $Matches[1].Trim()
+                    if ($seen.ContainsKey($key)) { continue }
+                    $seen[$key] = $true
+                }
+                if ($pendingSection -and $line.Trim()) { $lines.Add($pendingSection); $pendingSection = '' }
+            }
+            if ($range.Count -eq 1 -or $line.Trim() -or $lines.Count -gt $contentStart) { $lines.Add($line) }
+        }
+        if ($lines.Count -eq $contentStart) { $lines.Add('Изменения перечислены выше.') }
+        $previous = $release.Version
+        if ($release.Version -ne $Candidate.Version) { $lines.Add('') }
+    }
+    Show-UiPager -Lines $lines.ToArray() -Header $header
 }
 
 function Get-FileSha256 {
@@ -289,8 +374,10 @@ try {
     $api = [string](Get-UpdateSetting $cfg 'UpdateApi' 'https://api.github.com')
     $prefix = [string](Get-UpdateSetting $cfg 'UpdateTagPrefix' 'gate-')
     $token = Get-UpdateToken ([string](Get-UpdateSetting $cfg 'GitHubTokenPassFile' ''))
-    try { $releases = Get-GateReleases -Api $api -Repo $repo -Prefix $prefix -Token $token }
+    try { $catalog = Get-GateReleases -Api $api -Repo $repo -Prefix $prefix -Token $token }
     catch { throw ("Не удалось получить список релизов {0}. Проверьте доступ к API GitHub и значения UpdateRepo и UpdateApi. Причина: {1}" -f $repo, $_.Exception.Message) }
+    $releases = $catalog.Releases
+    if ($catalog.Warning) { Write-UiStyled -Text $catalog.Warning -Color 'Yellow' }
     if ($releases.Count -eq 0) { throw ("В {0} нет подходящего релиза с тегом {1}* и файлом ci-gate_*.zip. Сверьте UpdateRepo и UpdateTagPrefix с опубликованным комплектом." -f $repo, $prefix) }
     $newest = $releases[0]
     if (-not $Startup) { Write-UiSection 'ОБНОВЛЕНИЕ ГЕЙТА' }
@@ -340,8 +427,7 @@ try {
         if ($index -ge 0 -and $index -lt $shown.Count) {
             $candidate = $shown[$index]
             $targetVersion = $candidate.Version
-            $lines = @(('{0}, опубликован {1}' -f $candidate.Tag, $candidate.Date), '') + @($candidate.Notes.Replace("`r", '').Split("`n"))
-            Show-UiPager -Lines $lines -Header ('Что в {0}' -f $candidate.Version)
+            Show-GateReleaseNotes -Catalog $catalog -Candidate $candidate -Installed $installed
             $question = 'Поставить {0}?' -f $candidate.Version
             if ($installed -and $candidate.Version -lt $installed) { $question = 'Поставить более старый {0} вместо {1} (откат)?' -f $candidate.Version, $installed }
             if (Confirm-Ui -Question $question -Yes 'Установить' -No 'Отмена' -DefaultNo) { $chosen = $candidate }
