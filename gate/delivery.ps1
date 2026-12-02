@@ -1874,8 +1874,7 @@ function Invoke-Delivery {
     try {
         $setup = Get-GitSetup
         $gitState = Read-GitState $setup
-        Write-Host ''
-        Write-Host ("ПРИЁМКА ПОСТАВОК: «Входящие» {0} -> {1} ({2}) -> {3}" -f $D.Inbox, $setup.Repo, $setup.Branch, $script:TempBase) -ForegroundColor Cyan
+        Write-UiSection ("ПРИЁМКА ПОСТАВОК: «Входящие» {0} -> {1} ({2}) -> {3}" -f $D.Inbox, $setup.Repo, $setup.Branch, $script:TempBase)
         $ids = New-Object System.Collections.Generic.List[string]
         foreach ($item in @(Get-ChildItem -LiteralPath $D.Inbox -ErrorAction SilentlyContinue | Sort-Object LastWriteTime)) {
             $id = Receive-DeliveryEntry -D $D -Item $item

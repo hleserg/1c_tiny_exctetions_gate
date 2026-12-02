@@ -48,6 +48,9 @@ type uiEvent struct {
 	Lines       []string   `json:"lines"`
 	Poll        bool       `json:"poll"`
 	Style       string     `json:"style"`
+	As          string     `json:"as"`       // событие next: "section" или "line"
+	Summary     string     `json:"summary"`  // событие fold: короткая сводка рядом с заголовком
+	Expanded    bool       `json:"expanded"` // событие fold: раскрыт ли изначально
 	Text        string     `json:"text"`
 	More        []string   `json:"more"`
 	Title       string     `json:"title"`
@@ -72,7 +75,10 @@ type answer struct {
 }
 
 // Сообщения от движка в модель.
-type lineMsg struct{ text string }
+type lineMsg struct {
+	text   string
+	stderr bool
+}
 type eventMsg struct{ ev uiEvent }
 type exitMsg struct {
 	code int
@@ -163,8 +169,8 @@ func startEngine(baseDir, script string, extra []string) (*engine, error) {
 // Модель уже приняла engineStartedMsg: даже короткий процесс не пришлёт выход раньше запуска.
 func (e *engine) wait(p *tea.Program) tea.Msg {
 	done := make(chan struct{}, 2)
-	go readLines(p, e.stdout, done)
-	go readLines(p, e.stderr, done)
+	go readLines(p, e.stdout, false, done)
+	go readLines(p, e.stderr, true, done)
 	<-done
 	<-done
 	err := e.cmd.Wait()
@@ -175,21 +181,21 @@ func (e *engine) wait(p *tea.Program) tea.Msg {
 	return exitMsg{code: code, err: err}
 }
 
-func readLines(p *tea.Program, r io.Reader, done chan<- struct{}) {
+func readLines(p *tea.Program, r io.Reader, stderr bool, done chan<- struct{}) {
 	defer func() { done <- struct{}{} }()
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
 	for scanner.Scan() {
 		line := strings.TrimRight(scanner.Text(), "\r")
 		line = strings.TrimPrefix(line, "\ufeff")
-		if strings.HasPrefix(line, uiPrefix) {
+		if !stderr && strings.HasPrefix(line, uiPrefix) {
 			var ev uiEvent
 			if err := json.Unmarshal([]byte(line[len(uiPrefix):]), &ev); err == nil {
 				p.Send(eventMsg{ev: ev})
 				continue
 			}
 		}
-		p.Send(lineMsg{text: line})
+		p.Send(lineMsg{text: line, stderr: stderr})
 	}
 }
 

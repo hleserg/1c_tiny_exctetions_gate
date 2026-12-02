@@ -242,14 +242,23 @@ function Write-RunLog {
 }
 
 function Write-Line {
-    # Строка в консоль и в run.log.
+    # Строка в консоль (в ci.exe с сохранением цвета) и в run.log.
     param([string]$Text, [string]$Color = 'Gray')
     $Text = Get-MaskedLine $Text
-    Write-Host $Text -ForegroundColor $Color
+    Write-UiStyled -Text $Text -Color $Color
     Write-RunLog $Text
     # ** Хлебников С.Ю. 20261124 Итог операции, в том числе подготовки, без сырых команд и их аргументов.
     if ($script:GateOperation -and $Text -match '^ИТОГ:|: в рабочей новее \(') { Write-OperationEvent $script:GateOperation 'result' @{summary=$Text} }
     if ($null -ne $script:DeployReport) { Add-GateOperationLine -Context $script:DeployReport -Text $Text }
+}
+
+function Write-SectionLine {
+    # Заголовок раздела: в ci.exe с линией-разделителем, в run.log и отчёт - чистым текстом.
+    param([string]$Title, [string]$Style = 'accent', [switch]$NoReport)
+    $Title = Get-MaskedLine $Title
+    Write-UiSection -Title $Title -Style $Style
+    Write-RunLog $Title
+    if (-not $NoReport -and $null -ne $script:DeployReport) { Add-GateOperationLine -Context $script:DeployReport -Text $Title }
 }
 
 function Get-PlainPassword {
@@ -628,7 +637,24 @@ function Get-ProdSessionAddress {
 function Stop-ProdSessionsForDeploy {
     param($Link)
     $address = Get-ProdSessionAddress $Link
-    foreach ($line in @(Stop-BaseSessions -Link $Link -BaseName $script:ProdBase -Target $address)) { Write-Line ('  ' + $line) }
+    $lines = @(Stop-BaseSessions -Link $Link -BaseName $script:ProdBase -Target $address)
+    $accepted = New-Object System.Collections.Generic.List[string]
+    $problems = New-Object System.Collections.Generic.List[string]
+    foreach ($line in $lines) {
+        Write-RunLog ('  ' + $line)
+        if ($line -match 'команда завершения принята$') { $accepted.Add($line) }
+        else { $problems.Add($line) }
+    }
+    if ($accepted.Count -gt 3 -and $problems.Count -eq 0) {
+        $summary = "  Завершение сеансов: команда принята для {0}" -f $accepted.Count
+        Write-UiStyled -Text $summary -Color 'Green'
+        if ($null -ne $script:DeployReport) { Add-GateOperationLine -Context $script:DeployReport -Text $summary }
+        Write-UiFold -Title ("Завершённые сеансы ({0})" -f $accepted.Count) -Summary 'команда завершения принята' -Lines $accepted.ToArray() -Style 'dim' -ConsoleLimit 0
+    }
+    else {
+        foreach ($line in $accepted) { Write-Line ('  ' + $line) 'DarkGray' }
+        foreach ($line in $problems) { Write-Line ('  ' + $line) 'Yellow' }
+    }
     $script:AwaitProdSessions = $true
 }
 
@@ -1244,7 +1270,7 @@ $runsRoot = Resolve-RootPath ([string](Get-Setting $cfg 'RunsDir' 'runs'))
 
 if (-not $viewOnly) {
     Write-Host ''
-    Write-Host ("Обновление рабочей базы {0} из {1}, запуск {2}" -f $script:ProdBase, $script:TempBase, $runId) -ForegroundColor Cyan
+    Write-UiSection ("Обновление рабочей базы {0} из {1}, запуск {2}" -f $script:ProdBase, $script:TempBase, $runId)
     Write-Host ("Папка запуска: {0}" -f $script:RunDir)
     Write-RunLog ("Запуск {0}: {1} -> {2}" -f $runId, $script:TempBase, $script:ProdBase)
 }
@@ -1605,9 +1631,45 @@ function Save-MirrorHashes {
     if (-not $states.Ok) { return }
     foreach ($name in $Names) {
         $dir = Join-Path (Join-Path $mirrorRoot $script:ProdBase) $name
-        if (-not $states.Items.ContainsKey($name) -or -not (Test-Path -LiteralPath $dir)) { continue }
+        if (-not $states.Items.ContainsKey($name)) { continue }
+        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
         [System.IO.File]::WriteAllText((Join-Path $dir 'hash.txt'), $states.Items[$name].Hash)
     }
+}
+
+function Get-LastGateExtensionHash {
+    # Хеш расширения, установленный последним выпуском гейта по журналу deploy.json.
+    # Нужен, когда прошлый выпуск применил расширение, но не обновил зеркало/hash.txt (например, actionsFailed).
+    # Останавливается на первом (самом свежем) выпуске, который затрагивал это расширение:
+    # более старые выпуски до отката или ручного «как есть» не используются.
+    param([object[]]$History, [string]$Name, [string]$TargetId = '')
+    if (-not $Name -or $null -eq $History -or $History.Count -eq 0) { return '' }
+    foreach ($record in $History) {
+        $recTarget = [string](Get-JsonValue $record 'target' '')
+        if ($TargetId -and $recTarget -and $recTarget -cne $TargetId) { continue }
+        $exts = @(Get-JsonValue $record 'extensions' @())
+        $hit = @($exts | Where-Object { [string](Get-JsonValue $_ 'name' '') -eq $Name } | Select-Object -First 1)
+        if ($hit.Count -eq 0) { continue }
+        $recMode = [string](Get-JsonValue $record 'mode' '')
+        if ($recMode -in @('rollback', 'asis')) { return '' }
+        $recOutcome = [string](Get-JsonValue $record 'outcome' '')
+        if ($recOutcome -eq 'interrupted') {
+            $stage = [string](Get-JsonValue $hit[0] 'stage' '')
+            if ($stage -in @('pending', 'backup')) { continue }
+            if ($stage -ne 'applied') { return '' }
+        }
+        $rowHash = [string](Get-JsonValue $hit[0] 'newHash' '')
+        if ($rowHash) { return $rowHash }
+        $gateRec = Get-JsonValue $record 'gate' $null
+        $installed = @(Get-JsonValue $gateRec 'installed' @())
+        $instHit = @($installed | Where-Object { [string](Get-JsonValue $_ 'name' '') -eq $Name } | Select-Object -First 1)
+        if ($instHit.Count -gt 0) {
+            $h = [string](Get-JsonValue $instHit[0] 'hash' '')
+            if ($h) { return $h }
+        }
+        return ''
+    }
+    return ''
 }
 
 function Get-DeployHistory {
@@ -2150,10 +2212,29 @@ function Format-ProcessingDate {
 }
 # ** Хлебников С.Ю. 20261124 конец
 
+function Format-ProcessingCompareText {
+    # Краткое описание изменения обработки: версии (если отличаются или указаны) и даты (только когда они известны).
+    param($ProdItem, $TempItem)
+    $pDate = Format-ProcessingDate $ProdItem
+    $tDate = Format-ProcessingDate $TempItem
+    $hasDates = ($pDate -ne 'дата неизвестна' -or $tDate -ne 'дата неизвестна')
+    $pVer = [string](Get-JsonValue $ProdItem 'Version' '')
+    $tVer = [string](Get-JsonValue $TempItem 'Version' '')
+    $parts = New-Object System.Collections.Generic.List[string]
+    if ($pVer -or $tVer) {
+        if ($pVer -and $tVer -and $pVer -ne $tVer) { $parts.Add(("{0} → {1}" -f $pVer, $tVer)) }
+        elseif ($tVer) { $parts.Add(("версия {0}" -f $tVer)) }
+    }
+    if ($hasDates) { $parts.Add(("рабочая {0}, temp {1}" -f $pDate, $tDate)) }
+    if ($parts.Count -eq 0) { return 'изменена' }
+    return ($parts -join ', ')
+}
+
 function Compare-Processings {
     # Внешние обработки temp против рабочей: изменённые в temp и новые. Те, что есть только в рабочей,
     # не трогаются: скрипт обновления обработки из рабочей не удаляет.
-    param($TempExport, $ProdExport, [array]$PinnedCards = @())
+    # Skipped - опциональный список, куда складываются пропущенные карточки (для компактного вывода в кат).
+    param($TempExport, $ProdExport, [array]$PinnedCards = @(), $Skipped = $null)
     $prodByRef = @{}
     foreach ($item in $ProdExport.Items) { $prodByRef[$item.Ref] = $item }
     $list = New-Object System.Collections.Generic.List[object]
@@ -2177,25 +2258,36 @@ function Compare-Processings {
             $candidateVersion = ConvertTo-VendorVersion $item.Version $item.ObjName
             if ($null -ne $prodItem -and (ConvertTo-VendorVersion $prodItem.Version $item.ObjName) -gt $candidateVersion) {
                 $retainedVendorProcessings[$item.ObjName] = @{TempHash=$item.Hash; ProdHash=$prodItem.Hash; Version=$prodItem.Version}
-                Write-Line ("  {0}: в рабочей новее ({1}, temp {2}), оставляю рабочую версию" -f $item.ObjName, $prodItem.Version, $item.Version)
+                $msg = "{0}: в рабочей новее ({1}, temp {2}), оставляю рабочую версию" -f $item.ObjName, $prodItem.Version, $item.Version
+                Write-Line ('  ' + $msg)
                 continue
             }
         }
         if (@($TempExport.Items | Where-Object ObjName -eq $item.ObjName).Count -gt 1 -or
             (-not $confirmedDuplicates -and @($sameName | Where-Object Ref -ne $item.Ref).Count -gt 0) -or
             ($prodItem -and $prodItem.ObjName -ne $item.ObjName)) {
-            Write-Line ("  {0} [{1}]: расходятся ссылки или имена карточек; пропускаю до сверки" -f $item.ObjName, $item.Ref) 'Yellow'
+            $msg = "{0} [{1}]: расходятся ссылки или имена карточек; пропускаю до сверки" -f $item.ObjName, $item.Ref
+            if ($null -ne $Skipped) {
+                $Skipped.Add($msg)
+                Write-RunLog ('  ' + $msg)
+            }
+            else { Write-Line ('  ' + $msg) 'Yellow' }
             continue
         }
         if ($prodItem -and $prodItem.FileUpdatedAt -and $item.FileUpdatedAt -and $prodItem.FileUpdatedAt -gt $item.FileUpdatedAt) {
-            Write-Line ("  {0}: оставляю более свежий файл рабочей. Рабочая {1}, temp {2}" -f $item.ObjName, (Format-ProcessingDate $prodItem), (Format-ProcessingDate $item)) 'Yellow'
+            $msg = "{0}: оставляю более свежий файл рабочей. Рабочая {1}, temp {2}" -f $item.ObjName, (Format-ProcessingDate $prodItem), (Format-ProcessingDate $item)
+            if ($null -ne $Skipped) {
+                $Skipped.Add($msg)
+                Write-RunLog ('  ' + $msg)
+            }
+            else { Write-Line ('  ' + $msg) 'Yellow' }
             continue
         }
         # ** Хлебников С.Ю. 20261124 конец
         $entry = [pscustomobject]@{
             RefAtComparison = $item.Ref; ExpectedTargetHash = 'absent'; Preselect = ($null -eq $prodItem)
             ObjName = $item.ObjName; Title = $item.Title; FileName = (Split-Path -Leaf $item.File); TempFile = $item.File
-            TempHash = $item.Hash; TempVersion = $item.Version; ProdVersion = ''; ProdFile = ''; Status = 'new'; Text = 'новая: в рабочей её нет'
+            TempHash = $item.Hash; TempVersion = $item.Version; ProdVersion = ''; ProdFile = ''; Status = 'new'; Text = 'новая'
         }
         if ($null -ne $prodItem) {
             $entry.ProdVersion = $prodItem.Version
@@ -2203,7 +2295,7 @@ function Compare-Processings {
             $entry.Status = 'changed'
             $entry.ExpectedTargetHash = $prodItem.Hash.Replace('-', '').ToLowerInvariant()
             $entry.Preselect = [bool]($prodItem.FileUpdatedAt -and $item.FileUpdatedAt -and $item.FileUpdatedAt -gt $prodItem.FileUpdatedAt)
-            $entry.Text = ("обновление: рабочая {0}, temp {1}" -f (Format-ProcessingDate $prodItem), (Format-ProcessingDate $item))
+            $entry.Text = Format-ProcessingCompareText -ProdItem $prodItem -TempItem $item
         }
         $list.Add($entry)
     }
@@ -2610,7 +2702,7 @@ function Show-BaseState {
 }
 
 if ($BaseState) {
-    Write-Line ("СОСТОЯНИЕ БАЗ на {0}" -f (Get-Date -Format 'dd.MM.yyyy HH:mm:ss')) 'Cyan'
+    Write-SectionLine ("СОСТОЯНИЕ БАЗ на {0}" -f (Get-Date -Format 'dd.MM.yyyy HH:mm:ss'))
     $stateLink = Connect-ClusterAgent
     Show-BaseState -Link $stateLink -BaseName $script:TempBase -User $script:TempUser -Password $script:TempPassword
     Show-BaseState -Link $stateLink -BaseName $script:ProdBase -User $script:ProdUser -Password $script:ProdPassword
@@ -2640,7 +2732,7 @@ function Invoke-ManualLocks {
     try { $guard = [System.IO.File]::Open((Join-Path $deployRoot 'deploy.lock'), 'OpenOrCreate', 'ReadWrite', 'None') }
     catch { throw 'идёт обновление рабочей (deploy.lock занят другим запуском): блокировки руками не трогаю, дождись его конца' }
     try {
-        Write-Line ("БЛОКИРОВКИ {0}" -f $baseName) 'Cyan'
+        Write-SectionLine ("БЛОКИРОВКИ {0}" -f $baseName)
         Write-RunLog ("Блокировки руками: {0}, пользователь Windows {1}" -f $baseName, [Environment]::UserName)
         while ($true) {
             $link = Connect-ClusterAgent
@@ -3334,7 +3426,7 @@ if ($ComCheck) {
     # Здесь - каждая попытка добраться до расширений и что она вернула, потом - итог обычного чтения
     # (Get-ExtensionStates). Только чтение, только temp: рабочая не трогается.
     Write-Host ''
-    Write-Line ("ПРОВЕРКА ВНЕШНЕГО СОЕДИНЕНИЯ С {0}, {1}" -f $script:TempBase, (Get-Date -Format 'dd.MM.yyyy HH:mm:ss')) 'Cyan'
+    Write-SectionLine ("ПРОВЕРКА ВНЕШНЕГО СОЕДИНЕНИЯ С {0}, {1}" -f $script:TempBase, (Get-Date -Format 'dd.MM.yyyy HH:mm:ss'))
     Write-Line ("  PowerShell {0}, процесс {1}-битный; только чтение, {2} не трогаю" -f $PSVersionTable.PSVersion, ([IntPtr]::Size * 8), $script:ProdBase)
     $probe = {
         param([string]$Line, [string]$FakeScript, [string]$FakeFile)
@@ -3479,7 +3571,7 @@ if ($ProdPreCheck) {
     # Проверка рабочей перед обновлением: клиент рабочей базы с обработкой самопроверки в режиме precheck. Обработка
     # выполняет два шага - «Окружение» и «ПередОбновлением» (их пишет пакет сценариев базы) - и только читает.
     # Здесь - ни блокировок, ни завершения сеансов, ни конфигуратора рабочей.
-    Write-Line ("ПРОВЕРКА {0} ПЕРЕД ОБНОВЛЕНИЕМ, {1}" -f $script:ProdBase, (Get-Date -Format 'dd.MM.yyyy HH:mm:ss')) 'Cyan'
+    Write-SectionLine ("ПРОВЕРКА {0} ПЕРЕД ОБНОВЛЕНИЕМ, {1}" -f $script:ProdBase, (Get-Date -Format 'dd.MM.yyyy HH:mm:ss'))
     Write-Line '  Только чтение: в базу ничего не пишется, блокировки не ставятся, сеансы не трогаются.'
     Update-SelfCheckEpf
     if (-not (Test-Path -LiteralPath $selfCheckEpf)) { throw ("нет обработки самопроверки: {0}" -f $selfCheckEpf) }
@@ -3570,7 +3662,7 @@ if ($CompareExtensions) {
     # Расширения temp и рабочей: версии и хеши через COM (быстро), где отличаются или не прочитались -
     # выгрузка обеих баз в файлы (конфигуратор, только чтение; повторно - только изменения) и разница по
     # объектам и процедурам. Было - рабочая, стало - temp: то, что принесёт обновление.
-    Write-Line ("СРАВНЕНИЕ РАСШИРЕНИЙ: {0} (было) и {1} (стало), {2}" -f $script:ProdBase, $script:TempBase, (Get-Date -Format 'dd.MM.yyyy HH:mm')) 'Cyan'
+    Write-SectionLine ("СРАВНЕНИЕ РАСШИРЕНИЙ: {0} (было) и {1} (стало), {2}" -f $script:ProdBase, $script:TempBase, (Get-Date -Format 'dd.MM.yyyy HH:mm'))
     $cmpTemp = Get-ExtensionStates -BaseName $script:TempBase -User $script:TempUser -Password $script:TempPassword
     $cmpProd = Get-ExtensionStates -BaseName $script:ProdBase -User $script:ProdUser -Password $script:ProdPassword
     if (-not $cmpTemp.Ok) { Write-Line ("  {0}: через COM не прочитал - {1}; сравню по выгрузкам" -f $script:TempBase, $cmpTemp.Error) 'Yellow' }
@@ -3630,7 +3722,7 @@ if ($CompareProcessings) {
     # Внешние обработки справочника «Дополнительные отчёты и обработки» temp и рабочей: через COM (только
     # чтение), по имени объекта. Отличаются - выгрузка обоих файлов в файлы конфигуратором temp и разница
     # по модулям и формам. Было - рабочая, стало - temp.
-    Write-Line ("СРАВНЕНИЕ ВНЕШНИХ ОБРАБОТОК: {0} (было) и {1} (стало), {2}" -f $script:ProdBase, $script:TempBase, (Get-Date -Format 'dd.MM.yyyy HH:mm')) 'Cyan'
+    Write-SectionLine ("СРАВНЕНИЕ ВНЕШНИХ ОБРАБОТОК: {0} (было) и {1} (стало), {2}" -f $script:ProdBase, $script:TempBase, (Get-Date -Format 'dd.MM.yyyy HH:mm'))
     foreach ($side in @('temp', 'prod', 'dump')) { $sideDir = Join-Path $script:RunDir $side; if (Test-Path -LiteralPath $sideDir) { Remove-Item -LiteralPath $sideDir -Recurse -Force } }
     $tempList = Export-Processings -WithDates -BaseName $script:TempBase -User $script:TempUser -Password $script:TempPassword -Dir (Join-Path $script:RunDir 'temp')
     $prodList = Export-Processings -WithDates -BaseName $script:ProdBase -User $script:ProdUser -Password $script:ProdPassword -Dir (Join-Path $script:RunDir 'prod')
@@ -3694,7 +3786,7 @@ if ($PullExtensions -or $PullProcessings) {
 
     if ($PullExtensions) {
         Write-Host ''
-        Write-Host ("ПОДТЯНУТЬ РАСШИРЕНИЯ ИЗ {0}" -f $script:ProdBase) -ForegroundColor Cyan
+        Write-UiSection ("ПОДТЯНУТЬ РАСШИРЕНИЯ ИЗ {0}" -f $script:ProdBase)
         Write-Host '  Читаю расширения обеих баз через внешнее соединение (только чтение).' -ForegroundColor DarkGray
         $tempStates = Get-ExtensionStates -BaseName $script:TempBase -User $script:TempUser -Password $script:TempPassword
         $prodStates = Get-ExtensionStates -BaseName $script:ProdBase -User $script:ProdUser -Password $script:ProdPassword
@@ -3736,7 +3828,7 @@ if ($PullExtensions -or $PullProcessings) {
     }
 
     Write-Host ''
-    Write-Host ("ПОДТЯНУТЬ ВНЕШНИЕ ОБРАБОТКИ ИЗ {0}" -f $script:ProdBase) -ForegroundColor Cyan
+    Write-UiSection ("ПОДТЯНУТЬ ВНЕШНИЕ ОБРАБОТКИ ИЗ {0}" -f $script:ProdBase)
     Write-Host '  Выгружаю обработки и отчёты справочника «Дополнительные отчёты и обработки» обеих баз (только чтение).' -ForegroundColor DarkGray
     $prodExport = Export-Processings -WithDates -BaseName $script:ProdBase -User $script:ProdUser -Password $script:ProdPassword -Dir (Join-Path $script:RunDir 'processings\prod')
     $tempExport = Export-Processings -WithDates -BaseName $script:TempBase -User $script:TempUser -Password $script:TempPassword -Dir (Join-Path $script:RunDir 'processings\temp')
@@ -5058,9 +5150,16 @@ function Invoke-GitImport {
     }
     if ($drift.Count -gt 0) {
         Write-Line ("В {0} есть правки, которых нет в git (коммит {1}):" -f $script:TempBase, $knownName) 'Yellow'
-        if ($null -ne $script:DeployReport) { Add-GateOperationLine -Context $script:DeployReport -Text ((Get-GitFileLines $drift -Limit ([int]::MaxValue)) -join "`n") }
+        $allDriftFiles = @(Get-GitFileLines $drift -Limit ([int]::MaxValue))
+        if ($null -ne $script:DeployReport) { Add-GateOperationLine -Context $script:DeployReport -Text ($allDriftFiles -join "`n") }
         foreach ($line in (Get-GitChangeLines $drift)) { Write-Line ('  ' + $line) 'Yellow' }
-        foreach ($line in (Get-GitFileLines $drift)) { Write-Line ('    ' + $line) 'Yellow' }
+        if ($allDriftFiles.Count -le 6) {
+            foreach ($line in $allDriftFiles) { Write-Line ('    ' + $line) 'Yellow' }
+        }
+        else {
+            foreach ($line in $allDriftFiles) { Write-RunLog ('    ' + $line) }
+            Write-UiFold -Title ("Изменённые файлы ({0})" -f $allDriftFiles.Count) -Summary 'полный список' -Lines $allDriftFiles -Style 'warn'
+        }
         $driftBase = $known
         if (-not $driftBase) { $driftBase = $head.Sha }
         $saveDrift = $true
@@ -5173,9 +5272,16 @@ function Invoke-GitImport {
     }
     foreach ($id in $newActions) { $incoming.Add([pscustomobject]@{ Path = ('actions/{0}.bsl' -f $id); Kind = 'add' }) }
     Write-Line ("Загрузка изменит в {0} ({1}, коммит {2}, против того, что в базе сейчас):" -f $script:TempBase, $Setup.Branch, (Get-GitShort $head.Sha)) 'Cyan'
-    if ($null -ne $script:DeployReport) { Add-GateOperationLine -Context $script:DeployReport -Text ((Get-GitFileLines $incoming -Limit ([int]::MaxValue)) -join "`n") }
+    $allIncomingFiles = @(Get-GitFileLines $incoming -Limit ([int]::MaxValue))
+    if ($null -ne $script:DeployReport) { Add-GateOperationLine -Context $script:DeployReport -Text ($allIncomingFiles -join "`n") }
     foreach ($line in (Get-GitChangeLines $incoming)) { Write-Line ('  ' + $line) }
-    foreach ($line in (Get-GitFileLines $incoming)) { Write-Line ('    ' + $line) }
+    if ($allIncomingFiles.Count -le 6) {
+        foreach ($line in $allIncomingFiles) { Write-Line ('    ' + $line) 'DarkGray' }
+    }
+    else {
+        foreach ($line in $allIncomingFiles) { Write-RunLog ('    ' + $line) }
+        Write-UiFold -Title ("Список файлов ({0})" -f $allIncomingFiles.Count) -Summary 'полный список' -Lines $allIncomingFiles -Style 'dim'
+    }
     if ($Unattended) { Write-Line ("Загружаю в {0} из {1} (коммит {2}): {3}" -f $script:TempBase, $Setup.Branch, (Get-GitShort $head.Sha), $what) 'Cyan' }
     else {
         $answer = Confirm-Ui -Question ("Загрузить в {0} из {1} (коммит {2}): {3} - прогоном гейта?" -f $script:TempBase, $Setup.Branch, (Get-GitShort $head.Sha), $what) -Yes 'Загрузить' -No 'Отмена'
@@ -5784,15 +5890,14 @@ if ($GitExport -or $GitImport -or $GitProd -or $GitTypical) {
     }
     $gitSetup = Get-GitSetup
     $gitState = Read-GitState $gitSetup
-    Write-Host ''
     if ($GitProd) {
-        Write-Host ("СНИМОК ВНЕШНИХ ОБРАБОТОК {0} В GIT ({1}, ветка {2})" -f $script:ProdBase, $gitSetup.Repo, [string](Get-Setting $cfg 'ExtensionsProdBranch' 'prod')) -ForegroundColor Cyan
+        Write-UiSection ("СНИМОК ВНЕШНИХ ОБРАБОТОК {0} В GIT ({1}, ветка {2})" -f $script:ProdBase, $gitSetup.Repo, [string](Get-Setting $cfg 'ExtensionsProdBranch' 'prod'))
         Invoke-GitProdSnapshot -Setup $gitSetup
         Set-DeployReportResult $script:DeployBranchOutcome
         exit 0
     }
     if ($GitExport) {
-        Write-Host ("ВЫГРУЗИТЬ {0} В GIT ({1}, {2})" -f $script:TempBase, $gitSetup.Repo, $gitSetup.Branch) -ForegroundColor Cyan
+        Write-UiSection ("ВЫГРУЗИТЬ {0} В GIT ({1}, {2})" -f $script:TempBase, $gitSetup.Repo, $gitSetup.Branch)
         Invoke-GitExport -Setup $gitSetup -State $gitState
         # Типовая - туда же, если задан TypicalRepo и её версия изменилась (после обновления типовой).
         Set-DeployReportResult $script:DeployBranchOutcome
@@ -5805,7 +5910,7 @@ if ($GitExport -or $GitImport -or $GitProd -or $GitTypical) {
         Set-DeployReportResult $script:DeployBranchOutcome
         exit 0
     }
-    Write-Host ("ЗАГРУЗИТЬ ИЗ GIT В {0} ({1}, {2})" -f $script:TempBase, $gitSetup.Repo, $gitSetup.Branch) -ForegroundColor Cyan
+    Write-UiSection ("ЗАГРУЗИТЬ ИЗ GIT В {0} ({1}, {2})" -f $script:TempBase, $gitSetup.Repo, $gitSetup.Branch)
     $gitCode = Invoke-GitImport -Setup $gitSetup -State $gitState -Unattended:$GitUnattended -ExpectCommit $GitCommit
     $importOutcome = [string]$script:GitImportLast.outcome
     $importNote = $script:GitImportLast.note
@@ -6552,7 +6657,7 @@ if ($Rollback) {
 
     $history = @(Get-DeployHistory)
     Write-Host ''
-    Write-Host ("ОТКАТ {0}" -f $script:ProdBase) -ForegroundColor Cyan
+    Write-UiSection ("ОТКАТ {0}" -f $script:ProdBase) 'warn'
 
     $historyTitle = "Откат {0}: последние обновления" -f $script:ProdBase
     if ($history.Count -eq 0) {
@@ -6707,8 +6812,7 @@ else {
     $gateRed = $false
     $riskReason = ''
 
-    Write-Host ''
-    Write-Host 'ПОСЛЕДНИЙ ПРОГОН ГЕЙТА' -ForegroundColor Cyan
+    Write-UiSection 'ПОСЛЕДНИЙ ПРОГОН ГЕЙТА'
     if ($null -eq $lastRun -and $preparedGateMissing) {
         Write-Line ("  прогона подготовки {0} нет в папке прогонов" -f $preparedGateMissing) 'Yellow'
         $ciLines.Add(("Прогона подготовки {0} нет." -f $preparedGateMissing))
@@ -6731,18 +6835,18 @@ else {
         if ($verdictName.ContainsKey($verdict)) { $verdictText = $verdictName[$verdict] }
         $color = 'Gray'
         if ($verdict -eq 'GREEN') { $color = 'Green' } elseif ($verdict -eq 'YELLOW') { $color = 'Yellow' } elseif ($verdict -eq 'RED') { $color = 'Red' }
-        Write-Line ("  {0}, {1} ч назад, вердикт {2}" -f $lastRun.Name, $ageHours, $verdictText) $color
+        Write-Line ("  {0} · {1} ч назад · вердикт {2}" -f $lastRun.Name, $ageHours, $verdictText) $color
         $ciLines.Add(("Прогон гейта {0} ({1} ч до обновления): вердикт {2}." -f $lastRun.Name, $ageHours, $verdictText))
-        if ($kitText) { Write-Line ("  комплект: {0}" -f $kitText); $ciLines.Add(("Комплект: {0}." -f $kitText)) }
+        if ($kitText) { Write-Line ("  комплект: {0}" -f $kitText) 'DarkGray'; $ciLines.Add(("Комплект: {0}." -f $kitText)) }
         $decisionNames = @{ kept = 'оставлен в базе'; rolledBack = 'откачен'; rollbackFailed = 'откат прошёл не полностью' }
-        if ($decision -and $decisionNames.ContainsKey($decision)) { Write-Line ("  комплект после вердикта: {0}" -f $decisionNames[$decision]) }
+        if ($decision -and $decision -ne 'kept' -and $decisionNames.ContainsKey($decision)) { Write-Line ("  комплект после вердикта: {0}" -f $decisionNames[$decision]) 'Yellow' }
         # Принятие в эталон вердикт этого прогона не меняет (он уже записан), но говорит: новое разобрано и признано
         # допустимым. Зелёным станет следующий прогон, который сравнится с этим эталоном.
         $acceptedFile = Join-Path $lastRun.FullName 'accepted.txt'
         $gateAccepted = (Test-Path -LiteralPath $acceptedFile)
         if ($gateAccepted) {
             $acceptedAt = ([string](@([System.IO.File]::ReadAllLines($acceptedFile, [System.Text.Encoding]::UTF8)) | Select-Object -First 1)) -replace '^time=', ''
-            Write-Line ("  новое этого прогона принято в эталон {0}: разобрано и признано допустимым; зелёным будет следующий прогон" -f $acceptedAt) 'Green'
+            Write-Line ("  новое принято в эталон {0}" -f $acceptedAt) 'Green'
             $ciLines.Add(("Новое этого прогона принято в эталон {0}." -f $acceptedAt))
         }
 
@@ -6754,17 +6858,24 @@ else {
             $ciLines.Add(("[{0}] {1}" -f $step.status, $step.name))
         }
 
-        # Короткая часть разбора прогона.
+        # Короткая часть разбора прогона: до 4 строк сразу, больше - в кликабельный кат.
         $reportFile = Join-Path $lastRun.FullName 'report.txt'
         if (Test-Path -LiteralPath $reportFile) {
             $inShort = $false
+            $shortLines = New-Object System.Collections.Generic.List[string]
             foreach ($line in @([System.IO.File]::ReadAllLines($reportFile, [System.Text.Encoding]::UTF8))) {
-                if ($line -eq 'КОРОТКО') { $inShort = $true; Write-Host '  Разбор, коротко:'; continue }
+                if ($line -eq 'КОРОТКО') { $inShort = $true; continue }
                 if ($inShort) {
                     if ([string]::IsNullOrWhiteSpace($line)) { break }
-                    Write-Host ('  ' + $line)
+                    $shortLines.Add($line.Trim())
                     $ciLines.Add($line.Trim())
                 }
+            }
+            if ($shortLines.Count -gt 0 -and $shortLines.Count -le 4) {
+                foreach ($sl in $shortLines) { Write-UiStyled -Text ('  ' + $sl) -Color 'Gray' }
+            }
+            elseif ($shortLines.Count -gt 4) {
+                Write-UiFold -Title ("Разбор прогона ({0})" -f $shortLines.Count) -Summary 'краткие замечания из report.txt' -Lines $shortLines.ToArray() -Style 'warn'
             }
         }
 
@@ -6815,18 +6926,20 @@ else {
 
     #region Сравнение расширений temp и рабочей
 
-    Write-Host ''
-    Write-Host ("РАСШИРЕНИЯ: {0} ПРОТИВ {1}" -f $script:TempBase, $script:ProdBase) -ForegroundColor Cyan
+    Write-UiSection ("РАСШИРЕНИЯ: {0} ПРОТИВ {1}" -f $script:TempBase, $script:ProdBase)
 
     # Сравнение по хеш-суммам через COM: на этом шаге в рабочую базу конфигуратор не заходит. Выгрузки в файлы
     # (для отчёта об изменениях) - потом, внутри обновления, когда рабочая база уже заблокирована.
-    Write-Host '  Читаю расширения обеих баз через внешнее соединение (только чтение).' -ForegroundColor DarkGray
+    if (-not $script:UiChannelDir) {
+        Write-Host '  Читаю расширения обеих баз через внешнее соединение (только чтение).' -ForegroundColor DarkGray
+    }
     $tempStates = Get-ExtensionStates -BaseName $script:TempBase -User $script:TempUser -Password $script:TempPassword
     $prodStates = Get-ExtensionStates -BaseName $script:ProdBase -User $script:ProdUser -Password $script:ProdPassword
     if (-not $tempStates.Ok) { Write-Line ("  {0}: не прочитал - {1}" -f $script:TempBase, $tempStates.Error) 'Yellow' }
     Assert-ProdOpen $prodStates
     if (-not $prodStates.Ok) { Write-Line ("  {0}: не прочитал - {1}" -f $script:ProdBase, $prodStates.Error) 'Yellow' }
 
+    $deployHistory = @(Get-DeployHistory)
     $extensions = New-Object System.Collections.Generic.List[object]
     foreach ($name in $deployExtensions) {
         $name = [string]$name
@@ -6842,12 +6955,33 @@ else {
         $entry.InTemp = $inTemp -or -not $tempStates.Ok
         $entry.ProdPresent = $inProd -or (-not $prodStates.Ok -and (Test-Path -LiteralPath (Join-Path $prodDir 'Configuration.xml')))
 
-        # Что в рабочей поменялось с прошлого раза (для «как есть»): хеш сейчас против хеша при прошлой выгрузке.
+        # Что в рабочей поменялось с прошлого раза (для «как есть»): хеш сейчас против хеша зеркала
+        # и последнего выпуска гейта из deploy.json (если прошлый выпуск остановился на actionsFailed/checksFailed
+        # и не успел обновить зеркало, хеш в deploy.json всё равно подтверждает выпуск гейтом).
         if ($inProd) {
+            $currentHash = [string]$prodStates.Items[$name].Hash
             $savedHash = Get-MirrorHash $prodDir
-            if (-not $savedHash) { $entry.ProdText = 'менялась ли рабочая помимо гейта, не узнать: снимка после прошлого обновления нет' }
-            elseif ($savedHash -eq $prodStates.Items[$name].Hash) { $entry.ProdChanged = 0; $entry.ProdText = 'в рабочей без изменений с прошлого обновления' }
-            else { $entry.ProdChanged = 1; $entry.ProdText = 'в рабочей изменено после прошлого обновления (загружали руками?)' }
+            $historyHash = ''
+            if ($currentHash -and $savedHash -ne $currentHash) {
+                $targetId = if ($null -ne $deployTarget) { [string]$deployTarget.Identity } else { '' }
+                $historyHash = Get-LastGateExtensionHash -History $deployHistory -Name $name -TargetId $targetId
+            }
+            if ($savedHash -and $savedHash -eq $currentHash) {
+                $entry.ProdChanged = 0
+                $entry.ProdText = 'в рабочей без изменений с прошлого обновления'
+            }
+            elseif ($historyHash -and $historyHash -eq $currentHash) {
+                $entry.ProdChanged = 0
+                $entry.ProdText = 'в рабочей без изменений с прошлого обновления'
+                Write-RunLog ("  {0}: хеш в рабочей совпадает с последним выпуском гейта в истории (зеркало устарело)" -f $name)
+            }
+            elseif (-not $savedHash -and -not $historyHash) {
+                $entry.ProdText = 'снимка после прошлого обновления нет'
+            }
+            else {
+                $entry.ProdChanged = 1
+                $entry.ProdText = 'в рабочей изменено после прошлого обновления (загружали руками?)'
+            }
         }
 
         if (-not $tempStates.Ok -or -not $prodStates.Ok) {
@@ -6864,17 +6998,36 @@ else {
 
     $pending = @($extensions | Where-Object { $_.Status -eq 'changed' -or $_.Status -eq 'new' -or $_.Status -eq 'unknown' })
     $fromTemp = @($extensions | Where-Object { $_.InTemp -and $_.Status -ne 'noTemp' -and $_.Status -ne 'absent' })
+    $maxExtName = 0
+    foreach ($entry in $extensions) { if ($entry.Name.Length -gt $maxExtName) { $maxExtName = $entry.Name.Length } }
     foreach ($entry in $extensions) {
-        $color = 'Gray'
-        if ($entry.Status -eq 'changed' -or $entry.Status -eq 'new' -or $entry.Status -eq 'unknown') { $color = 'Yellow' }
-        if ($entry.Status -eq 'same') { $color = 'Green' }
-        $versions = ''
-        if ($entry.TempVersion -or $entry.ProdVersion) { $versions = (" (рабочая {0}, temp {1})" -f $entry.ProdVersion, $entry.TempVersion) }
-        Write-Line ("  {0}: {1}{2}" -f $entry.Name, $entry.Text, $versions) $color
-        if ($entry.ProdText) {
-            $prodColor = 'DarkGray'
-            if ($entry.ProdChanged -gt 0) { $prodColor = 'Yellow' }
-            Write-Line ("      {0}" -f $entry.ProdText) $prodColor
+        $padded = $entry.Name.PadRight($maxExtName)
+        switch ($entry.Status) {
+            'changed' {
+                $ver = if ($entry.ProdVersion -or $entry.TempVersion) { "{0} → {1}" -f (Get-NonEmpty $entry.ProdVersion '?'), (Get-NonEmpty $entry.TempVersion '?') } else { 'отличается' }
+                Write-Line ("  ~ {0} · {1} · обновить" -f $padded, $ver) 'Yellow'
+            }
+            'new' {
+                $ver = if ($entry.TempVersion) { $entry.TempVersion } else { 'без версии' }
+                Write-Line ("  + {0} · {1} · новое (в рабочей нет)" -f $padded, $ver) 'Yellow'
+            }
+            'same' {
+                $ver = if ($entry.ProdVersion) { $entry.ProdVersion } elseif ($entry.TempVersion) { $entry.TempVersion } else { '' }
+                if ($ver) { Write-Line ("  = {0} · {1} · без изменений" -f $padded, $ver) 'Green' }
+                else { Write-Line ("  = {0} · без изменений" -f $padded) 'Green' }
+            }
+            'unknown' {
+                Write-Line ("  ! {0} · сравнить не удалось (можно обновить)" -f $padded) 'Yellow'
+            }
+            default {
+                Write-Line ("  - {0} · {1}" -f $padded, $entry.Text) 'DarkGray'
+            }
+        }
+        if ($entry.ProdChanged -gt 0) {
+            Write-Line ("    ! {0}" -f $entry.ProdText) 'Yellow'
+        }
+        elseif ($entry.ProdText -and $entry.ProdChanged -lt 0 -and $deployHistory.Count -eq 0) {
+            Write-Line ("      ({0})" -f $entry.ProdText) 'DarkGray'
         }
     }
     $asisCandidates = @($extensions | Where-Object { $_.ProdPresent })
@@ -6889,10 +7042,12 @@ else {
     }
 
     # Внешние обработки и отчёты: файлы из справочника обеих баз, сравнение по хешу файла. Только чтение.
-    Write-Host ''
-    Write-Host ("ВНЕШНИЕ ОБРАБОТКИ: {0} ПРОТИВ {1}" -f $script:TempBase, $script:ProdBase) -ForegroundColor Cyan
-    Write-Host '  Выгружаю обработки и отчёты справочника «Дополнительные отчёты и обработки» обеих баз (только чтение).' -ForegroundColor DarkGray
+    Write-UiSection ("ВНЕШНИЕ ОБРАБОТКИ: {0} ПРОТИВ {1}" -f $script:TempBase, $script:ProdBase)
+    if (-not $script:UiChannelDir) {
+        Write-Host '  Выгружаю обработки и отчёты справочника «Дополнительные отчёты и обработки» обеих баз (только чтение).' -ForegroundColor DarkGray
+    }
     $processingsPending = @()
+    $skippedProcessings = New-Object System.Collections.Generic.List[string]
     $tempProcExport = Export-Processings -WithDates -BaseName $script:TempBase -User $script:TempUser -Password $script:TempPassword -Dir (Join-Path $script:RunDir 'processings\temp')
     $prodProcExport = Export-Processings -WithDates -BaseName $script:ProdBase -User $script:ProdUser -Password $script:ProdPassword -Dir (Join-Path $script:RunDir 'processings\prod')
     if (-not $tempProcExport.Ok) { Write-Line ("  {0}: не выгрузил - {1}" -f $script:TempBase, $tempProcExport.Error) 'Yellow' }
@@ -6908,9 +7063,39 @@ else {
                 [pscustomobject]@{name=$row.objectName;ref=(Get-JsonValue $row 'targetRef' (Get-JsonValue $row 'ref' ''))}
             }
         })
-        $processingsPending = Compare-Processings -TempExport $tempProcExport -ProdExport $prodProcExport -PinnedCards $pinnedCards
-        Write-Line ("  в {0}: {1}, в {2}: {3}, изменены или новые в temp: {4}" -f $script:TempBase, $tempProcExport.Items.Count, $script:ProdBase, $prodProcExport.Items.Count, $processingsPending.Count)
-        foreach ($proc in $processingsPending) { Write-Line ("  {0} ({1}): {2}" -f $proc.ObjName, $proc.Title, $proc.Text) 'Yellow' }
+        $processingsPending = Compare-Processings -TempExport $tempProcExport -ProdExport $prodProcExport -PinnedCards $pinnedCards -Skipped $skippedProcessings
+        $newProcCount = @($processingsPending | Where-Object { $_.Status -eq 'new' }).Count
+        $chgProcCount = $processingsPending.Count - $newProcCount
+        $procSummary = "  {0}: {1}, {2}: {3} · обновить: {4}" -f $script:TempBase, $tempProcExport.Items.Count, $script:ProdBase, $prodProcExport.Items.Count, $processingsPending.Count
+        if ($processingsPending.Count -gt 0) { $procSummary += (" (+{0}, ~{1})" -f $newProcCount, $chgProcCount) }
+        if ($skippedProcessings.Count -gt 0) { $procSummary += (" · пропущено: {0}" -f $skippedProcessings.Count) }
+        Write-Line $procSummary $(if ($processingsPending.Count -gt 0) { 'Gray' } else { 'DarkGray' })
+        $shownProcLimit = 10
+        $procLines = New-Object System.Collections.Generic.List[string]
+        foreach ($proc in $processingsPending) {
+            $mark = if ($proc.Status -eq 'new') { '+' } else { '~' }
+            $titleSuffix = if ($proc.Title -and $proc.Title -ne $proc.ObjName) { " · $($proc.Title)" } else { '' }
+            $procLines.Add(("{0} {1} · {2}{3}" -f $mark, $proc.ObjName, $proc.Text, $titleSuffix))
+        }
+        $inlineCount = if ($procLines.Count -le 12) { $procLines.Count } else { $shownProcLimit }
+        for ($pi = 0; $pi -lt $inlineCount; $pi++) {
+            $pColor = if ($processingsPending[$pi].Status -eq 'new') { 'Green' } else { 'Yellow' }
+            Write-Line ('  ' + $procLines[$pi]) $pColor
+        }
+        if ($procLines.Count -gt $inlineCount) {
+            $restLines = @($procLines.ToArray()[$inlineCount..($procLines.Count - 1)])
+            foreach ($rl in $restLines) {
+                Write-RunLog ('  ' + $rl)
+                if ($null -ne $script:DeployReport) { Add-GateOperationLine -Context $script:DeployReport -Text ('  ' + $rl) }
+            }
+            Write-UiFold -Title ("Ещё обработок к обновлению ({0})" -f $restLines.Count) -Summary 'полный список' -Lines $restLines -Style 'warn'
+        }
+        if ($skippedProcessings.Count -gt 0) {
+            if ($null -ne $script:DeployReport) {
+                Add-GateOperationLine -Context $script:DeployReport -Text ("  Пропущено карточек до сверки: {0}" -f $skippedProcessings.Count)
+            }
+            Write-UiFold -Title ("Пропущены карточки ({0})" -f $skippedProcessings.Count) -Summary 'ссылки/имена или свежее в рабочей' -Lines $skippedProcessings.ToArray() -Style 'warn' -ConsoleLimit 3
+        }
         if ($processingsPending.Count -gt 0 -and -not (Test-Path -LiteralPath $selfCheckEpf)) {
             $advice.Add([pscustomobject]@{ Kind = 'note'; Text = ("внешние обработки записывать нечем: нет {0} (SelfCheckEpf)" -f $selfCheckEpf) })
             $processingsPending = @()
@@ -6920,8 +7105,7 @@ else {
         $advice.Add([pscustomobject]@{ Kind = 'note'; Text = 'внешние обработки сравнить не удалось: в этот раз они не обновляются' })
     }
 
-    Write-Host ''
-    Write-Host 'ЧТО ДАЛЬШЕ' -ForegroundColor Cyan
+    Write-UiSection 'ЧТО ДАЛЬШЕ'
     foreach ($item in $advice) {
         $prefix = '  • '
         $color = 'Gray'
@@ -6976,8 +7160,7 @@ else {
         if ([string](Get-JsonValue $prepared 'base' '') -ne $script:ProdBase) { throw ("подготовлено для базы {0}, а рабочая сейчас {1}" -f (Get-JsonValue $prepared 'base' '?'), $script:ProdBase) }
         $preparedRunId = [string](Get-JsonValue $prepared 'runId' '')
         $preparedWhen = [string](Get-JsonValue $prepared 'timeText' '')
-        Write-Host ''
-        Write-Host 'ПОДГОТОВЛЕННОЕ ОБНОВЛЕНИЕ' -ForegroundColor Cyan
+        Write-UiSection 'ПОДГОТОВЛЕННОЕ ОБНОВЛЕНИЕ'
         Write-Line ("  подготовлено {0}: {1}" -f $preparedWhen, (Get-PreparedText $prepared))
         $preparedByName = @{}
         $preparedSelected = @()
@@ -7096,7 +7279,10 @@ else {
     # не принимался, а Esc выходил из обновления - обновить расширения, не трогая обработки, было нельзя
     # (рабочая 19.11: в списке были обработки, которые в рабочей новее, чем в temp).
     if (-not $Resume -and $mode -notin @('asis','actions') -and -not $Prepare -and $processingsPending.Count -gt 0) {
-        $procLabels = @($processingsPending | ForEach-Object { '{0} ({1})  {2}' -f $_.ObjName, $_.Title, $_.Text })
+        $procLabels = @($processingsPending | ForEach-Object {
+            if ($_.Title -and $_.Title -ne $_.ObjName) { '{0}  {1}  ({2})' -f $_.ObjName, $_.Text, $_.Title }
+            else { '{0}  {1}' -f $_.ObjName, $_.Text }
+        })
         $procPreselected = @()
         if ($mode -eq '1' -or $mode -eq 'epf') {
             $procPreselected = @(for ($i = 0; $i -lt $processingsPending.Count; $i++) { if ($processingsPending[$i].Preselect) { $i } })
@@ -7454,8 +7640,7 @@ if ($needExclusive) { $script:ProdLockState = New-GateLockState }
 try {
 
 if ($needExclusive) {
-    Write-Host ''
-    Write-Host 'Подготовка рабочей базы:'
+    Write-UiSection 'Подготовка рабочей базы'
     $prepLink = Connect-ClusterAgent
     $prepTarget = Get-BaseInfo -Link $prepLink -BaseName $script:ProdBase -User $script:ProdUser -Password $script:ProdPassword
     try {
@@ -7601,8 +7786,27 @@ if ($needExclusive) {
         Set-ProdSessionLock $prepTarget
     }
     else {
-        Write-Line ("  в {0} есть сеансы: {1}" -f $script:ProdBase, $others.Count) 'Yellow'
-        foreach ($entry in $others) { Write-Line ('    ' + $entry.Text) 'Yellow' }
+        $sessionTexts = @($others | ForEach-Object { $_.Text })
+        if ($others.Count -le 5) {
+            Write-Line ("  в {0} есть сеансы: {1}" -f $script:ProdBase, $others.Count) 'Yellow'
+            foreach ($entry in $others) { Write-Line ('    ' + $entry.Text) 'Yellow' }
+        }
+        else {
+            $thinCount = @($sessionTexts | Where-Object { $_ -match 'тонкий клиент' }).Count
+            $comCount = @($sessionTexts | Where-Object { $_ -match 'COMConsole' }).Count
+            $otherCount = $others.Count - $thinCount - $comCount
+            $kindParts = New-Object System.Collections.Generic.List[string]
+            if ($thinCount -gt 0) { $kindParts.Add("тонких: $thinCount") }
+            if ($comCount -gt 0) { $kindParts.Add("COM: $comCount") }
+            if ($otherCount -gt 0) { $kindParts.Add("прочих: $otherCount") }
+            $kindSummary = $kindParts -join ', '
+            Write-RunLog ("  в {0} есть сеансы: {1} ({2})" -f $script:ProdBase, $others.Count, $kindSummary)
+            foreach ($sText in $sessionTexts) { Write-RunLog ('    ' + $sText) }
+            if ($null -ne $script:DeployReport) {
+                Add-GateOperationLine -Context $script:DeployReport -Text ("  в {0} есть сеансы: {1} ({2})" -f $script:ProdBase, $others.Count, $kindSummary)
+            }
+            Write-UiFold -Title ("Сеансы в {0}: {1}" -f $script:ProdBase, $others.Count) -Summary $kindSummary -Lines $sessionTexts -Style 'warn' -ConsoleLimit 5
+        }
         $script:LastSessionCount = $others.Count
         $sessionKeys = @('1', '2', '3')
         $sessionLabels = @(
@@ -7715,8 +7919,7 @@ if ($mode -eq 'prepared') {
 # при предупреждении пользователей они идут, пока те сохраняются. Не выгрузилось - не беда: отчёт будет без
 # разницы по объектам.
 if ($selected.Count -gt 0 -and $mode -ne 'prepared') {
-    Write-Host ''
-    Write-Host 'Выгрузки для отчёта об изменениях:'
+    Write-UiSection 'Выгрузки для отчёта об изменениях'
 }
 $snapshotRoot = Join-Path $script:RunDir 'prod-before'
 foreach ($entry in @($selected | Where-Object { $mode -ne 'prepared' })) {
@@ -7956,8 +8159,7 @@ if (-not $failed) {
 # Пишет «Выполнить после обновления» (regepf) через БСП, как загрузка из файла в форме элемента; прежняя
 # версия до записи ложится в before\processings\ - это откат. Подключение и формы проверяются там же.
 if (-not $failed -and $selectedProcessings.Count -gt 0) {
-    Write-Host ''
-    Write-Host 'Внешние обработки:'
+    Write-UiSection 'Запись внешних обработок'
     $procRoot = Join-Path $script:RunDir 'epf'
     foreach ($proc in $selectedProcessings) {
         $title = Get-ProcessingStepTitle $proc
@@ -8032,11 +8234,20 @@ if (-not $failed -and $selectedProcessings.Count -gt 0) {
         foreach ($formError in $session.FormErrors) { $problems.Add(("форма не создаётся: {0}" -f $formError)) }
         $proc.Problems = $problems.ToArray()
         $what = 'обновлена'
-        if ($proc.IsNew -eq 'yes') { $what = 'добавлена новым элементом' }
-        $detail = "{0}, версия {1} -> {2}, форм {3}" -f $what, $(if ($proc.OldVersion) { $proc.OldVersion } else { '-' }), $(if ($proc.NewVersion) { $proc.NewVersion } else { '-' }), (Get-Setting $values 'forms' '?')
+        if ($proc.IsNew -eq 'yes') { $what = 'добавлена' }
+        $oldVerText = if ($proc.OldVersion) { $proc.OldVersion } else { '-' }
+        $newVerText = if ($proc.NewVersion) { $proc.NewVersion } else { '-' }
+        $formsCount = Get-Setting $values 'forms' '?'
+        $detail = "{0}, версия {1} -> {2}, форм {3}" -f $what, $oldVerText, $newVerText, $formsCount
         if ($values.ContainsKey('formprobes')) { $detail += (", выполнено проб форм {0}" -f $values['formprobes']) }
         if ($problems.Count -gt 0) { Write-Line ("[WARN] {0}: {1}. {2}" -f $title, $detail, ($problems -join ' | ')) 'Yellow' }
-        else { Write-Line ("[OK]   {0}: {1}; объект подключён, проверка завершена" -f $title, $detail) 'Green' }
+        else {
+            Write-RunLog ("[OK  ] {0}: {1}; объект подключён, проверка завершена" -f $title, $detail)
+            $shortVer = if ($oldVerText -ne '-' -or $newVerText -ne '-') { " {0} → {1}" -f $oldVerText, $newVerText } else { '' }
+            $shortLine = "[OK  ] {0} · {1}{2} (форм: {3})" -f $title, $what, $shortVer, $formsCount
+            Write-UiStyled -Text $shortLine -Color 'Green'
+            if ($null -ne $script:DeployReport) { Add-GateOperationLine -Context $script:DeployReport -Text $shortLine }
+        }
     }
 }
 
@@ -8190,7 +8401,38 @@ if ($outcome -eq 'updated' -and $null -ne $prodActions) {
             if (-not $client.Done) { throw 'клиент не записал итог; при повторе регистр пропустит выполненные действия' }
             $result = [IO.File]::ReadAllLines($outFile)
             Assert-ActionResult -Lines $result -Ids $prodActions.ids -Register $prodActions.done
-            Add-Light 'OK' 'Действия после обновления' (($result | Where-Object { $_ -like 'action=*' }) -join '; ')
+            $actionRaw = @($result | Where-Object { $_ -like 'action=*' })
+            $doneActions = New-Object System.Collections.Generic.List[string]
+            $alreadyActions = New-Object System.Collections.Generic.List[string]
+            $actionFoldLines = New-Object System.Collections.Generic.List[string]
+            foreach ($aLine in $actionRaw) {
+                $parts = $aLine.Substring(7).Split('|')
+                $aId = $parts[0]
+                $aState = if ($parts.Count -ge 2) { $parts[1] } else { '' }
+                $aMs = if ($parts.Count -ge 3) { $parts[2] } else { '' }
+                if ($aState -eq 'done') {
+                    $dur = ''
+                    $msVal = 0
+                    if ($aMs -and [int]::TryParse($aMs, [ref]$msVal)) {
+                        $dur = if ($msVal -ge 1000) { " ({0} с)" -f [int][Math]::Round($msVal / 1000.0) } else { " ({0} мс)" -f $msVal }
+                    }
+                    $doneActions.Add($aId + $dur)
+                    $actionFoldLines.Add(("  √ {0}{1}" -f $aId, $dur))
+                }
+                else {
+                    $alreadyActions.Add($aId)
+                    $actionFoldLines.Add(("  = {0} (уже выполнено ранее)" -f $aId))
+                }
+            }
+            Write-RunLog ('Действия после обновления (подробно): ' + ($actionRaw -join '; '))
+            $actionSummary = "выполнено {0}, уже выполнены ранее {1}" -f $doneActions.Count, $alreadyActions.Count
+            if ($doneActions.Count -gt 0 -and $doneActions.Count -le 3) {
+                $actionSummary += (': ' + ($doneActions -join ', '))
+            }
+            Add-Light 'OK' 'Действия после обновления' $actionSummary
+            if ($actionFoldLines.Count -gt 0) {
+                Write-UiFold -Title ("Подробности действий ({0})" -f $actionFoldLines.Count) -Summary ("выполнено: {0}, ранее: {1}" -f $doneActions.Count, $alreadyActions.Count) -Lines $actionFoldLines.ToArray() -Style 'ok' -ConsoleLimit 0
+            }
             if ($prodActions.history -and $result -cnotcontains 'history=ok') { Add-Light 'WARN' 'История обновлений' 'загрузка не записана в регистр истории; подробности в actions\result.txt' }
         }
     } catch {
@@ -8212,7 +8454,7 @@ if ($outcome -eq 'updated') {
         Assert-ResumeInstalled $lockedExt $lockedProc
     }
     if ($script:JournalOn -and -not (Save-DeployJournal -Step 'checks')) { throw 'Не сохранена стадия итоговых проверок в deploy.json.' }
-    Write-Host 'Лёгкий прогон (в базу ничего не пишется):'
+    Write-UiSection 'Лёгкий прогон (только чтение)'
 
     # Если действие остановилось, оценка подключения обработок исходного выпуска ещё не попала в лёгкий прогон.
     if ($Resume -and -not $resumeBeforeWrite) {
@@ -8342,8 +8584,7 @@ if ($outcome -eq 'updated') {
         # Решение - после всех проверок, и итог их - перед глазами: сводка здесь, вопрос в ci.exe - кнопками
         # внизу экрана (журнал над ним листается). Отчёт об изменениях и статья в базу знаний - после ответа:
         # в них пишется, оставлено обновление или откачено.
-        Write-Host ''
-        Write-Line 'ИТОГ ПРОВЕРОК ПОСЛЕ ОБНОВЛЕНИЯ' 'Cyan'
+        Write-SectionLine 'ИТОГ ПРОВЕРОК ПОСЛЕ ОБНОВЛЕНИЯ' 'warn'
         foreach ($item in $light) {
             $itemColor = 'Green'
             if ($item.Status -eq 'FAIL') { $itemColor = 'Red' } elseif ($item.Status -eq 'WARN') { $itemColor = 'Yellow' }
@@ -8554,13 +8795,34 @@ if ($outcome -eq 'updated' -and (Test-Path -LiteralPath $selfCheckEpf)) {
 
 #region Итог
 
-if ($outcome -eq 'updated') {
-    # Выгрузки рабочей базы - заново: следующее сравнение должно видеть новое состояние.
+# Выгрузки рабочей базы и хеш-суммы - после любого исхода, при котором расширения остались применёнными
+# (в том числе actionsFailed, checksFailed, частичный failed без отката и продолжение -Resume),
+# иначе следующий запуск ложно решит, что расширения в рабочей загружали руками.
+$mirrorNames = New-Object System.Collections.Generic.List[string]
+if ($outcome -in @('updated', 'actionsFailed', 'checksFailed')) {
+    foreach ($entry in $selected) {
+        if ($entry.Name -and $mirrorNames -notcontains $entry.Name) { $mirrorNames.Add([string]$entry.Name) }
+    }
+    if ($Resume -and -not $resumeBeforeWrite -and $null -ne $resumeSource) {
+        foreach ($prior in @(Get-JsonValue $resumeSource 'extensions' @())) {
+            $priorName = [string](Get-JsonValue $prior 'name' '')
+            if ($priorName -and $mirrorNames -notcontains $priorName) { $mirrorNames.Add($priorName) }
+        }
+    }
+}
+elseif ($outcome -eq 'failed') {
+    foreach ($entry in $touched) {
+        if ((Get-UiField $entry 'Stage' '') -eq 'applied' -and $entry.Name -and $mirrorNames -notcontains $entry.Name) {
+            $mirrorNames.Add([string]$entry.Name)
+        }
+    }
+}
+if ($mirrorNames.Count -gt 0) {
     # ** Хлебников С.Ю. 20261120 База уже открыта (#24): сбой выгрузки или чтения хеш-сумм исход обновления не меняет.
     try {
-        if ($mode -ne 'asis') { foreach ($entry in $selected) { $null = Update-Mirror -BaseName $script:ProdBase -Extension $entry.Name } }
+        if ($mode -ne 'asis') { foreach ($mirrorName in $mirrorNames) { $null = Update-Mirror -BaseName $script:ProdBase -Extension $mirrorName } }
         # Хеш-суммы рабочей после обновления: следующий запуск по ним увидит ручную загрузку («как есть»).
-        if ($selected.Count -gt 0) { Save-MirrorHashes -Names @($selected | ForEach-Object { $_.Name }) }
+        Save-MirrorHashes -Names $mirrorNames.ToArray()
     }
     catch {
         Write-Line ("[WARN] Выгрузка {0} после обновления не получилась: {1}. Обновление остаётся; следующее сравнение выгрузит рабочую заново." -f $script:ProdBase, $_.Exception.Message) 'Yellow'
@@ -8643,8 +8905,17 @@ $recordExtensions = @(foreach ($entry in $selected) {
         if ($entry.Backup) { $backupRelative = 'before\' + (Split-Path -Leaf $entry.Backup) }
         $oldVersion = $entry.ProdVersion
         $newVersion = $entry.TempVersion
-        if ($mode -eq 'asis') { $newVersion = $entry.ProdVersion; $oldVersion = '' }
-        [ordered]@{ name = $entry.Name; status = $entry.Status; backup = $backupRelative; oldVersion = $oldVersion; newVersion = $newVersion }
+        $installedHash = [string](Get-UiField $entry 'NewHash' '')
+        if (-not $installedHash -and $mode -notin @('rollback', 'asis')) {
+            if ($mode -eq 'prepared' -and $null -ne (Get-Variable -Name preparedByName -ErrorAction SilentlyContinue) -and $preparedByName.ContainsKey($entry.Name)) {
+                $installedHash = [string](Get-JsonValue $preparedByName[$entry.Name] 'tempHash' '')
+            }
+            elseif ($null -ne (Get-Variable -Name tempStates -ErrorAction SilentlyContinue) -and $null -ne $tempStates -and $tempStates.Ok -and $tempStates.Items.ContainsKey($entry.Name)) {
+                $installedHash = [string]$tempStates.Items[$entry.Name].Hash
+            }
+        }
+        if ($mode -eq 'asis') { $newVersion = $entry.ProdVersion; $oldVersion = ''; $installedHash = '' }
+        [ordered]@{ name = $entry.Name; status = $entry.Status; backup = $backupRelative; oldVersion = $oldVersion; newVersion = $newVersion; newHash = $installedHash }
     })
 # Внешние обработки: что записано или снято. backup - прежняя версия в base64 (откат запишет её обратно),
 # file - файл, который записан (или снят): по нему откат этого обновления снятую запишет снова.
@@ -8730,10 +9001,11 @@ if ($outcome -ne 'updated') {
 # План и факт по шагам: насколько прогноз длительности совпал (stats.ps1).
 $statLines = @(Get-StatRunLines)
 if ($statLines.Count -gt 0) {
-    Write-Host ''
-    Write-Host 'Длительность шагов, факт и план:'
+    Write-RunLog ("Длительность шагов, факт и план:`r`n" + ($statLines -join "`r`n"))
     Add-GateOperationLine -Context $script:DeployReport -Text ("Длительность шагов, факт и план:`n" + ($statLines -join "`n"))
-    foreach ($line in $statLines) { Write-Host $line -ForegroundColor DarkGray }
+    $slowCount = @($statLines | Where-Object { $_ -match '\+(\d+)%' -and [int]$Matches[1] -ge 50 }).Count
+    $statSummary = if ($slowCount -gt 0) { "шагов: {0}, заметно дольше плана: {1}" -f $statLines.Count, $slowCount } else { "шагов: {0}" -f $statLines.Count }
+    Write-UiFold -Title 'Длительность шагов (факт и план)' -Summary $statSummary -Lines $statLines -Style 'dim' -ConsoleLimit 0
 }
 Write-Line ("ИТОГ: {0}. Резервные копии: {1}" -f $outcomeNames[$outcome], $beforeDir) $finalColor
 # ** Хлебников С.Ю. 20261124 Причина частичного выпуска рядом с итогом, когда оператор вернулся к экрану.

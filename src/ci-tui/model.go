@@ -50,38 +50,42 @@ type engineStartedMsg struct {
 }
 
 type model struct {
-	baseDir   string
-	script    string
-	extra     []string
-	eng       *engine
-	starting  bool
-	running   bool
-	exitCode  int
-	exitErr   error
-	lines     []string
-	steps     []step
-	pipe      []pipeNode
-	parallel  map[string]bool // шаги плана, которые идут параллельно остальным (событие plan)
-	planned   bool
-	overall   progress.Model
-	barTitle  string
-	sub       *subState
-	verdict   string
-	logView   viewport.Model
-	follow    bool
-	prog      *progressState
-	eta       *runEta
-	started   time.Time
-	bar       progress.Model
-	spin      spinner.Model
-	dialog    *dialog
-	queue     []uiEvent
-	frame     int
-	width     int
-	height    int
-	stopAsked time.Time
-	stopSent  bool
-	notice    string
+	baseDir        string
+	script         string
+	extra          []string
+	eng            *engine
+	starting       bool
+	running        bool
+	exitCode       int
+	exitErr        error
+	lines          []string
+	entries        []logEntry
+	foldHits       []int
+	nextEntry      *pendingNext
+	pendingDivider bool
+	steps          []step
+	pipe           []pipeNode
+	parallel       map[string]bool // шаги плана, которые идут параллельно остальным (событие plan)
+	planned        bool
+	overall        progress.Model
+	barTitle       string
+	sub            *subState
+	verdict        string
+	logView        viewport.Model
+	follow         bool
+	prog           *progressState
+	eta            *runEta
+	started        time.Time
+	bar            progress.Model
+	spin           spinner.Model
+	dialog         *dialog
+	queue          []uiEvent
+	frame          int
+	width          int
+	height         int
+	stopAsked      time.Time
+	stopSent       bool
+	notice         string
 
 	logTruncated bool
 	runLogPath   string
@@ -145,12 +149,42 @@ func (m model) startCmd() tea.Cmd {
 	}
 }
 
-func (m *model) appendLine(s string) {
-	m.lines = append(m.lines, s)
+func (m *model) pushEntry(e logEntry) {
+	if len(m.lines) == 0 && len(m.entries) > 0 {
+		m.entries = nil
+	}
+	m.entries = append(m.entries, e)
+	lineText := e.text
+	if e.kind == logKindFold {
+		lineText = "  ► " + e.text
+		if e.summary != "" {
+			lineText += " · " + e.summary
+		}
+	} else if e.kind == logKindDivider {
+		lineText = strings.Repeat("─", 40)
+	}
+	m.lines = append(m.lines, lineText)
 	if len(m.lines) > maxLogLines {
-		m.lines = m.lines[len(m.lines)-maxLogLines:]
+		drop := len(m.lines) - maxLogLines
+		m.lines = m.lines[drop:]
+		if drop <= len(m.entries) {
+			m.entries = m.entries[drop:]
+		}
 		m.logTruncated = true
 	}
+}
+
+func (m *model) appendEntry(e logEntry) {
+	if m.pendingDivider && len(m.entries) > 0 && e.kind != logKindDivider {
+		m.pendingDivider = false
+		m.pushEntry(logEntry{kind: logKindDivider})
+	} else if e.kind != logKindDivider {
+		m.pendingDivider = false
+	}
+	m.pushEntry(e)
+}
+
+func (m *model) trackStepAndVerdict(s string) {
 	// Шаг - только строка с начала: строки с отступом (итог прошлого гейта в deploy) - справочные.
 	if found := stepLine.FindStringSubmatch(strings.TrimRight(s, " ")); found != nil && !strings.HasPrefix(s, " ") {
 		m.steps = append(m.steps, step{status: found[1], name: found[2]})
@@ -173,12 +207,87 @@ func (m *model) appendLine(s string) {
 	}
 }
 
+func (m *model) appendLine(s string) {
+	m.appendEntry(logEntry{kind: logKindLine, text: s})
+	m.trackStepAndVerdict(s)
+}
+
 func (m *model) refreshLog() {
 	atBottom := m.logView.AtBottom()
-	m.logView.SetContent(colorizeWrapped(m.lines, m.logView.Width))
+	content, hits := renderLogEntries(m.entries, m.logView.Width)
+	m.foldHits = hits
+	m.logView.SetContent(content)
 	if m.follow || atBottom {
 		m.logView.GotoBottom()
 	}
+}
+
+func (m *model) refreshLogKeepOffset() {
+	prevOffset := m.logView.YOffset
+	content, hits := renderLogEntries(m.entries, m.logView.Width)
+	m.foldHits = hits
+	m.logView.SetContent(content)
+	m.logView.SetYOffset(prevOffset)
+	m.follow = m.logView.AtBottom()
+}
+
+func (m model) hasFolds() bool {
+	for _, e := range m.entries {
+		if e.kind == logKindFold {
+			return true
+		}
+	}
+	return false
+}
+
+func (m model) logRect() (x0, y0, x1, y1 int) {
+	x0 = 1
+	if m.width >= minWidthForSteps {
+		x0 += stepsWidth + 1
+	}
+	if m.subWide() {
+		x0 += subWidth + 3
+	}
+	y0 = 1
+	if eta := m.narrowETA(); eta != "" {
+		y0 += lipgloss.Height(eta)
+	}
+	y0++
+	return x0, y0, x0 + m.logView.Width, y0 + m.logView.Height
+}
+
+func (m *model) toggleFoldAt(x, y int) bool {
+	x0, y0, x1, y1 := m.logRect()
+	if x < x0 || x >= x1 || y < y0 || y >= y1 {
+		return false
+	}
+	row := m.logView.YOffset + (y - y0)
+	if row < 0 || row >= len(m.foldHits) {
+		return false
+	}
+	idx := m.foldHits[row]
+	if idx < 0 || idx >= len(m.entries) || m.entries[idx].kind != logKindFold {
+		return false
+	}
+	m.entries[idx].expanded = !m.entries[idx].expanded
+	m.refreshLogKeepOffset()
+	return true
+}
+
+func (m *model) toggleAllFolds() {
+	anyCollapsed := false
+	for _, e := range m.entries {
+		if e.kind == logKindFold && !e.expanded {
+			anyCollapsed = true
+			break
+		}
+	}
+	for i := range m.entries {
+		if m.entries[i].kind == logKindFold {
+			m.entries[i].expanded = anyCollapsed
+		}
+	}
+	m.refreshLogKeepOffset()
 }
 
 func (m *model) layout() {
@@ -287,7 +396,21 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case lineMsg:
 		m.lastOutput = time.Now()
-		m.appendLine(msg.text)
+		if !msg.stderr && m.nextEntry == nil && isProgressNoiseLine(msg.text) {
+			return m, nil
+		}
+		if !msg.stderr && m.nextEntry != nil {
+			next := m.nextEntry
+			m.nextEntry = nil
+			if next.as == "section" {
+				m.appendEntry(logEntry{kind: logKindSection, text: strings.TrimSpace(msg.text), style: next.style})
+			} else {
+				m.appendEntry(logEntry{kind: logKindLine, text: msg.text, style: next.style})
+				m.trackStepAndVerdict(msg.text)
+			}
+		} else {
+			m.appendLine(msg.text)
+		}
 		m.refreshLog()
 		return m, m.syncOverall()
 
@@ -310,8 +433,23 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "plan":
 			m.setPlan(ev.Steps, ev.Parallel, ev.Ops)
 			return m, m.syncOverall()
+		case "next":
+			m.nextEntry = &pendingNext{as: ev.As, style: ev.Style}
+		case "section":
+			m.appendEntry(logEntry{kind: logKindSection, text: strings.TrimSpace(ev.Text), style: ev.Style})
+			m.refreshLog()
+		case "fold":
+			if len(ev.Lines) > 0 {
+				m.appendEntry(logEntry{kind: logKindFold, text: ev.Text, summary: ev.Summary, style: ev.Style, children: ev.Lines, expanded: ev.Expanded})
+				m.layout()
+				m.refreshLog()
+			}
 		case "reset":
 			m.resetRun()
+			m.nextEntry = nil
+			if len(m.entries) > 0 {
+				m.pendingDivider = true
+			}
 			m.layout()
 		case "close":
 			m.closeAfter = true
@@ -462,11 +600,14 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if d := m.testLog.window; d != nil {
 			return m, d.mouse(msg)
 		}
-		if m.dialog != nil && m.dialog.docked() && msg.Button == tea.MouseButtonLeft {
-			// Полоса вопроса внизу: щелчок - по её кнопкам; колесо остаётся журналу.
-			return m.dialogMouse(m.dockedMouse(msg))
-		}
 		if m.dialog == nil || m.dialog.docked() {
+			if msg.Button == tea.MouseButtonLeft && msg.Action == tea.MouseActionPress && m.toggleFoldAt(msg.X, msg.Y) {
+				return m, nil
+			}
+			if m.dialog != nil && m.dialog.docked() && msg.Button == tea.MouseButtonLeft {
+				// Полоса вопроса внизу: щелчок - по её кнопкам; колесо остаётся журналу.
+				return m.dialogMouse(m.dockedMouse(msg))
+			}
 			var cmd tea.Cmd
 			m.logView, cmd = m.logView.Update(msg)
 			m.follow = m.logView.AtBottom()
@@ -525,6 +666,11 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.logView, cmd = m.logView.Update(msg)
 				m.follow = m.logView.AtBottom()
 				return m, cmd
+			case "d", "D", "в", "В":
+				if m.hasFolds() && m.dialog.keyItem(key) < 0 {
+					m.toggleAllFolds()
+					return m, nil
+				}
 			}
 		}
 		if m.dialog != nil {
@@ -589,9 +735,46 @@ func (m *model) finishDialog() {
 			m.notice = "ответ не дошёл до скрипта: q - остановить, k - снять процесс"
 		}
 	}
-	m.appendLine("  › " + describeAnswer(d))
+	if d.ev.Kind == "view" || (d.ev.Kind == "one" && d.ev.Style == "dock" && len(d.ev.Items) == 1) {
+		// Просмотр текста и кнопка «Посмотрел / Вернуться в меню» не засоряют журнал.
+	} else if d.ev.Kind == "many" && !d.result.Cancel {
+		m.appendManyAnswer(d)
+	} else {
+		m.appendLine("  › " + describeAnswer(d))
+	}
 	m.refreshLog()
 	m.openNextDialog()
+}
+
+func (m *model) appendManyAnswer(d *dialog) {
+	if len(d.result.Indexes) == 0 {
+		m.appendLine("  › отмечено: ничего")
+		return
+	}
+	full := make([]string, 0, len(d.result.Indexes))
+	short := make([]string, 0, len(d.result.Indexes))
+	for _, i := range d.result.Indexes {
+		if i >= 0 && i < len(d.ev.Items) {
+			full = append(full, d.ev.Items[i])
+			short = append(short, shortChoiceName(d.ev.Items[i]))
+		}
+	}
+	if len(full) <= 4 {
+		m.appendEntry(logEntry{
+			kind:  logKindLine,
+			text:  fmt.Sprintf("  › отмечено (%d): %s", len(short), strings.Join(short, ", ")),
+			style: "dim",
+		})
+		return
+	}
+	preview := strings.Join(short[:3], ", ") + fmt.Sprintf(" и ещё %d", len(short)-3)
+	m.appendEntry(logEntry{
+		kind:     logKindFold,
+		text:     fmt.Sprintf("Отмечено: %d", len(full)),
+		summary:  preview,
+		style:    "dim",
+		children: full,
+	})
 }
 
 func describeAnswer(d *dialog) string {
@@ -665,10 +848,19 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if !m.starting && !m.running {
 			m.starting = true
 			m.lines = nil
+			m.entries = nil
+			m.foldHits = nil
+			m.nextEntry = nil
+			m.pendingDivider = false
 			m.logTruncated = false
 			m.resetRun()
 			m.refreshLog()
 			return m, m.startCmd()
+		}
+		return m, nil
+	case "d", "D", "в", "В":
+		if m.hasFolds() {
+			m.toggleAllFolds()
 		}
 		return m, nil
 	case "f":
@@ -931,14 +1123,19 @@ func (m model) viewProgress() string {
 
 // copyLog копирует строки, которые ещё хранятся в окне, без раскраски.
 func (m *model) copyLog() {
-	lines := make([]string, len(m.lines))
-	for i, l := range m.lines {
-		lines[i] = ansi.Strip(l)
+	var lines []string
+	if len(m.entries) > 0 {
+		lines = formatCopyEntries(m.entries)
+	} else {
+		lines = make([]string, len(m.lines))
+		for i, l := range m.lines {
+			lines[i] = ansi.Strip(l)
+		}
 	}
 	if err := writeClipboard(strings.Join(lines, "\r\n")); err != nil {
 		m.notice = "Не удалось скопировать журнал: " + err.Error()
 	} else if m.logTruncated {
-		m.notice = fmt.Sprintf("Скопированы последние %d строк окна.", len(lines))
+		m.notice = fmt.Sprintf("Скопированы последние %d строк окна.", len(m.lines))
 	} else {
 		m.notice = fmt.Sprintf("Скопировано строк окна: %d.", len(lines))
 	}
@@ -959,6 +1156,9 @@ func (m model) viewFooter() string {
 		}
 	default:
 		help = "enter или esc снова в меню · q выход · ↑↓ журнал · F2 скопировать журнал окна"
+	}
+	if help != "" && m.hasFolds() {
+		help = "клик ► / d детали · " + help
 	}
 	if help != "" && m.testLog.title != "" {
 		help = "F3 лог YAxUnit · " + help

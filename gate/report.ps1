@@ -1221,16 +1221,26 @@ $reportText = ($report -join [Environment]::NewLine) + [Environment]::NewLine
 Write-GateJUnit -Directory $RunDir -Run $runId -Checks $steps
 
 if (-not $Quiet) {
-    Write-Host ''
-    Write-Host 'РАЗБОР ПРОГОНА' -ForegroundColor Cyan
+    $hasUiHelpers = ($null -ne (Get-Command -Name 'Write-UiSection' -CommandType Function -ErrorAction SilentlyContinue))
+    if ($hasUiHelpers) { Write-UiSection 'РАЗБОР ПРОГОНА' }
+    else { Write-Host ''; Write-Host 'РАЗБОР ПРОГОНА' -ForegroundColor Cyan }
     if ($summary.Count -eq 0) { Write-Host '  Нового ничего нет.' }
-    foreach ($line in $summary) {
+    $protectedSummary = @($summary | ForEach-Object { Protect-GateReportText $_ })
+    $inlineLimit = if ($hasUiHelpers -and $protectedSummary.Count -gt 8) { 6 } else { $protectedSummary.Count }
+    for ($si = 0; $si -lt $inlineLimit; $si++) {
+        $line = $protectedSummary[$si]
         $color = 'Gray'
         if ($line.StartsWith('[КРАСН]')) { $color = 'Red' }
         elseif ($line.StartsWith('[ЖЁЛТ]') -or $line.StartsWith('[ВНИМ]')) { $color = 'Yellow' }
-        Write-Host ('  ' + (Protect-GateReportText $line)) -ForegroundColor $color
+        if ($hasUiHelpers) { Write-UiStyled -Text ('  ' + $line) -Color $color }
+        else { Write-Host ('  ' + $line) -ForegroundColor $color }
     }
-    Write-Host ("Разбор целиком: {0}" -f $reportPath)
+    if ($protectedSummary.Count -gt $inlineLimit) {
+        $restSummary = @($protectedSummary[$inlineLimit..($protectedSummary.Count - 1)])
+        Write-UiFold -Title ("Остальные замечания разбора ({0})" -f $restSummary.Count) -Summary 'полный список' -Lines $restSummary -Style 'warn'
+    }
+    if ($hasUiHelpers) { Write-UiStyled -Text ("Разбор целиком: {0}" -f $reportPath) -Color 'DarkGray' }
+    else { Write-Host ("Разбор целиком: {0}" -f $reportPath) }
 }
 
 #endregion

@@ -219,7 +219,7 @@ function Install-GateRelease {
         $expected = $Matches[1].ToLowerInvariant()
         $actual = Get-FileSha256 $zip
         if ($actual -ne $expected) { throw ("Контрольная сумма SHA-256 файла {0} не совпала. Получено {1}, в релизе {2}. Установщик не запускался. Скачайте комплект повторно через обновление гейта. Если суммы снова различаются, передайте их автору релиза." -f $Release.AssetName, $actual, $expected) }
-        Write-Host 'Контрольная сумма совпала.' -ForegroundColor Green
+        Write-UiStyled -Text 'Контрольная сумма совпала.' -Color 'Green'
     }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $unpacked = Join-Path $dir 'kit'
@@ -338,8 +338,8 @@ try {
         Install-GateRelease -Release $chosen -Token $token
         $updateOutcome = 'updated'
         $updateResult = 'Гейт обновлён до {0}. Работает ещё прежний: новый - после перезапуска ci.' -f $chosen.Version
-        Write-Host ''
-        Write-Host $updateResult -ForegroundColor Green
+        Write-UiSection 'Обновление гейта' 'ok'
+        Write-UiStyled -Text $updateResult -Color 'Green'
         $exitCode = 10
     }
 }
@@ -348,7 +348,7 @@ catch {
     if ($Startup -and $null -eq $updateReport) { $updateReport = Start-GateOperationReport -Operation 'update-gate' -Config $configPath -Launch $startupLaunch }
     if ($reason -ne 'остановлено из интерфейса ci.exe') { $updateOutcome = 'failed' }
     $updateResult = 'Обновление гейта прервано. {0}' -f $reason
-    Write-Host $updateResult -ForegroundColor Red
+    Write-UiStyled -Text $updateResult -Color 'Red'
     $exitCode = 1
 }
 finally {

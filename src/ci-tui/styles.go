@@ -14,6 +14,7 @@ var (
 
 	styleHeader        = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("230")).Background(lipgloss.Color("57"))
 	styleAccent        = lipgloss.NewStyle().Foreground(colAccent)
+	styleAccentBold    = lipgloss.NewStyle().Foreground(colAccent).Bold(true)
 	styleOk            = lipgloss.NewStyle().Foreground(colOk)
 	styleOkBold        = lipgloss.NewStyle().Foreground(colOk).Bold(true)
 	styleWarn          = lipgloss.NewStyle().Foreground(colWarn)
@@ -21,7 +22,9 @@ var (
 	styleBad           = lipgloss.NewStyle().Foreground(colBad)
 	styleBadBold       = lipgloss.NewStyle().Foreground(colBad).Bold(true)
 	styleDim           = lipgloss.NewStyle().Foreground(colDim)
+	styleMuted         = lipgloss.NewStyle().Foreground(lipgloss.Color("248"))
 	styleText          = lipgloss.NewStyle().Foreground(colText)
+	styleBold          = lipgloss.NewStyle().Foreground(colText).Bold(true)
 	styleTrack         = lipgloss.NewStyle().Foreground(colTrack)
 	styleHelp          = lipgloss.NewStyle().Foreground(colDim)
 	styleSection       = lipgloss.NewStyle().Bold(true).Foreground(colAccent)

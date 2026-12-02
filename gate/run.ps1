@@ -609,12 +609,25 @@ function Add-StepResult {
     $fromMark = ''
     if ($From) { $fromMark = (' (из прогона {0})' -f $From) }
     Write-Host ("[{0,-4}] {1}{2}" -f $Status, $Name, $fromMark) -ForegroundColor $color
-    if ($Detail) { Write-Host ("       {0}" -f $Detail) }
+    if ($Detail) {
+        $detailLimit = if ($Status -in @('WARN', 'FAIL')) { 420 } else { 360 }
+        $detailColor = if ($Status -in @('OK', 'SKIP')) { 'DarkGray' } elseif ($Status -eq 'WARN') { 'Yellow' } else { 'Red' }
+        if ($script:UiChannelDir -and $Detail.Length -gt $detailLimit) {
+            $preview = $Detail.Substring(0, $detailLimit).TrimEnd() + '…'
+            Write-UiStyled -Text ("       {0}" -f $preview) -Color $detailColor
+            $detailLines = @($Detail -split '(?:;\s+|\s+\|\s+)' | Where-Object { $_.Trim() })
+            if ($detailLines.Count -le 1) { $detailLines = @($Detail) }
+            Write-UiFold -Title ("Подробности: {0}" -f $Name) -Summary ("символов: {0}" -f $Detail.Length) -Lines $detailLines -Style $(if ($Status -eq 'FAIL') { 'bad' } elseif ($Status -eq 'WARN') { 'warn' } else { 'dim' }) -ConsoleLimit 0
+        }
+        else {
+            Write-UiStyled -Text ("       {0}" -f $Detail) -Color $detailColor
+        }
+    }
     Write-RunLog ("[{0}] {1}{2}: {3}" -f $Status, $Name, $fromMark, $Detail)
     if ($Log -and $Status -in @('WARN', 'FAIL')) {
         $location = "Файл шага: $Log"
         if (-not (Test-Path -LiteralPath $Log -PathType Leaf -ErrorAction SilentlyContinue)) { $location = "Ожидался файл шага: $Log" }
-        Write-Host ('       ' + (Get-MaskedLine $location))
+        Write-UiStyled -Text ('       ' + (Get-MaskedLine $location)) -Color 'DarkGray'
         Write-RunLog $location
     }
 }
@@ -5320,11 +5333,10 @@ if ($sessionLockHours -lt 1) { $sessionLockHours = 1 }
 # Сюда перед загрузкой копируется эталон самопроверки: откат комплекта возвращает и его.
 $referenceSnapshotDir = Join-Path $RunDir 'before-selfcheck'
 
-Write-Host ''
-Write-Host ("Прогон {0}, база {1}" -f $runId, $baseKey) -ForegroundColor Cyan
+Write-UiSection ("Прогон {0}, база {1}" -f $runId, $baseKey)
 # ** Хлебников С.Ю. 20261120 База - в шапку ci.exe (событие context): видно и в узком окне.
 if ($UiChannel) { Send-UiEvent @{ kind = 'context'; text = ('база ' + $baseKey) } }
-Write-Host ("Папка прогона: {0}" -f $RunDir)
+Write-UiStyled -Text ("Папка прогона: {0}" -f $RunDir) -Color 'DarkGray'
 Write-RunLog ("Прогон {0}, база {1}, комплект: {2}" -f $runId, $baseKey, $Kit)
 
 function Resolve-TestDesignerBusy {
@@ -9308,12 +9320,14 @@ function Invoke-RunReport {
 # План и факт по шагам: насколько прогноз длительности совпал (stats.ps1).
 $statLines = @(Get-StatRunLines)
 if ($statLines.Count -gt 0) {
-    Write-Host ''
-    Write-Host 'Длительность шагов, факт и план:'
-    foreach ($line in $statLines) { Write-Host $line -ForegroundColor DarkGray }
+    Write-RunLog ("Длительность шагов, факт и план:`r`n" + ($statLines -join "`r`n"))
+    $slowCount = @($statLines | Where-Object { $_ -match '\+(\d+)%' -and [int]$Matches[1] -ge 50 }).Count
+    $statSummary = if ($slowCount -gt 0) { "шагов: {0}, заметно дольше плана: {1}" -f $statLines.Count, $slowCount } else { "шагов: {0}" -f $statLines.Count }
+    Write-UiFold -Title 'Длительность шагов (факт и план)' -Summary $statSummary -Lines $statLines -Style 'dim' -ConsoleLimit 0
 }
 
-Write-Host ''
+$verdictSectionStyle = if ($verdict -eq 'GREEN') { 'ok' } elseif ($verdict -eq 'YELLOW') { 'warn' } else { 'bad' }
+Write-UiSection 'ИТОГ ПРОГОНА' $verdictSectionStyle
 if ($verdict -eq 'GREEN') {
     Write-Host 'ВЕРДИКТ: ЗЕЛЁНЫЙ. Этот слой проверок пройден.' -ForegroundColor Green
 }
@@ -9323,7 +9337,7 @@ elseif ($verdict -eq 'YELLOW') {
 else {
     Write-Host 'ВЕРДИКТ: КРАСНЫЙ. В рабочую этот комплект не ставим.' -ForegroundColor Red
 }
-Write-Host ("Итог и логи: {0}" -f $RunDir)
+Write-UiStyled -Text ("Итог и логи: {0}" -f $RunDir) -Color 'DarkGray'
 if ($verdict -ne 'GREEN') { Invoke-RunReport -Quiet $false } else { Invoke-RunReport -Quiet $true }
 
 # До первого сообщения в git, пока оператор ещё не выбирал судьбу комплекта.
@@ -9405,8 +9419,13 @@ elseif ($anyTouched -gt 0) {
         }
     }
     else {
-        Write-Host ("Комплект загружен в {0}. Что сделает откат:" -f $baseKey)
-        foreach ($entry in $plan) { Write-Host ('  ' + $entry.Text) }
+        if ($plan.Count -le 4) {
+            Write-UiStyled -Text ("Комплект загружен в {0}. Что сделает откат:" -f $baseKey) -Color 'Gray'
+            foreach ($entry in $plan) { Write-UiStyled -Text ('  ' + $entry.Text) -Color 'DarkGray' }
+        }
+        else {
+            Write-UiFold -Title ("План отката комплекта в {0} ({1})" -f $baseKey, $plan.Count) -Summary 'клик — посмотреть действия при откате' -Lines @($plan | ForEach-Object { $_.Text }) -Style 'dim' -ConsoleLimit 4
+        }
 
         $rollback = $false
         if ($kitPolicy -eq 'Rollback') {
@@ -9493,12 +9512,12 @@ elseif ($anyTouched -gt 0) {
 
 # После отката принимать замечания прогона незачем: в базе стоит уже не этот комплект.
 if ($decision -ne 'rolledBack' -and $decision -ne 'rollbackFailed' -and $verdict -ne 'GREEN' -and -not (Test-Path -LiteralPath (Join-Path $RunDir 'accepted.txt'))) {
-    if ($UiChannel) { Write-Host 'Принять новое этого прогона в эталон: Enter или Esc - в меню, пункт «Принять новое последнего прогона в эталон».' }
+    if ($UiChannel) { Write-UiStyled -Text 'Принять новое этого прогона в эталон: Enter или Esc - в меню, пункт «Принять новое последнего прогона в эталон».' -Color 'DarkGray' }
     else { Write-Host ("Принять новое этого прогона в эталон: .\run.cmd без ключей - пункт меню, или .\run.ps1 -AcceptBaseline `"{0}`"" -f $RunDir) }
 }
 # Не зелёный: после исправления прогон можно продолжить с упавшего шага, не гоняя всё заново.
 if ($verdict -ne 'GREEN' -and $decision -ne 'rollbackFailed' -and $null -ne $script:RunState) {
-    if ($UiChannel) { Write-Host 'Продолжить с упавшего шага, когда исправишь: Enter или Esc - в меню, пункт «Продолжить прогон … с упавшего шага».' }
+    if ($UiChannel) { Write-UiStyled -Text 'Продолжить с упавшего шага, когда исправишь: Enter или Esc - в меню, пункт «Продолжить прогон … с упавшего шага».' -Color 'DarkGray' }
     else { Write-Host 'Продолжить с упавшего шага, когда исправишь: .\run.cmd без ключей - пункт меню, или .\run.ps1 -Resume last' }
 }
 

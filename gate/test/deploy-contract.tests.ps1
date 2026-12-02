@@ -1264,6 +1264,134 @@ function New-ActionsKit {
             $detail3 = $(if ($null -ne $before3) { [string]$before3.detail } else { '' })
             Check ($detail3 -match 'Адаптация' -and -not $detail3.Contains('ТестыРасш') -and -not $detail3.Contains('ЧужоеРасш')) ("в причине переснятия «до» неверный состав расширений: {0}" -f $detail3)
         }
-    }
+    },
     # ** Хлебников С.Ю. 20261202 конец
+    @{
+        Name = 'deploy-contract-mirror-hash-sync'
+        Text = 'зеркало и hash.txt обновляются при остановке на действиях (actionsFailed); устаревший hash.txt восстанавливается по deploy.json; реальная ручная загрузка, откат и неприменённый обрыв сохраняют предупреждение'
+        Run = {
+            param($Name)
+            $config = $deployConfig.Clone()
+            $config['ActionsRegister'] = 'ВыполненныеДействия'
+            $sb = New-Sandbox $Name -Config $config
+            $runDir = Join-Path $sb 'runs\20261117-090000'
+            $actionDir = Join-Path $runDir 'actions'
+            New-Item -ItemType Directory -Path $actionDir -Force | Out-Null
+            $epf = Join-Path $actionDir 'ДействияПослеОбновления.epf'
+            [System.IO.File]::WriteAllBytes($epf, [byte[]]@(65, 66))
+            $ids = @('20261117-01-Первое')
+            $proof = @{ ids = $ids; sha256 = (Get-FileHash $epf).Hash; commit = ''; branch = ''; done = $config.ActionsRegister; history = '' }
+            $snapshot = @{ ok = $true; extensions = @{ 'Адаптация' = @{ hash = 'h2'; version = '1.0.0.h2' }; 'Доработки' = @{ hash = 'hd'; version = '1.0.0.1' } }; processings = @{} }
+            $verdict = @{ baseKey = 'erp_temp_test'; verdict = 'GREEN'; kit = ''; kitDecision = 'kept'; kitSource = ''; steps = @(); checkedState = $snapshot; requestedActionIds = $ids; verifiedActions = $proof }
+            [System.IO.File]::WriteAllText((Join-Path $runDir 'verdict.json'), (ConvertTo-Json -InputObject $verdict -Depth 6), $utf8)
+
+            # Прежнее зеркало с устаревшим хешем.
+            $mirrorDir = Join-Path $sb 'deploy\mirror\erp_base\Адаптация'
+            New-Item -ItemType Directory -Path $mirrorDir -Force | Out-Null
+            $hashFile = Join-Path $mirrorDir 'hash.txt'
+            [System.IO.File]::WriteAllText($hashFile, 'h_stale_before')
+
+            # 1) Расширение применено, но действия упали (outcome = actionsFailed): hash.txt и deploy.json должны обновиться.
+            $com = New-ComState -TempHash 'h2' -ProdHash 'h1'
+            $failed = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Com $com -Fake @{ actions = @(@{ fail = $ids[0] }) } -Answers @(
+                @{ Kind = 'one'; Header = 'Обновление erp_base'; Item = '^Обновить выбранные' },
+                @{ Kind = 'many'; Header = 'необновлённые расширения'; Indexes = @(0) },
+                $deployNameAnswer)
+            Check-DeployCommon $failed
+            Check ($failed.ExitCode -ne 0) 'остановка на действиях должна вернуть ненулевой код'
+            $record = Get-DeployRecord $sb
+            Check ($null -ne $record -and $record.outcome -eq 'actionsFailed') ("итог {0}, ждали actionsFailed" -f $(if ($null -ne $record) { $record.outcome } else { '<нет>' }))
+            $savedHashAfterFail = if (Test-Path -LiteralPath $hashFile) { ([System.IO.File]::ReadAllText($hashFile)).Trim() } else { '<нет файла>' }
+            Check ($savedHashAfterFail -eq 'h1') ("при actionsFailed hash.txt не обновился: {0}" -f $savedHashAfterFail)
+            if ($null -ne $record) {
+                $extRow = @($record.extensions | Where-Object { $_.name -eq 'Адаптация' } | Select-Object -First 1)
+                Check ($extRow.Count -eq 1 -and [string]$extRow[0].newHash -eq 'h2') 'в deploy.json не записан newHash применённого расширения'
+            }
+
+            # 2) Имитация старого устаревшего hash.txt (как после прежней версии гейта на actionsFailed):
+            # в рабочей стоит h2 из deploy.json, а в hash.txt - прежний h1. Ложного «загружали руками?» быть не должно.
+            [System.IO.File]::WriteAllText($hashFile, 'h1')
+            Reset-FakeState $sb
+            $healed = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-StatusOnly' -Com (New-ComState -TempHash 'h3' -ProdHash 'h2')
+            Check-DeployCommon $healed -LocksExpected $false
+            $healedText = $healed.Output -join "`n"
+            Check ($healedText -notmatch 'загружали руками\?') 'ложное срабатывание «загружали руками?» при совпадении с последним выпуском в deploy.json'
+            Check ($healedText -notmatch 'Обновить как есть') 'при совпадении с deploy.json не должно предлагаться «Обновить как есть»'
+
+            # 3) Контроль: реальная ручная загрузка (неизвестный хеш h_manual) всё так же обнаруживается.
+            Reset-FakeState $sb
+            $manual = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-StatusOnly' -Com (New-ComState -TempHash 'h3' -ProdHash 'h_manual')
+            Check-DeployCommon $manual -LocksExpected $false
+            $manualText = $manual.Output -join "`n"
+            Check ($manualText -match 'загружали руками\?') 'контроль: реальная ручная загрузка не обнаружена'
+            Check ($manualText -match 'Обновить как есть') 'контроль: при ручной загрузке не предложен «Обновить как есть»'
+
+            # 4) Контроль: после отката старый дооткатный выпуск из deploy.json не маскирует расхождение.
+            $rollbackDir = Join-Path $sb 'deploy\20990101-010101'
+            New-Item -ItemType Directory -Path $rollbackDir -Force | Out-Null
+            $rollbackRec = @{ runId = '20990101-010101'; base = 'erp_base'; target = $script:ProdTargetId; mode = 'rollback'; outcome = 'updated'
+                extensions = @(@{ name = 'Адаптация'; status = 'changed' }); processings = @() }
+            [System.IO.File]::WriteAllText((Join-Path $rollbackDir 'deploy.json'), (ConvertTo-Json -InputObject $rollbackRec -Depth 6), $utf8)
+            Reset-FakeState $sb
+            $afterRollback = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-StatusOnly' -Com (New-ComState -TempHash 'h3' -ProdHash 'h2')
+            Check-DeployCommon $afterRollback -LocksExpected $false
+            Check (($afterRollback.Output -join "`n") -match 'загружали руками\?') 'контроль: после отката старый выпуск до отката не должен подавлять предупреждение'
+
+            # 5) Контроль: прерванный до применения выпуск (stage = pending) не должен подтверждать неприменённый newHash.
+            Remove-Item -LiteralPath $rollbackDir -Recurse -Force
+            $intDir = Join-Path $sb 'deploy\20990101-010102'
+            New-Item -ItemType Directory -Path $intDir -Force | Out-Null
+            $intRec = @{ runId = '20990101-010102'; base = 'erp_base'; target = $script:ProdTargetId; mode = '2'; outcome = 'interrupted'
+                extensions = @(@{ name = 'Адаптация'; stage = 'pending'; newHash = 'h_unapplied' }); processings = @() }
+            [System.IO.File]::WriteAllText((Join-Path $intDir 'deploy.json'), (ConvertTo-Json -InputObject $intRec -Depth 6), $utf8)
+            Reset-FakeState $sb
+            $afterInt = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-StatusOnly' -Com (New-ComState -TempHash 'h3' -ProdHash 'h_unapplied')
+            Check-DeployCommon $afterInt -LocksExpected $false
+            Check (($afterInt.Output -join "`n") -match 'загружали руками\?') 'контроль: неприменённый обрыв (stage=pending) не должен подтверждать хеш'
+        }
+    },
+    @{
+        Name = 'deploy-contract-output-clean-folds'
+        Text = 'чистый вывод статуса: секции и стили в @@ui, обработки без спама «дата неизвестна», пропущенные карточки в кате, без шума «без изменений с прошлого обновления»'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name -Config $deployConfig
+            foreach ($pair in @(@('Адаптация', 'h1'), @('Доработки', 'hd'))) {
+                $mDir = Join-Path $sb ('deploy\mirror\erp_base\' + $pair[0])
+                New-Item -ItemType Directory -Path $mDir -Force | Out-Null
+                [System.IO.File]::WriteAllText((Join-Path $mDir 'hash.txt'), $pair[1])
+            }
+            $chgTemp = New-PrintProcessing '2.0' 'temp-v2'
+            $chgTemp.ref = '21000000-0000-0000-0000-000000000001'
+            $chgProd = New-PrintProcessing '1.0' 'prod-v1'
+            $chgProd.ref = $chgTemp.ref
+            $dup1Temp = @{ objName = 'ДубльА'; title = 'Дубль А'; version = '1'; kind = 'Обработка'; content = 't1'; ref = '21000000-0000-0000-0000-000000000010' }
+            $dup1Prod = @{ objName = 'ДубльА'; title = 'Дубль А'; version = '1'; kind = 'Обработка'; content = 'p1'; ref = '21000000-0000-0000-0000-000000000011' }
+            $dup2Temp = @{ objName = 'ДубльБ'; title = 'Дубль Б'; version = '1'; kind = 'Обработка'; content = 't2'; ref = '21000000-0000-0000-0000-000000000020' }
+            $dup2Prod = @{ objName = 'ДубльБ'; title = 'Дубль Б'; version = '1'; kind = 'Обработка'; content = 'p2'; ref = '21000000-0000-0000-0000-000000000021' }
+            $com = New-ComState -TempHash 'h2' -ProdHash 'h1' -TempProcessings @($chgTemp, $dup1Temp, $dup2Temp) -ProdProcessings @($chgProd, $dup1Prod, $dup2Prod)
+
+            $r = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-StatusOnly' -Com $com
+            Check-DeployCommon $r -LocksExpected $false
+            Check ($r.ExitCode -eq 0) ("код возврата {0}, ждали 0" -f $r.ExitCode)
+            $plainLines = @($r.Output | Where-Object { -not $_.StartsWith('@@ui:') })
+            $plainText = $plainLines -join "`n"
+            $uiEvents = @($r.Output | Where-Object { $_.StartsWith('@@ui:') } | ForEach-Object { try { $_.Substring(5) | ConvertFrom-Json } catch { $null } } | Where-Object { $null -ne $_ })
+
+            $sectionEvents = @($uiEvents | Where-Object { $_.kind -eq 'next' -and $_.as -eq 'section' })
+            Check ($sectionEvents.Count -ge 3) ("ожидалось >=3 событий секций @@ui, получено {0}" -f $sectionEvents.Count)
+            Check ($plainText -match '~ Адаптация\s*·.*обновить') 'нет компактной строки обновления Адаптация'
+            Check ($plainText -match '= Доработки\s*·.*без изменений') 'нет компактной строки без изменений для Доработки'
+            Check ($plainText -notmatch 'в рабочей без изменений с прошлого обновления') 'в выводе остался лишний шум «без изменений с прошлого обновления»'
+            Check ($plainText -notmatch 'рабочая дата неизвестна, temp дата неизвестна') 'в выводе остался спам «дата неизвестна»'
+            Check ($plainText -match '~ Печать · 1\.0 → 2\.0') 'изменённая обработка не показала компактные версии 1.0 → 2.0'
+
+            $folds = @($uiEvents | Where-Object { $_.kind -eq 'fold' -and ([string]$_.text) -match 'Пропущены карточки \(2\)' })
+            Check ($folds.Count -eq 1) 'пропущенные карточки не свёрнуты в кат «Пропущены карточки (2)»'
+            if ($folds.Count -eq 1) {
+                Check (@($folds[0].lines).Count -eq 2) ("в кате пропущенных карточек строк: {0}, ждали 2" -f @($folds[0].lines).Count)
+            }
+            Check ($plainText -notmatch '21000000-0000-0000-0000-000000000010') 'UUID пропущенной карточки просочился в обычный вывод вне ката'
+        }
+    }
 )
