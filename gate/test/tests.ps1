@@ -5888,7 +5888,8 @@ exit 1
             $files = Get-GhFiles $gh $base
             $path = 'processings/manifest.json'
             $bytes = Get-GhBlob $gh $files[$path]
-            $row = @($utf8.GetString($bytes) | ConvertFrom-Json)[0]
+            $oldRows = $utf8.GetString($bytes) | ConvertFrom-Json
+            $row = @($oldRows)[0].PSObject.Copy()
             # При первой поставке соседняя карточка ещё без ссылки, у другой в истории две строки.
             $neighbour = [pscustomobject]@{folder='Архив';ref='20000000-1111-2222-3333-000000000002'}
             $history = @(@{folder='Новая';ref=''},$neighbour,$row,$neighbour)
@@ -5919,7 +5920,7 @@ exit 1
             $verdict.kitDecision = ''
             # У искомой ссылки в другом коммите две строки. Даже при верной квитанции версия остаётся на проверке.
             $duplicate = [pscustomobject]@{ref=$proc.ref;folder='Вторая папка';version='1'}
-            $ambiguousRows = @($utf8.GetString($bytes) | ConvertFrom-Json) + @($duplicate)
+            $ambiguousRows = @($oldRows) + @($duplicate)
             $ambiguous = New-GhCommit $gh $source @([pscustomobject]@{Path=$path;Bytes=$utf8.GetBytes((ConvertTo-Json -InputObject $ambiguousRows -Depth 6))}) 'Повторная ссылка'
             $stateFile = Join-Path $sb 'git/ext/state.json'
             $state.loadedProcessings.Печать.commit = $ambiguous
