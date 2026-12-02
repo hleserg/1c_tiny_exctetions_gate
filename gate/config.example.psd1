@@ -83,7 +83,9 @@
     # в файлы и идёт параллельно с самопроверкой и модульными тестами; итог - перед вердиктом.
     # Если на базе будет «конфигуратор занят» в шагах после загрузки - поставь $false.
     ParallelCheckConfig = $true
-    CheckConfigFlags = '-ConfigLogIntegrity -IncorrectReferences -ThinClient -Server -ExternalConnection -ExtendedModulesCheck'
+    # ** Хлебников С.Ю. 20261202 Без -ExtendedModulesCheck: на расширениях он даёт сотни ложных «Возможно ошибочное свойство/параметр».
+    CheckConfigFlags = '-ConfigLogIntegrity -IncorrectReferences -ThinClient -Server -ExternalConnection'
+    # ** Хлебников С.Ю. 20261202 конец
 
     # Отдельный синтаксис-контроль (/CheckModules): 12 минут. Выключен, потому что проверка конфигурации
     # находит те же ошибки компиляции. Включай вместо неё, если нужен быстрый ответ «компилируется ли».
