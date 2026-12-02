@@ -259,3 +259,110 @@ func TestRenderDeployScenarioFitsWindow(t *testing.T) {
 		}
 	}
 }
+
+func TestWrapIndentNoPhantomSpaceAndSmartPathBreak(t *testing.T) {
+	path := `C:\ci\git\repo-ext\kit-6db12a1-20261202-121753\ВыгрузкаЗагрузкаЗаказыПоставщику_JSON`
+	line := "  " + path
+	pieces := wrapIndent(line, 67)
+	if len(pieces) < 2 {
+		t.Fatalf("ожидался перенос длинного пути, получено: %#v", pieces)
+	}
+	var joined strings.Builder
+	for i, p := range pieces {
+		if !strings.HasPrefix(p, "  ") || strings.HasPrefix(p, "    ") {
+			t.Errorf("строка %d: ожидался ровный отступ в 2 пробела без лесенки, получено %q", i, p)
+		}
+		if lipglossWidth := ansi.StringWidth(p); lipglossWidth > 67 {
+			t.Errorf("строка %d шире 67: %q", i, p)
+		}
+		joined.WriteString(strings.TrimLeft(p, " "))
+	}
+	if joined.String() != path {
+		t.Fatalf("перенос исказил путь (вставил лишний пробел?):\nполучено: %q\nожидали:  %q", joined.String(), path)
+	}
+	if !strings.HasSuffix(pieces[0], `\`) {
+		t.Errorf("путь должен рваться после '\\', а не посередине слова: %q", pieces[0])
+	}
+
+	// Полная строка с пробелами + длинным путём (сценарий, в котором двухпроходный wrapIndent вставлял «ру зка»).
+	mixed := "  ВыгрузкаЗагрузкаЗаказыПоставщику_JSON  [epfdir, внешняя обработка]  " + path
+	mixedPieces := wrapIndent(mixed, 67)
+	var pathTail strings.Builder
+	for _, p := range mixedPieces[1:] {
+		if strings.Contains(p, "ру зка") || strings.Contains(p, "Вы грузка") {
+			t.Fatalf("внутри разорванного слова появился лишний пробел: %#v", mixedPieces)
+		}
+		pathTail.WriteString(strings.TrimLeft(p, " "))
+	}
+	if !strings.Contains(pathTail.String(), path) {
+		t.Fatalf("путь после переноса искажён: %q (из %#v)", pathTail.String(), mixedPieces)
+	}
+
+	// В левой панели «0 с» не должно отрывать «с» на отдельную строку.
+	etaLines := wrapWords("прошло 11:46 · осталось около 0 с", 32)
+	for _, l := range etaLines {
+		if strings.TrimSpace(l) == "с" {
+			t.Fatalf("единица «с» оторвалась на отдельную строку: %#v", etaLines)
+		}
+	}
+}
+
+func TestRenderGitImportRunScenarioFitsWindow(t *testing.T) {
+	m := testModel(115, 34)
+	m.starting, m.running = false, true
+	m.context = "база test"
+	m.eta = &runEta{seconds: 0}
+
+	// Прогресс-шум run.ps1 должен отфильтровываться целиком.
+	m = sendLine(m, "  ...  Канарейка: клиент запущен в 12:10:00, жду не дольше 60 с", false)
+	m = sendLine(m, "Снимок temp для обновления рабочей (хеш-суммы расширений и обработок, только чтение)...", false)
+	if len(m.entries) != 0 {
+		t.Fatalf("шум run.ps1 не отфильтрован: %+v", m.entries)
+	}
+
+	m = ask(m, uiEvent{Kind: "next", As: "section", Style: "accent"})
+	m = sendLine(m, "КОМПЛЕКТ", false)
+	m = ask(m, uiEvent{Kind: "next", As: "line", Style: "dim"})
+	m = sendLine(m, "  расширений: 3, внешних обработок: 12", false)
+	m = ask(m, uiEvent{Kind: "next", As: "line", Style: "ok"})
+	m = sendLine(m, "  + РасширениеА · версия 20261202.120000 · из файлов", false)
+	m = ask(m, uiEvent{Kind: "next", As: "line", Style: "ok"})
+	m = sendLine(m, "  + РасширениеБ · версия 20261202.115500 · из файлов", false)
+	m = ask(m, uiEvent{
+		Kind:    "fold",
+		Text:    "Внешние обработки (12)",
+		Summary: "ВыгрузкаЗаказыПоставщику и ещё 11",
+		Style:   "accent",
+		Lines:   []string{"ВыгрузкаЗаказыПоставщику · внешняя обработка (из файлов)", "ЗагрузкаЗаказыКлиента · внешняя обработка (из файлов)"},
+	})
+	m = ask(m, uiEvent{Kind: "next", As: "line", Style: "ok"})
+	m = sendLine(m, "  √ Обработка самопроверки собрана из поставки", false)
+	m = ask(m, uiEvent{Kind: "next", As: "section", Style: "accent"})
+	m = sendLine(m, "ДЕЙСТВИЯ ПОСЛЕ ОБНОВЛЕНИЯ", false)
+	m = ask(m, uiEvent{
+		Kind:    "fold",
+		Text:    "Запланировано действий (14)",
+		Summary: "20261201-01 … 20261202-14",
+		Style:   "accent",
+		Lines:   []string{"20261201-01 · Первое действие", "20261202-14 · Последнее действие"},
+	})
+	m = ask(m, uiEvent{Kind: "next", As: "section", Style: "accent"})
+	m = sendLine(m, "ПОДГОТОВКА БАЗЫ", false)
+	m = ask(m, uiEvent{Kind: "next", As: "line", Style: "ok"})
+	m = sendLine(m, "  • поставил блокировку регламентных заданий; она остаётся и после прогона", false)
+	m = ask(m, uiEvent{Kind: "next", As: "line", Style: "text"})
+	m = sendLine(m, "  • сеансов в базе нет", false)
+	m = ask(m, uiEvent{Kind: "next", As: "section", Style: "accent"})
+	m = sendLine(m, "ХОД ПРОГОНА", false)
+	m = sendLine(m, "[OK  ] Загрузка РасширениеА", false)
+	m = ask(m, uiEvent{Kind: "next", As: "line", Style: "dim"})
+	m = sendLine(m, "       загружено из файлов за 12 с", false)
+
+	view := ansi.Strip(m.View())
+	t.Logf("\n%s", view)
+	for _, line := range strings.Split(view, "\n") {
+		if w := ansi.StringWidth(line); w > m.width {
+			t.Errorf("строка шире окна (%d > %d): %q", w, m.width, line)
+		}
+	}
+}

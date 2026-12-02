@@ -1657,5 +1657,46 @@ function New-ActionsKit {
             Check (@($r4Com | Where-Object { $_ -match 'UpdateInfoBase erp_base .*sessionsDenied=1' }).Count -gt 0) 'контроль: блокировка начала сеансов не ставилась'
             Check ((Get-Calls $r4 @('ENTERPRISE', 'canary-plain')).Count -eq 1) 'контроль: после снятия блокировки входа не проверен вход без кода разрешения'
         }
+    },
+    @{
+        Name = 'gate-output-clean-kit-and-prep'
+        Text = 'чистый вывод прогона run.ps1: разделы КОМПЛЕКТ/ПОДГОТОВКА БАЗЫ/ХОД ПРОГОНА/ИТОГ ПРОГОНА, обработки (>5) в кате без простыни полных путей, полные пути сохраняются в run.log'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name
+            $kitDir = Join-Path $sb 'inbox\big-kit'
+            New-Item -ItemType Directory -Path $kitDir -Force | Out-Null
+            [System.IO.File]::WriteAllText((Join-Path $kitDir $cfeName), 'fake', $utf8Bom)
+            for ($i = 1; $i -le 7; $i++) {
+                $pName = 'ОбработкаТест' + $i
+                $pDir = Join-Path $kitDir $pName
+                New-Item -ItemType Directory -Path $pDir -Force | Out-Null
+                [System.IO.File]::WriteAllText((Join-Path $pDir ($pName + '.xml')), $epfDump.Replace('Печать', $pName), $utf8)
+            }
+
+            $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -SkipChecks -SkipCanary -SkipSelfCheck -OnNotGreen Keep' -f $kitDir)
+            Check-Common $r
+            $plainLines = @($r.Output | Where-Object { -not $_.StartsWith('@@ui:') })
+            $plainText = $plainLines -join "`n"
+            $uiEvents = @($r.Output | Where-Object { $_.StartsWith('@@ui:') } | ForEach-Object { try { $_.Substring(5) | ConvertFrom-Json } catch { $null } } | Where-Object { $null -ne $_ })
+
+            $sectionEvents = @($uiEvents | Where-Object { $_.kind -eq 'next' -and $_.as -eq 'section' })
+            Check ($sectionEvents.Count -ge 4) ("ожидалось >=4 секций в @@ui, получено {0}" -f $sectionEvents.Count)
+            foreach ($hdr in @('КОМПЛЕКТ', 'ПОДГОТОВКА БАЗЫ', 'ХОД ПРОГОНА', 'ИТОГ ПРОГОНА')) {
+                Check ($plainLines -contains $hdr) ("в выводе нет заголовка раздела «{0}»" -f $hdr)
+            }
+            Check ($plainText -notmatch '\[epfdir, внешняя обработка\]') 'в основном выводе остался сырой мусор [epfdir, внешняя обработка]'
+            Check ($plainText -notmatch ([regex]::Escape($kitDir) + '\\ОбработкаТест1')) 'длинный путь обработки комплекта просочился в окно журнала'
+
+            $procFolds = @($uiEvents | Where-Object { $_.kind -eq 'fold' -and ([string]$_.text) -match 'Внешние обработки \(7\)' })
+            Check ($procFolds.Count -eq 1) 'список из 7 внешних обработок не свёрнут в кат «Внешние обработки (7)»'
+            if ($procFolds.Count -eq 1) {
+                Check (@($procFolds[0].lines).Count -eq 7) ("в кате обработок строк: {0}, ждали 7" -f @($procFolds[0].lines).Count)
+            }
+            if ($r.RunDir) {
+                $runLog = [System.IO.File]::ReadAllText((Join-Path $r.RunDir 'run.log'), $utf8)
+                Check ($runLog.Contains('ОбработкаТест7') -and $runLog.Contains($kitDir)) 'полные пути комплекта не сохранились в run.log'
+            }
+        }
     }
 )

@@ -346,30 +346,104 @@ func (m model) nodeLines(n pipeNode, active bool, width int) []string {
 	return out
 }
 
-// wrapWords - перенос по словам; слово длиннее строки режется.
+// wrapWords - перенос по словам с одинаковой шириной всех строк.
 func wrapWords(s string, width int) []string {
-	if width < 4 {
-		width = 4
+	return wrapWordsWidths(s, width, width)
+}
+
+// joinUnitTokens склеивает короткие единицы измерения с числом перед ними («0 с», «15 мин»),
+// чтобы единица не уезжала сиротой на следующую строку.
+func joinUnitTokens(words []string) []string {
+	if len(words) < 2 {
+		return words
+	}
+	out := make([]string, 0, len(words))
+	for _, w := range words {
+		if len(out) > 0 && isShortUnit(w) && endsWithDigit(out[len(out)-1]) {
+			out[len(out)-1] += " " + w
+			continue
+		}
+		out = append(out, w)
+	}
+	return out
+}
+
+func isShortUnit(w string) bool {
+	trimmed := strings.TrimRight(w, ".,;:)")
+	switch trimmed {
+	case "с", "мин", "ч", "мс", "МБ", "КБ", "ГБ", "шт":
+		return true
+	}
+	return false
+}
+
+func endsWithDigit(s string) bool {
+	r := []rune(s)
+	return len(r) > 0 && r[len(r)-1] >= '0' && r[len(r)-1] <= '9'
+}
+
+// splitLongRunes режет одно слишком длинное слово (путь, URL, имя объекта): старается разорвать
+// после естественного разделителя (\, /, _, -, ., ;, :, ,) в правой половине строки.
+func splitLongRunes(r []rune, limit int) ([]rune, []rune) {
+	if len(r) <= limit {
+		return r, nil
+	}
+	minBreak := limit / 2
+	if minBreak < 2 {
+		minBreak = 2
+	}
+	for i := limit - 1; i >= minBreak; i-- {
+		switch r[i] {
+		case '\\', '/', '_', '-', '.', ',', ';', ':':
+			return r[:i+1], r[i+1:]
+		}
+	}
+	return r[:limit], r[limit:]
+}
+
+// wrapWordsWidths - перенос по словам за один проход с разной шириной первой и последующих строк.
+// В отличие от двухпроходного переноса, никогда не склеивает разорванные длинные слова пробелом.
+func wrapWordsWidths(s string, firstWidth, nextWidth int) []string {
+	if firstWidth < 4 {
+		firstWidth = 4
+	}
+	if nextWidth < 4 {
+		nextWidth = 4
 	}
 	var lines []string
 	cur := ""
-	for _, w := range strings.Fields(s) {
-		for len([]rune(w)) > width {
+	limit := firstWidth
+	flush := func() {
+		if cur != "" {
+			lines = append(lines, cur)
+			cur = ""
+			limit = nextWidth
+		}
+	}
+	for _, w := range joinUnitTokens(strings.Fields(s)) {
+		// Если склеенный токен (например, «1000 мин») не влезает в пустую строку целиком, переносим по кускам.
+		for len([]rune(w)) > limit {
 			if cur != "" {
-				lines = append(lines, cur)
-				cur = ""
+				flush()
+				if len([]rune(w)) <= limit {
+					break
+				}
 			}
-			r := []rune(w)
-			lines = append(lines, string(r[:width]))
-			w = string(r[width:])
+			head, tail := splitLongRunes([]rune(w), limit)
+			lines = append(lines, string(head))
+			limit = nextWidth
+			w = string(tail)
+		}
+		if w == "" {
+			continue
 		}
 		switch {
 		case cur == "":
 			cur = w
-		case len([]rune(cur))+1+len([]rune(w)) <= width:
+		case len([]rune(cur))+1+len([]rune(w)) <= limit:
 			cur += " " + w
 		default:
-			lines = append(lines, cur)
+			flush()
 			cur = w
 		}
 	}

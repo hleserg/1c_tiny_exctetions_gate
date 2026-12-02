@@ -1224,7 +1224,10 @@ if (-not $Quiet) {
     $hasUiHelpers = ($null -ne (Get-Command -Name 'Write-UiSection' -CommandType Function -ErrorAction SilentlyContinue))
     if ($hasUiHelpers) { Write-UiSection 'РАЗБОР ПРОГОНА' }
     else { Write-Host ''; Write-Host 'РАЗБОР ПРОГОНА' -ForegroundColor Cyan }
-    if ($summary.Count -eq 0) { Write-Host '  Нового ничего нет.' }
+    if ($summary.Count -eq 0) {
+        if ($hasUiHelpers) { Write-UiStyled -Text '  √ Нового ничего нет.' -Color 'Green' }
+        else { Write-Host '  Нового ничего нет.' -ForegroundColor Green }
+    }
     $protectedSummary = @($summary | ForEach-Object { Protect-GateReportText $_ })
     $inlineLimit = if ($hasUiHelpers -and $protectedSummary.Count -gt 8) { 6 } else { $protectedSummary.Count }
     for ($si = 0; $si -lt $inlineLimit; $si++) {

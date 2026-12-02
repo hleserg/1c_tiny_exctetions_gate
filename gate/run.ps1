@@ -212,18 +212,22 @@ trap {
     if (Get-Command Protect-GateReportText -CommandType Function -ErrorAction SilentlyContinue) {
         $reason = Protect-GateReportText -Text $reason -LiteralValues $script:MaskValues
     }
-    Write-Host ("Остановлено: {0}" -f $reason) -ForegroundColor Red
+    $hasUiTrap = ($null -ne (Get-Command -Name 'Write-UiStyled' -CommandType Function -ErrorAction SilentlyContinue))
+    if ($hasUiTrap) { Write-UiStyled -Text ("Остановлено: {0}" -f $reason) -Color 'Red' -Style 'bad-bold' }
+    else { Write-Host ("Остановлено: {0}" -f $reason) -ForegroundColor Red }
     # Проверка конфигурации, запущенная параллельно (ParallelCheckConfig), не должна пережить скрипт.
     if ($null -ne $script:BackgroundCheck) { try { Stop-Process -Id $script:BackgroundCheck.Process.Id -Force -ErrorAction Stop } catch { } }
     if ($null -ne $script:CheckedStateTask -and $null -ne $script:CheckedStateTask.Process -and -not $script:CheckedStateTask.Process.HasExited) { try { Stop-Process -Id $script:CheckedStateTask.Process.Id -Force -ErrorAction Stop } catch { } }
     if ([string]$_.FullyQualifiedErrorId -ne [string]$_.Exception.Message -and $null -ne $_.InvocationInfo) {
-        Write-Host ("  {0}" -f ($_.InvocationInfo.PositionMessage -split "`r?`n")[0]) -ForegroundColor DarkGray
+        $posLine = "  {0}" -f ($_.InvocationInfo.PositionMessage -split "`r?`n")[0]
+        if ($hasUiTrap) { Write-UiStyled -Text $posLine -Color 'DarkGray' } else { Write-Host $posLine -ForegroundColor DarkGray }
     }
     # Итог остановленного прогона - в GitHub: причина, шаги, что успели, конец run.log.
     if (Get-Variable -Name RunLogPath -Scope Script -ErrorAction SilentlyContinue) {
         try {
             Write-RunLog ('Остановлено: ' + $reason)
-            Write-Host ("Журнал прогона: {0}. Сверь последний выполненный шаг перед повторным запуском." -f $script:RunLogPath) -ForegroundColor Yellow
+            $logHint = "Журнал прогона: {0}. Сверь последний выполненный шаг перед повторным запуском." -f $script:RunLogPath
+            if ($hasUiTrap) { Write-UiStyled -Text $logHint -Color 'Yellow' } else { Write-Host $logHint -ForegroundColor Yellow }
         } catch { }
     }
     if ($script:PublishRunDir) { Invoke-RunPublish -Stage 'crash' -Message $reason }
@@ -5635,15 +5639,15 @@ function Update-GateTools {
             if ($why) { $why = ': ' + $why }
             $detail = 'обработка {0} из поставки не собралась (код {1}{2}), прогон - с прежней {3}' -f $tool.Title, $result.ExitCode, $why, $tool.Epf
             if (-not (Test-Path -LiteralPath $tool.Epf)) { $detail = 'обработка {0} из поставки не собралась (код {1}{2}), прежней нет' -f $tool.Title, $result.ExitCode, $why }
-            Write-Host ('  ' + $detail) -ForegroundColor Yellow
+            Write-UiStyled -Text ('  ! ' + $detail) -Color 'Yellow'
             Add-StepResult -Name 'Сборка обработок гейта' -Status 'WARN' -Detail $detail
             continue
         }
         if (Test-Path -LiteralPath $tool.Epf) { Copy-Item -LiteralPath $tool.Epf -Destination ($tool.Epf + '.old') -Force }
         Move-Item -LiteralPath $newFile -Destination $tool.Epf -Force
         [System.IO.File]::WriteAllText($marker, $hash, (New-Object System.Text.UTF8Encoding($false)))
-        Write-Host ("  обработка {0} собрана из поставки: {1} (прежняя - {1}.old)" -f $tool.Title, $tool.Epf) -ForegroundColor Green
-        Write-RunLog ("Обработка {0} собрана из {1}, отпечаток {2}" -f $tool.Title, $xml, $hash)
+        Write-UiStyled -Text ("  √ Обработка {0} собрана из поставки" -f $tool.Title) -Color 'Green'
+        Write-RunLog ("Обработка {0} собрана из {1} в {2} (прежняя - {2}.old), отпечаток {3}" -f $tool.Title, $xml, $tool.Epf, $hash)
     }
 }
 
@@ -5779,8 +5783,20 @@ function Initialize-GateActions {
     # Продолжение берёт этап действий готовым из прежнего прогона: собирать обработку незачем.
     if ($null -ne $script:ResumeRun -and $script:ResumeRun.Reused.ContainsKey('actions')) { return }
     if ($script:GateActions.Count -gt 0) {
-        Write-Host ("Действия после обновления ({0}): {1}" -f $dir, $script:GateActions.Count)
-        foreach ($action in $script:GateActions) { Write-Host ("  {0}  {1}" -f $action.Id, $action.Title) }
+        Write-RunLog ("Действия после обновления ({0}): {1}" -f $dir, $script:GateActions.Count)
+        foreach ($action in $script:GateActions) { Write-RunLog ("  {0}  {1}" -f $action.Id, $action.Title) }
+        Write-UiSection 'ДЕЙСТВИЯ ПОСЛЕ ОБНОВЛЕНИЯ'
+        if ($script:GateActions.Count -le 5) {
+            foreach ($action in $script:GateActions) {
+                $actLine = if ($action.Title) { "  • {0} · {1}" -f $action.Id, $action.Title } else { "  • {0}" -f $action.Id }
+                Write-UiStyled -Text $actLine -Color 'Gray'
+            }
+        }
+        else {
+            $actSummary = "{0} … {1}" -f $script:GateActions[0].Id, $script:GateActions[-1].Id
+            $actLines = @($script:GateActions | ForEach-Object { if ($_.Title) { "{0} · {1}" -f $_.Id, $_.Title } else { [string]$_.Id } })
+            Write-UiFold -Title ("Запланировано действий ({0})" -f $script:GateActions.Count) -Summary $actSummary -Lines $actLines -Style 'accent' -ConsoleLimit 5
+        }
     }
     $bad = @($script:GateActions | Where-Object { $_.Problems.Count -gt 0 })
     if ($bad.Count -gt 0) {
@@ -8220,20 +8236,61 @@ if (-not [string]::IsNullOrWhiteSpace($Kit)) {
     foreach ($name in $knownExtensions) { $order[$name] = $index; $index++ }
     $kitItems = @($kitItems | Sort-Object { if ($order.ContainsKey($_.Name)) { $order[$_.Name] } else { 1000 } })
 
-    Write-Host 'Комплект:'
+    Write-RunLog ("Комплект: расширений {0}, обработок {1}" -f $kitItems.Count, $kitProcessings.Count)
     foreach ($item in $kitItems) {
         $origin = ''
         if ($item.Source) { $origin += (" из базы {0}" -f $item.Source) }
         if ($item.Label) { $origin += (" метка {0}" -f $item.Label) }
         if ($item.Version) { $origin += (" версия {0}" -f $item.Version) }
-        Write-Host ("  {0}  [{1}]{2}  {3}" -f $item.Name, $item.Kind, $origin, $item.Path)
+        Write-RunLog ("  {0}  [{1}]{2}  {3}" -f $item.Name, $item.Kind, $origin, $item.Path)
     }
     foreach ($proc in $kitProcessings) {
-        Write-Host ("  {0}  [{1}, {2}]  {3}" -f $proc.Name, $proc.Kind, $proc.What, $proc.Path)
+        Write-RunLog ("  {0}  [{1}, {2}]  {3}" -f $proc.Name, $proc.Kind, $proc.What, $proc.Path)
+    }
+
+    Write-UiSection 'КОМПЛЕКТ'
+    if (($kitItems.Count + $kitProcessings.Count) -gt 1) {
+        $parts = New-Object System.Collections.Generic.List[string]
+        if ($kitItems.Count -gt 0) { $parts.Add(("расширений: {0}" -f $kitItems.Count)) }
+        if ($kitProcessings.Count -gt 0) { $parts.Add(("внешних обработок: {0}" -f $kitProcessings.Count)) }
+        Write-UiStyled -Text ('  ' + ($parts.ToArray() -join ', ')) -Color 'DarkGray'
+    }
+    $maxKitExt = 0
+    foreach ($item in $kitItems) { if ($item.Name.Length -gt $maxKitExt) { $maxKitExt = $item.Name.Length } }
+    foreach ($item in $kitItems) {
+        $meta = New-Object System.Collections.Generic.List[string]
+        if ($item.Version) { $meta.Add(("версия {0}" -f $item.Version)) }
+        if ($item.Source) { $meta.Add(("из {0}" -f $item.Source)) }
+        if ($item.Label) { $meta.Add([string]$item.Label) }
+        $kindText = if ($item.Kind -eq 'files') { 'из файлов' } else { '.cfe' }
+        $meta.Add($kindText)
+        Write-UiStyled -Text ("  + {0} · {1}" -f $item.Name.PadRight($maxKitExt), ($meta.ToArray() -join ' · ')) -Color 'Green'
+    }
+    if ($kitProcessings.Count -gt 0) {
+        $procLines = New-Object System.Collections.Generic.List[string]
+        foreach ($proc in $kitProcessings) {
+            $kindText = if ($proc.Kind -eq 'epfdir') { 'из файлов' } else { 'файл' }
+            $procLines.Add(("{0} · {1} ({2})" -f $proc.Name, $proc.What, $kindText))
+        }
+        if ($kitProcessings.Count -le 5) {
+            foreach ($pl in $procLines) { Write-UiStyled -Text ('  + ' + $pl) -Color 'Green' }
+        }
+        else {
+            $firstTwo = @($kitProcessings | Select-Object -First 2 | ForEach-Object { $_.Name })
+            $previewText = $firstTwo -join ', '
+            $shownNames = $firstTwo.Count
+            if ($previewText.Length -gt 36 -and $firstTwo.Count -gt 1) {
+                $previewText = $firstTwo[0]
+                $shownNames = 1
+            }
+            $restCount = $kitProcessings.Count - $shownNames
+            $procSummary = "{0} и ещё {1}" -f $previewText, $restCount
+            Write-UiFold -Title ("Внешние обработки ({0})" -f $kitProcessings.Count) -Summary $procSummary -Lines $procLines.ToArray() -Style 'accent' -ConsoleLimit 5
+        }
     }
 }
 else {
-    Write-Host 'Комплект не задан: проверяю базу как есть, ничего не загружаю.'
+    Write-UiStyled -Text 'Комплект не задан: проверяю базу как есть, ничего не загружаю.' -Color 'DarkGray'
 }
 # Отпечатки обновлений комплекта: по ним продолжение видит, что в inbox новое и загрузку надо повторить.
 foreach ($item in $kitItems) { $item | Add-Member -NotePropertyName Hash -NotePropertyValue (Get-KitSourceHash $item.Path) -Force }
@@ -8433,13 +8490,13 @@ function Add-PrepLine {
     # Строки подготовки уходят в итог прогона и в GitHub: чувствительное закрывается здесь же.
     $Text = Get-MaskedLine $Text
     $script:PrepLines.Add($Text)
-    Write-Host ('  ' + $Text) -ForegroundColor $Color
+    Write-UiStyled -Text ('  • ' + $Text) -Color $Color
     Write-RunLog ('Подготовка базы: ' + $Text)
 }
 
 $script:TestLockState = New-GateLockState
 try {
-Write-Host 'Подготовка базы:'
+Write-UiSection 'ПОДГОТОВКА БАЗЫ'
 if (-not [string]::IsNullOrEmpty($script:FileBase)) {
     Add-PrepLine 'база файловая: блокировки ставятся через кластер, здесь их нет; сеансы не проверяю'
 }
@@ -8600,6 +8657,7 @@ else {
 }
 
 $proceed = $true
+Write-UiSection 'ХОД ПРОГОНА'
 
 # Копия эталона на начало прогона: по ней разбор прогона (report.ps1) считает, что исправлено,
 # даже если эталон потом сдвинется. Эталон самопроверки копируется ещё раз перед сравнением «после».
@@ -9667,13 +9725,13 @@ if ($statLines.Count -gt 0) {
 $verdictSectionStyle = if ($verdict -eq 'GREEN') { 'ok' } elseif ($verdict -eq 'YELLOW') { 'warn' } else { 'bad' }
 Write-UiSection 'ИТОГ ПРОГОНА' $verdictSectionStyle
 if ($verdict -eq 'GREEN') {
-    Write-Host 'ВЕРДИКТ: ЗЕЛЁНЫЙ. Этот слой проверок пройден.' -ForegroundColor Green
+    Write-UiStyled -Text 'ВЕРДИКТ: ЗЕЛЁНЫЙ. Этот слой проверок пройден.' -Color 'Green' -Style 'ok-bold'
 }
 elseif ($verdict -eq 'YELLOW') {
-    Write-Host 'ВЕРДИКТ: ЖЁЛТЫЙ. Красного нет, но есть что посмотреть глазами или шаги были пропущены.' -ForegroundColor Yellow
+    Write-UiStyled -Text 'ВЕРДИКТ: ЖЁЛТЫЙ. Красного нет, но есть что посмотреть глазами или шаги были пропущены.' -Color 'Yellow' -Style 'warn-bold'
 }
 else {
-    Write-Host 'ВЕРДИКТ: КРАСНЫЙ. В рабочую этот комплект не ставим.' -ForegroundColor Red
+    Write-UiStyled -Text 'ВЕРДИКТ: КРАСНЫЙ. В рабочую этот комплект не ставим.' -Color 'Red' -Style 'bad-bold'
 }
 Write-UiStyled -Text ("Итог и логи: {0}" -f $RunDir) -Color 'DarkGray'
 if ($verdict -ne 'GREEN') { Invoke-RunReport -Quiet $false } else { Invoke-RunReport -Quiet $true }
@@ -9762,7 +9820,7 @@ elseif ($anyTouched -gt 0) {
             foreach ($entry in $plan) { Write-UiStyled -Text ('  ' + $entry.Text) -Color 'DarkGray' }
         }
         else {
-            Write-UiFold -Title ("План отката комплекта в {0} ({1})" -f $baseKey, $plan.Count) -Summary 'клик — посмотреть действия при откате' -Lines @($plan | ForEach-Object { $_.Text }) -Style 'dim' -ConsoleLimit 4
+            Write-UiFold -Title ("План отката комплекта в {0} ({1})" -f $baseKey, $plan.Count) -Summary 'действия при откате' -Lines @($plan | ForEach-Object { $_.Text }) -Style 'dim' -ConsoleLimit 4
         }
 
         $rollback = $false
@@ -9818,16 +9876,16 @@ elseif ($anyTouched -gt 0) {
                     if (Test-Path -LiteralPath $savedFile) { Copy-Item -LiteralPath $savedFile -Destination $currentFile -Force }
                     elseif (Test-Path -LiteralPath $currentFile) { Remove-Item -LiteralPath $currentFile -Force }
                 }
-                Write-Host 'Откат выполнен: комплект возвращён к состоянию до загрузки.' -ForegroundColor Green
-                Write-Host 'Проверить базу после отката: .\run.cmd -SkipChecks (вход и самопроверка).'
+                Write-UiStyled -Text 'Откат выполнен: комплект возвращён к состоянию до загрузки.' -Color 'Green'
+                Write-UiStyled -Text 'Проверить базу после отката: .\run.cmd -SkipChecks (вход и самопроверка).' -Color 'DarkGray'
             }
             else {
                 $decision = 'rollbackFailed'
                 $aftermath.Add('Откат выполнен не полностью: база в промежуточном состоянии.')
                 # Отпечаток убирается: в следующем прогоне состояние «до загрузки» снимется заново.
                 if (Test-Path -LiteralPath $selfCheckLastFile) { Remove-Item -LiteralPath $selfCheckLastFile -Force }
-                Write-Host 'Откат выполнен не полностью: база в промежуточном состоянии. Что не получилось, видно выше и в логах rollback_*.log.' -ForegroundColor Red
-                Write-Host ("Прежние версии лежат в {0}: закрой конфигуратор и загрузи их оттуда." -f (Join-Path $RunDir 'before'))
+                Write-UiStyled -Text 'Откат выполнен не полностью: база в промежуточном состоянии. Что не получилось, видно выше и в логах rollback_*.log.' -Color 'Red'
+                Write-UiStyled -Text ("Прежние версии лежат в {0}: закрой конфигуратор и загрузи их оттуда." -f (Join-Path $RunDir 'before')) -Color 'Yellow'
             }
             foreach ($line in $outcome.Lines) { $aftermath.Add($line) }
         }
@@ -9836,11 +9894,11 @@ elseif ($anyTouched -gt 0) {
         try {
             Invoke-AcceptBaseline -RunPath $RunDir -AskKeepFailures:(Test-UiCanAsk)
             $aftermath.Add('Новое этого прогона принято в эталон.')
-            Write-Host 'Новое этого прогона принято в эталон.' -ForegroundColor Green
+            Write-UiStyled -Text 'Новое этого прогона принято в эталон.' -Color 'Green'
         }
         catch {
             $aftermath.Add(('В эталон не принято: {0}' -f $_.Exception.Message))
-            Write-Host ('В эталон не принято: {0}' -f $_.Exception.Message) -ForegroundColor Red
+            Write-UiStyled -Text ('В эталон не принято: {0}' -f $_.Exception.Message) -Color 'Red'
         }
     }
     Write-RunLog ("Решение по комплекту после вердикта: {0}" -f $decision)
@@ -9867,6 +9925,7 @@ if ($decision -ne 'rolledBack' -and $decision -ne 'rollbackFailed') {
         $movedDir = Join-Path $RunDir 'inbox'
         New-Item -ItemType Directory -Path $movedDir -Force | Out-Null
         $inboxFull = [System.IO.Path]::GetFullPath($inboxDir).TrimEnd('\')
+        $movedOk = New-Object System.Collections.Generic.List[string]
         foreach ($source in $movedFrom) {
             if (-not (Test-Path -LiteralPath $source)) { continue }
             try {
@@ -9885,7 +9944,7 @@ if ($decision -ne 'rolledBack' -and $decision -ne 'rollbackFailed') {
                 }
                 Move-Item -LiteralPath $source -Destination $destination -Force -ErrorAction Stop
                 if (Test-Path -LiteralPath $proof -PathType Leaf) { Remove-Item -LiteralPath $proof -ErrorAction Stop }
-                Write-Host ("Перенёс из inbox в папку прогона: {0}" -f $source)
+                $movedOk.Add((Split-Path -Leaf $source))
                 Write-RunLog ("Перенесено из inbox: {0}" -f $source)
                 # Опустевшие папки inbox (inbox\<дата>) убираются, сам inbox остаётся.
                 while ($parent -and ([System.IO.Path]::GetFullPath($parent).TrimEnd('\')).Length -gt $inboxFull.Length -and
@@ -9896,8 +9955,16 @@ if ($decision -ne 'rolledBack' -and $decision -ne 'rollbackFailed') {
                 }
             }
             catch {
-                Write-Host ("Не перенёс {0}: {1}" -f $source, $_.Exception.Message) -ForegroundColor Yellow
+                Write-UiStyled -Text ("Не перенёс {0}: {1}" -f (Split-Path -Leaf $source), $_.Exception.Message) -Color 'Yellow'
                 Write-RunLog ("Не перенесено из inbox: {0}: {1}" -f $source, $_.Exception.Message)
+            }
+        }
+        if ($movedOk.Count -gt 0) {
+            if ($movedOk.Count -le 3) {
+                Write-UiStyled -Text ("Из inbox перенесено в папку прогона: {0}" -f ($movedOk.ToArray() -join ', ')) -Color 'DarkGray'
+            }
+            else {
+                Write-UiFold -Title ("Перенесено из inbox в папку прогона ({0})" -f $movedOk.Count) -Summary 'полный список' -Lines $movedOk.ToArray() -Style 'dim' -ConsoleLimit 3
             }
         }
     }
