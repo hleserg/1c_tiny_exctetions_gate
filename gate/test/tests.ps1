@@ -5871,6 +5871,65 @@ exit 1
         }
     },
     @{
+        Name = 'git-import-registered-version-history'
+        Text = 'Версия в старом verdict и SHA в состоянии загрузки. Повторный импорт и экспорт без PR. Ручная версия и название сохраняются.'
+        Run = {
+            param($Name)
+            $sb = New-GitSandbox $Name
+            $gh = Get-FakeGh $sb
+            $proc = New-PrintProcessing '1' $printOld
+            $proc.ref = '10000000-1111-2222-3333-000000000001'
+            $com = New-ComState -TempProcessings @($proc)
+            $git = @{Sandbox=$sb;Script='deploy.ps1';Fake=@{dumps=(New-GitDumps)};Com=$com}
+            $boot = Invoke-Script @git -Arguments '-GitExport' -Answers $gitBootstrapAnswers
+            Check-DeployCommon $boot -LocksExpected $false
+            $state = Read-GitStateFile $sb
+            $base = $state.commit
+            Set-GhBranch $gh main $base
+            $files = Get-GhFiles $gh $base
+            $path = 'processings/manifest.json'
+            $old = $utf8.GetString((Get-GhBlob $gh $files[$path])) | ConvertFrom-Json
+            $row = @($old)[0]
+            $row.version = '2'
+            $pending = New-GhCommit $gh $base @([pscustomobject]@{Path=$path;Bytes=$utf8.GetBytes((ConvertTo-Json -InputObject @($row) -Depth 6))}) 'Снимок версии на прежних байтах Git'
+            $branch = 'temp/history-version'
+            Set-GhBranch $gh $branch $pending -Create
+            $pr = New-GhPull $gh $branch main 'Версия' ''
+            $state.commit=$pending; $state.pendingCommit=$pending; $state.pendingBranch=$branch; $state.pendingNumber=$pr.Number
+            $state.reviewCardBlob = (Get-GhFiles $gh $pending)[$path]
+            $proc.version='2'; $proc.content=$printNew
+            $hash = [Security.Cryptography.SHA256]::Create()
+            try { $sha=([BitConverter]::ToString($hash.ComputeHash($utf8.GetBytes($printNew)))).Replace('-','').ToLowerInvariant() } finally { $hash.Dispose() }
+            $print = (@($files.Keys | Where-Object { $_ -like 'processings/Печать/*' } | Sort-Object | ForEach-Object { '{0}={1}' -f $_,$files[$_] }) -join "`n")
+            $state.loadedProcessings = [pscustomobject]@{'Печать'=@{commit=$base;ref=$proc.ref;sha256=$sha;sourcePrint=$print}}
+            [IO.File]::WriteAllText((Join-Path $sb 'git/ext/state.json'),(ConvertTo-Json $state -Depth 7),$utf8Bom)
+            $id = '20261001-010000'
+            $dir = New-Item -ItemType Directory -Path (Join-Path $sb ('runs/' + $id)) -Force
+            $item = @{folder='Печать';ref=$proc.ref;loaded=$true;loadedSha256=$sha;newVersion='2'}
+            $verdict = @{runId=$id;baseKey='erp_temp_test';kitSource=('git owner/ext@' + $base);verdict='GREEN';kitDecision='rolledBack';kitProcessings=@($item)}
+            $file = Join-Path $dir.FullName 'verdict.json'
+            [IO.File]::WriteAllText($file,(ConvertTo-Json $verdict -Depth 5),$utf8Bom)
+            $blocked = Invoke-Script @git -Arguments '-GitImport -GitUnattended'
+            Check ($blocked.ExitCode -eq 0 -and (Read-GitStateFile $sb).pendingCommit -eq $pending) 'снимок подтверждён откатившимся прогоном'
+            $verdict.kitDecision = ''
+            [IO.File]::WriteAllText($file,(ConvertTo-Json $verdict -Depth 5),$utf8Bom)
+            foreach ($mode in @('-GitImport -GitUnattended','-GitExport','-GitImport -GitUnattended')) {
+                $repeat = Invoke-Script @git -Arguments $mode
+                Check ($repeat.ExitCode -eq 0 -and -not (Read-GitStateFile $sb).pendingCommit) ('версия из прошлого прогона вызывает конфликт при ' + $mode)
+            }
+            Check ((Read-GitStateFile $sb).loadedProcessings.Печать.version -ceq '2' -and (Get-GhPull $gh $pr.Number).State -eq 'open') 'не сохранено подтверждение или закрыт PR'
+            $proc.version='3'; $proc.title='Ручное название'
+            $manual = Invoke-Script @git -Arguments '-GitImport -GitUnattended'
+            $saved = (Read-GitStateFile $sb).pendingCommit
+            Check ($manual.ExitCode -eq 0 -and $saved -and $saved -ne $pending) 'ручная версия/название потерялись'
+            if ($saved) {
+                $rows = $utf8.GetString((Get-GhBlob $gh (Get-GhFiles $gh $saved)[$path])) | ConvertFrom-Json
+                Check (($rows[0].PSObject.Properties.Name -join ',') -ceq ($row.PSObject.Properties.Name -join ',')) 'при замене поля изменился порядок остальных полей'
+                Check ($rows[0].version -ceq '3' -and $rows[0].title -ceq $proc.title) 'сохранена неполная ручная правка'
+            }
+        }
+    },
+    @{
         Name = 'git-import-retired-processing'
         Text = 'Действие архивирует удалённую из Git обработку. Повтор загрузки и выгрузка пусты, ручные изменения сохраняются.'
         Run = {
