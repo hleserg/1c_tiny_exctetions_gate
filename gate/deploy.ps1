@@ -3290,7 +3290,7 @@ function Get-BaseSnapshotData {
         }
         return [pscustomobject]@{ Extensions = $extItems; Processings = @($procFound.ToArray()) }
     }
-    $call = Invoke-UiBackground -ProgressTitle ("Снимок расширений и обработок {0}" -f $BaseName) -Script $reader `
+    $call = Invoke-UiBackground -ProgressTitle ("Прочитать расширения и обработки {0}" -f $BaseName) -Script $reader `
         -Arguments @((Get-ComConnectionLine $BaseName $User $Password), $Dir, $script:FakeComScript, [string]$env:CI_FAKE_COM, $excludedProcessings) `
         -Title ("Снимок {0}" -f $BaseName) -TimeoutSec ($comTimeoutSec * 3)
     $message = $call.Error

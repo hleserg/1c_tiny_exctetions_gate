@@ -7385,6 +7385,76 @@ function Stop-ProcessingBuild {
     }
 }
 
+# ** Хлебников С.Ю. 20261202 Фоновый снимок temp для обновления рабочей (deploy.ps1 -SnapshotTemp).
+# Запускается после самопроверки перед модульными тестами, чтобы не превышать лимит 3 одновременных сеансов
+# на комьюнити-лицензии разработчика (1 YAxUnit + 1 COM + максимум 1 фоновый конфигуратор).
+function Start-CheckedStateSnapshot {
+    if ($null -ne $script:CheckedStateTask) { return }
+    if (-not [string](Get-Setting $cfg 'ProdBase' '') -or -not (Test-Path -LiteralPath (Join-Path $Root 'deploy.ps1'))) { return }
+    $checkedFile = Join-Path $RunDir 'checked-state.json'
+    $snapshotLog = Join-Path $RunDir 'checked-state.log'
+    $snapshotArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f (Join-Path $Root 'deploy.ps1')), '-SnapshotTemp', ('"{0}"' -f $checkedFile))
+    if ($Config) { $snapshotArgs += @('-Config', ('"{0}"' -f $Config)) }
+    try {
+        Test-UiStop
+        $snapshotProcess = Start-Process -FilePath 'powershell.exe' -ArgumentList ($snapshotArgs -join ' ') -NoNewWindow -PassThru -RedirectStandardOutput $snapshotLog -RedirectStandardError ($snapshotLog + '.err')
+        Register-UiProcess $snapshotProcess
+        $script:CheckedStateTask = [pscustomobject]@{
+            Process     = $snapshotProcess
+            CheckedFile = $checkedFile
+            Deadline    = (Get-Date).AddSeconds([int](Get-Setting $cfg 'ComTimeoutSec' 300) * 4 + 60)
+        }
+    }
+    catch {
+        if ([string]$_.Exception.Message -eq 'остановлено из интерфейса ci.exe') { throw }
+        $script:CheckedStateTask = [pscustomobject]@{ Process = $null; CheckedFile = $checkedFile; Deadline = (Get-Date); StartError = [string]$_.Exception.Message }
+    }
+}
+
+function Stop-CheckedStateSnapshot {
+    if ($null -eq $script:CheckedStateTask) { return }
+    $proc = $script:CheckedStateTask.Process
+    if ($null -ne $proc) {
+        if (-not $proc.HasExited) { try { $proc.Kill() } catch { } }
+        try { $null = $UiStopState.Children.Remove($proc); $proc.Dispose() } catch { }
+    }
+    $script:CheckedStateTask = $null
+}
+
+function Complete-CheckedStateSnapshot {
+    $script:CheckedState = $null
+    if (-not [string](Get-Setting $cfg 'ProdBase' '') -or -not (Test-Path -LiteralPath (Join-Path $Root 'deploy.ps1'))) { return }
+    if ($null -eq $script:CheckedStateTask) {
+        Write-Host 'Снимок temp для обновления рабочей (хеш-суммы расширений и обработок, только чтение)...' -ForegroundColor DarkGray
+        Start-CheckedStateSnapshot
+    }
+    $task = $script:CheckedStateTask
+    if ($null -eq $task) { return }
+    try {
+        if ($null -ne $task.PSObject.Properties['StartError'] -and $task.StartError) { throw $task.StartError }
+        $snapshotProcess = $task.Process
+        if (-not $snapshotProcess.HasExited) {
+            Write-Host 'Снимок temp для обновления рабочей (дожидаюсь фонового снимка)...' -ForegroundColor DarkGray
+        }
+        while (-not $snapshotProcess.WaitForExit(250)) {
+            Test-UiStop
+            if ((Get-Date) -gt $task.Deadline) { try { $snapshotProcess.Kill() } catch { }; throw 'не уложился в срок' }
+        }
+        if (-not (Test-Path -LiteralPath $task.CheckedFile)) { throw ('файла снимка нет (код {0}), см. checked-state.log' -f $snapshotProcess.ExitCode) }
+        $script:CheckedState = [System.IO.File]::ReadAllText($task.CheckedFile, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF) | ConvertFrom-Json
+    }
+    catch {
+        if ([string]$_.Exception.Message -eq 'остановлено из интерфейса ci.exe') { throw }
+        $script:CheckedState = [pscustomobject]@{ ok = $false; error = [string]$_.Exception.Message }
+    }
+    finally {
+        Stop-CheckedStateSnapshot
+    }
+    if ([bool](Get-UiField $script:CheckedState 'ok' $false)) { Write-RunLog 'Снимок temp для обновления рабочей снят' }
+    else { Write-RunLog ('Снимок temp для обновления рабочей не снят: ' + [string](Get-UiField $script:CheckedState 'error' '')) }
+}
+# ** Хлебников С.Ю. 20261202 конец
+
 function Complete-ProcessingBuild {
     param([hashtable]$BuildArgs)
     $build = $script:ProcessingBuild
@@ -9006,76 +9076,6 @@ else {
 if ($selfCheckState) { Set-PhaseState 'selfcheck' $selfCheckState }
 
 #endregion
-
-# ** Хлебников С.Ю. 20261202 Фоновый снимок temp для обновления рабочей (deploy.ps1 -SnapshotTemp).
-# Запускается после самопроверки перед модульными тестами, чтобы не превышать лимит 3 одновременных сеансов
-# на комьюнити-лицензии разработчика (1 YAxUnit + 1 COM + максимум 1 фоновый конфигуратор).
-function Start-CheckedStateSnapshot {
-    if ($null -ne $script:CheckedStateTask) { return }
-    if (-not [string](Get-Setting $cfg 'ProdBase' '') -or -not (Test-Path -LiteralPath (Join-Path $Root 'deploy.ps1'))) { return }
-    $checkedFile = Join-Path $RunDir 'checked-state.json'
-    $snapshotLog = Join-Path $RunDir 'checked-state.log'
-    $snapshotArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f (Join-Path $Root 'deploy.ps1')), '-SnapshotTemp', ('"{0}"' -f $checkedFile))
-    if ($Config) { $snapshotArgs += @('-Config', ('"{0}"' -f $Config)) }
-    try {
-        Test-UiStop
-        $snapshotProcess = Start-Process -FilePath 'powershell.exe' -ArgumentList ($snapshotArgs -join ' ') -NoNewWindow -PassThru -RedirectStandardOutput $snapshotLog -RedirectStandardError ($snapshotLog + '.err')
-        Register-UiProcess $snapshotProcess
-        $script:CheckedStateTask = [pscustomobject]@{
-            Process     = $snapshotProcess
-            CheckedFile = $checkedFile
-            Deadline    = (Get-Date).AddSeconds([int](Get-Setting $cfg 'ComTimeoutSec' 300) * 4 + 60)
-        }
-    }
-    catch {
-        if ([string]$_.Exception.Message -eq 'остановлено из интерфейса ci.exe') { throw }
-        $script:CheckedStateTask = [pscustomobject]@{ Process = $null; CheckedFile = $checkedFile; Deadline = (Get-Date); StartError = [string]$_.Exception.Message }
-    }
-}
-
-function Stop-CheckedStateSnapshot {
-    if ($null -eq $script:CheckedStateTask) { return }
-    $proc = $script:CheckedStateTask.Process
-    if ($null -ne $proc) {
-        if (-not $proc.HasExited) { try { $proc.Kill() } catch { } }
-        try { $null = $UiStopState.Children.Remove($proc); $proc.Dispose() } catch { }
-    }
-    $script:CheckedStateTask = $null
-}
-
-function Complete-CheckedStateSnapshot {
-    $script:CheckedState = $null
-    if (-not [string](Get-Setting $cfg 'ProdBase' '') -or -not (Test-Path -LiteralPath (Join-Path $Root 'deploy.ps1'))) { return }
-    if ($null -eq $script:CheckedStateTask) {
-        Write-Host 'Снимок temp для обновления рабочей (хеш-суммы расширений и обработок, только чтение)...' -ForegroundColor DarkGray
-        Start-CheckedStateSnapshot
-    }
-    $task = $script:CheckedStateTask
-    if ($null -eq $task) { return }
-    try {
-        if ($null -ne $task.PSObject.Properties['StartError'] -and $task.StartError) { throw $task.StartError }
-        $snapshotProcess = $task.Process
-        if (-not $snapshotProcess.HasExited) {
-            Write-Host 'Снимок temp для обновления рабочей (дожидаюсь фонового снимка)...' -ForegroundColor DarkGray
-        }
-        while (-not $snapshotProcess.WaitForExit(250)) {
-            Test-UiStop
-            if ((Get-Date) -gt $task.Deadline) { try { $snapshotProcess.Kill() } catch { }; throw 'не уложился в срок' }
-        }
-        if (-not (Test-Path -LiteralPath $task.CheckedFile)) { throw ('файла снимка нет (код {0}), см. checked-state.log' -f $snapshotProcess.ExitCode) }
-        $script:CheckedState = [System.IO.File]::ReadAllText($task.CheckedFile, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF) | ConvertFrom-Json
-    }
-    catch {
-        if ([string]$_.Exception.Message -eq 'остановлено из интерфейса ci.exe') { throw }
-        $script:CheckedState = [pscustomobject]@{ ok = $false; error = [string]$_.Exception.Message }
-    }
-    finally {
-        Stop-CheckedStateSnapshot
-    }
-    if ([bool](Get-UiField $script:CheckedState 'ok' $false)) { Write-RunLog 'Снимок temp для обновления рабочей снят' }
-    else { Write-RunLog ('Снимок temp для обновления рабочей не снят: ' + [string](Get-UiField $script:CheckedState 'error' '')) }
-}
-# ** Хлебников С.Ю. 20261202 конец
 
 # 7. Модульные тесты YAxUnit: после самопроверки, пока проверка конфигурации ещё идёт параллельно.
 Step-BackgroundCheckQueue
