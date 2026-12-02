@@ -2456,10 +2456,13 @@ function Get-ReleaseActionPlan {
                         if ($expected.hash -ne $hash) { $reason = "нужно расширение $name версии $($expected.version)" }
                     }
                     'processing' {
-                        if (-not $InstalledFiles.Ok) { throw "Не удалось прочитать карточки для действия $id." }
-                        $spec = Get-ActionFileSpec $Verdict $name
-                        $issues = @(Get-ActionProcessingProblems $Verdict $InstalledFiles $PlannedFiles @() $null -Files @($spec))
-                        if ($issues.Count) { $reason = "нужен проверенный файл $name. " + ($issues -join ' ') }
+                        if (-not (Get-JsonValue $InstalledFiles 'Ok' $false)) {
+                            $reason = "не удалось сверить файл $name"
+                        } else {
+                            $spec = Get-ActionFileSpec $Verdict $name
+                            $issues = @(Get-ActionProcessingProblems $Verdict $InstalledFiles $PlannedFiles @() $null -Files @($spec))
+                            if ($issues.Count) { $reason = "нужен проверенный файл $name. " + ($issues -join ' ') }
+                        }
                     }
                 }
                 $reasons[$dep] = $reason
@@ -7353,7 +7356,12 @@ else {
         $header = ("Какие необновлённые расширения загрузить из {0} в {1}" -f $script:TempBase, $script:ProdBase)
         if ($choices.Count -eq 0) { $choices = @($fromTemp); $header = ("Необновлённых нет. Какие расширения загрузить из {0} в {1} заново" -f $script:TempBase, $script:ProdBase) }
         $labels = @($choices | ForEach-Object { '{0}  {1}' -f $_.Name, $_.Text })
-        $picked = Select-UiMany -Header $header -Items $labels
+        $filesWithActions = $processingsPending.Count -gt 0 -and $null -ne (Get-JsonValue $prodActions 'dependencies' $null) -and -not $Prepare
+        $notes = @()
+        if ($filesWithActions) { $notes = @('Enter без расширений — выбрать внешние файлы и выполнить доступные действия.') }
+        $picked = if (-not $choices.Count -and $filesWithActions) { ,([int[]]@()) } else {
+            Select-UiMany -Header $header -Items $labels -Notes $notes -AllowEmpty:$filesWithActions
+        }
         if ($null -eq $picked) { Set-DeployReportResult 'cancelled' -Show -Text 'Выход, ничего не обновлял.'; exit 0 }
         $selected = @($picked | Sort-Object | ForEach-Object { $choices[$_] })
     }
@@ -7380,7 +7388,13 @@ else {
         $selectedProcessings = @($procPicked | Sort-Object | ForEach-Object { $processingsPending[$_] })
     }
     if ($selected.Count -eq 0 -and $selectedProcessings.Count -eq 0 -and $mode -ne 'actions') { Set-DeployReportResult 'cancelled' -Show -Text 'Ничего не выбрано: выход, ничего не обновлял.'; exit 0 }
-    if (-not $Prepare -and $mode -in @('1','2','prepared','actions') -and $null -ne (Get-JsonValue $prodActions 'dependencies' $null)) {
+    $plannedHashes = @{}
+    foreach ($entry in $selected) {
+        if ($mode -eq 'prepared') { $plannedHashes[$entry.Name] = Get-JsonValue $preparedByName[$entry.Name] 'tempHash' '' }
+        elseif ($tempStates.Ok -and $tempStates.Items.ContainsKey($entry.Name)) { $plannedHashes[$entry.Name] = $tempStates.Items[$entry.Name].Hash }
+        else { $plannedHashes[$entry.Name] = '' }
+    }
+    if (-not $Prepare -and $mode -in @('1','2','prepared','actions','resume-cards') -and $null -ne (Get-JsonValue $prodActions 'dependencies' $null)) {
         $progress = Read-ProdActionProgress $prodActions
         if ($progress.Ok -and $progress.Result -is [hashtable]) { $doneBeforeRelease = $progress.Result }
     }
@@ -7391,10 +7405,16 @@ else {
         if ($null -ne $requirements) {
             Assert-GateActionDependencies $requirements $prodActions.ids
             $components = @(@($selected | ForEach-Object { 'extension/' + $_.Name }) + @($selectedProcessings | ForEach-Object { 'processing/' + $_.ObjName }))
-            $needed = @(foreach ($id in $prodActions.ids) {
+            $possible = Get-ReleaseActionPlan $lastVerdict $prodStates $plannedHashes $prodProcExport $processingsPending $prodActions.ids $doneBeforeRelease
+            $prerequisites = @{}
+            $needed = @(for ($i = $possible.Ids.Count - 1; $i -ge 0; $i--) {
+                $id = $possible.Ids[$i]
                 if ($doneBeforeRelease.ContainsKey($id)) { continue }
-                if (@($requirements.$id | Where-Object { $components -contains $_ }).Count) {
-                    $requirements.$id | Where-Object { $_ -clike 'processing/*' }
+                if ($prerequisites.ContainsKey($id) -or @($requirements.$id | Where-Object { $components -contains $_ }).Count) {
+                    foreach ($dep in $requirements.$id) {
+                        if ($dep -clike 'processing/*') { $dep }
+                        elseif ($dep -clike 'after/*') { $prerequisites[$dep.Substring(6)] = $true }
+                    }
                 }
             })
             $requiredFiles = @(foreach ($dep in @($needed | Sort-Object -Unique)) { Get-ActionFileSpec $lastVerdict ($dep.Split('/',2)[1]) })
@@ -7589,12 +7609,6 @@ if ($null -ne $prodActions) {
     try {
         $snapshot = Get-JsonValue $lastVerdict 'checkedState' $null
         if (-not (Get-JsonValue $snapshot 'ok' $false)) { throw ("Прогон {0} не сохранил состав базы {1}. Повтори тестовый прогон и проверь снимок состава." -f $lastRun.Name, $script:TempBase) }
-        $plannedHashes = @{}
-        foreach ($entry in $selected) {
-            if ($mode -eq 'prepared') { $plannedHashes[$entry.Name] = Get-JsonValue $preparedByName[$entry.Name] 'tempHash' '' }
-            elseif ($tempStates.Ok -and $tempStates.Items.ContainsKey($entry.Name)) { $plannedHashes[$entry.Name] = $tempStates.Items[$entry.Name].Hash }
-            else { $plannedHashes[$entry.Name] = '' }
-        }
         if ($null -ne (Get-JsonValue $prodActions 'dependencies' $null)) {
             Assert-GateActionDependencies $prodActions.dependencies $requested
             $scopedActionIds = @($requested)

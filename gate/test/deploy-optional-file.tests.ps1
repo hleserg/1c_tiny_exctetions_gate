@@ -4,8 +4,8 @@
     Text = 'Оператор сохраняет рабочий отчёт или заменяет его с резервной копией в текущем выпуске расширений.'
     Run = {
         param($Name)
-        foreach ($scenario in @('skip','replace','linked','legacy','actions','already')) {
-            $replace = $scenario -in @('replace','linked','legacy')
+        foreach ($scenario in @('skip','replace','linked','legacy','actions','already','chain','files')) {
+            $replace = $scenario -in @('replace','linked','legacy','chain','files')
             $config = $deployConfig.Clone()
             $config['ActionsRegister'] = 'ВыполненныеДействия'
             $config['HistoryRegister'] = 'ЖурналОбновлений'
@@ -34,6 +34,10 @@
             $verdict.verifiedActions.dependencies[$ids[0]] = @('extension/Адаптация')
             $verdict.verifiedActions.dependencies[$ids[1]] = @('processing/Печать')
             if ($scenario -eq 'linked') { $verdict.verifiedActions.dependencies[$ids[1]] += 'extension/Адаптация' }
+            if ($scenario -eq 'chain') {
+                $verdict.verifiedActions.dependencies[$ids[0]] = @('processing/Печать')
+                $verdict.verifiedActions.dependencies[$ids[1]] = @('extension/Адаптация', ('after/' + $ids[0]))
+            }
             if ($scenario -eq 'already') {
                 $verdict.verifiedActions.dependencies[$ids[0]] = @('processing/Печать','extension/Адаптация')
                 $verdict.verifiedActions.dependencies[$ids[1]] = @('after/' + $ids[0])
@@ -44,6 +48,7 @@
                 $verdict.verifiedActions.dependencies[$ids[0]] = @()
                 $com.bases.erp_base.extensions[0].hash = 'previous'
             }
+            if ($scenario -eq 'files') { $com.bases.erp_base.extensions[0].hash = 'previous' }
             [IO.File]::WriteAllText((Join-Path $dir 'verdict.json'), ($verdict | ConvertTo-Json -Depth 8), $utf8)
             $pick = @()
             if ($scenario -eq 'replace') { $pick = @(0) }
@@ -51,9 +56,13 @@
                 @{Kind='one'; Header='Обновление erp_base'; Item='^Обновить все расширения'},
                 @{Kind='many'; Header='Какие внешние обработки'; Indexes=$pick}, $deployNameAnswer)
             if ($scenario -eq 'actions') { $answers = @(@{Kind='one';Header='Обновление erp_base';Item='^Выполнить только проверенные действия'},$deployNameAnswer) }
+            if ($scenario -eq 'files') {
+                $answers = @(@{Kind='one';Header='Обновление erp_base';Item='^Обновить выбранные расширения'},
+                    @{Kind='many';Header='расширения загрузить';Indexes=@()},@{Kind='many';Header='Какие внешние обработки';Indexes=@(0)},$deployNameAnswer)
+            }
             $result = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Com $com -Fake @{regepf=@(@{status='done'; old=$printOld; objversion='17.1'})} -Answers $answers
             Check ($result.ExitCode -eq 0 -and $result.Unexpected.Count -eq 0) ("сценарий {0}: {1}" -f $scenario,($result.Unexpected -join ', '))
-            Check (((Get-Calls $result @('/UpdateDBCfg','-Extension Адаптация')).Count -gt 0) -eq ($scenario -ne 'actions')) 'установка расширений отличается от выбора оператора'
+            Check (((Get-Calls $result @('/UpdateDBCfg','-Extension Адаптация')).Count -gt 0) -eq ($scenario -notin @('actions','files'))) 'установка расширений отличается от выбора оператора'
             $record = Get-DeployRecord $sb
             Check ($null -ne $record -and $record.outcome -eq 'updated') 'нет итога применения расширения'
             if ($null -eq $record) { continue }
@@ -66,7 +75,7 @@
             } else {
                 Check ($card.Count -eq 1 -and $card[0].content -eq $printOld) 'снятая галочка изменила рабочий файл'
             }
-            $wanted = if ($replace -or $scenario -eq 'already') { $ids -join '|' } else { $ids[0] }
+            $wanted = if ($scenario -eq 'files') { $ids[1] } elseif ($replace -or $scenario -eq 'already') { $ids -join '|' } else { $ids[0] }
             Check (($record.actions.ids -join '|') -ceq $wanted) 'состав выполненных действий не соответствует установленным объектам'
             if (-not $replace -and $scenario -ne 'already') {
                 Check ($record.deferredActions.PSObject.Properties.Name -contains $ids[1]) 'отложенное действие потеряно'
