@@ -100,6 +100,9 @@ type model struct {
 	// событие step, узла «Вердикт» нет.
 	planOps                     bool
 	snapshotDone, snapshotTotal int
+
+	arcade         *arcadeGame
+	verdictShimmer int
 }
 
 func newModel(baseDir, script string, extra []string) model {
@@ -118,6 +121,7 @@ func newModel(baseDir, script string, extra []string) model {
 		bar:      bar,
 		overall:  newOverallBar(),
 		spin:     sp,
+		arcade:   newArcadeGame(),
 	}
 }
 
@@ -160,6 +164,12 @@ func (m *model) appendLine(s string) {
 	if strings.HasPrefix(s, "ВЕРДИКТ:") {
 		m.verdict = strings.TrimSpace(s)
 		m.markVerdict(m.verdict)
+		if strings.Contains(m.verdict, "ЗЕЛЁН") {
+			m.verdictShimmer = 20
+		}
+		if m.arcade != nil {
+			m.arcade.onGateVerdict(m.verdict)
+		}
 	}
 }
 
@@ -246,6 +256,9 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if atEnd {
 				d.view.GotoBottom()
 			}
+		}
+		if m.arcade != nil {
+			m.arcade.resize(m.width, m.height)
 		}
 		m.layout()
 		m.refreshLog()
@@ -355,6 +368,9 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			m.testLog.window = nil
+			if m.arcade != nil {
+				m.arcade.yieldToGate()
+			}
 			m.queue = append(m.queue, ev)
 			m.openNextDialog()
 		}
@@ -381,6 +397,9 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.eng = nil
 		}
 		m.closeAll()
+		if m.arcade != nil {
+			m.arcade.onGateExit(msg.code, m.verdict)
+		}
 		if m.closeAfter && msg.code == 0 {
 			// Скрипт просил закрыть ci (после обновления гейта) и кончился без ошибки. С ошибкой экран остаётся:
 			// её нужно прочитать.
@@ -392,6 +411,12 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tickMsg:
 		m.frame++
+		if m.verdictShimmer > 0 {
+			m.verdictShimmer--
+		}
+		if m.arcade != nil {
+			m.arcade.tickUI()
+		}
 		// Полоса по ожидаемому времени ползёт сама: раз в полсекунды новая цель для пружины.
 		if m.prog != nil && m.prog.total == 0 && m.frame%5 == 0 {
 			if f, ok := m.prog.fraction(); ok {
@@ -399,6 +424,15 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		return m, tick()
+
+	case arcadeTickMsg:
+		if m.arcade != nil && m.arcade.needsTick() && msg.gen == m.arcade.tickGen {
+			m.arcade.step()
+			if m.arcade.needsTick() {
+				return m, arcadeTick(m.arcade.tickGen)
+			}
+		}
+		return m, nil
 
 	case spinner.TickMsg:
 		var cmd tea.Cmd
@@ -414,6 +448,17 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Batch(cmd1, cmd2)
 
 	case tea.MouseMsg:
+		if m.arcade != nil && m.arcade.open {
+			return m, m.arcade.handleMouse(msg, m.width, m.height)
+		}
+		if isGateSquished(m.width, m.height) {
+			return m, nil
+		}
+		if m.arcade != nil && !m.starting && m.testLog.window == nil && msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
+			if m.arcade.registerClick(m.easterClickZone(msg), time.Now()) {
+				return m, m.arcade.openOverlay(m.width, m.height)
+			}
+		}
 		if d := m.testLog.window; d != nil {
 			return m, d.mouse(msg)
 		}
@@ -433,8 +478,18 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyMsg:
 		// В поле текста и среди явно назначенных букв меню q остаётся вводом. Ctrl+C останавливает и там.
 		key := msg.String()
+		if m.arcade != nil && m.arcade.open {
+			if key == "ctrl+c" {
+				m.arcade.closeOverlay()
+				return m.handleKey(msg)
+			}
+			return m, m.arcade.handleKey(msg)
+		}
 		if m.running && (key == "ctrl+c" || (key == "q" && (m.dialog == nil || (m.dialog.ev.Kind != "text" && m.dialog.keyItem(key) < 0)))) {
 			return m.handleKey(msg)
+		}
+		if msg.Type == tea.KeyF9 && m.arcade != nil && !m.starting && m.testLog.window == nil && (m.dialog == nil || m.dialog.ev.Kind != "text") {
+			return m, m.arcade.openOverlay(m.width, m.height)
 		}
 		if msg.Type == tea.KeyF3 {
 			m.testLog.toggle(m.width, m.height)
@@ -451,6 +506,15 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.dialog != nil {
 				m.dialog.copyNotice = m.notice
 				m.layout()
+			}
+			return m, nil
+		}
+		if m.arcade != nil && !m.starting && m.dialog == nil && !isGateSquished(m.width, m.height) && m.arcade.feedKonami(msg) {
+			return m, m.arcade.openOverlay(m.width, m.height)
+		}
+		if isGateSquished(m.width, m.height) {
+			if !m.running && (key == "ctrl+c" || key == "q") {
+				return m.handleKey(msg)
 			}
 			return m, nil
 		}
@@ -581,6 +645,9 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.stopAsked = time.Now()
 			m.stopSent = true
 			m.dialog, m.queue, m.testLog.window = nil, nil, nil
+			if m.arcade != nil {
+				m.arcade.closeOverlay()
+			}
 			m.notice = "Останавливаю текущую операцию. Результат снятия блокировок появится в журнале."
 		}
 		m.appendLine(m.notice)
@@ -622,9 +689,41 @@ const stepsWidth = 36
 // minWidthForSteps - уже этого панель шагов прячется: крупный шрифт делает окно уже в символах.
 const minWidthForSteps = 96
 
+// easterClickZone - проверяет, попал ли щелчок в одну из скрытых зон пасхалки:
+// значок CI в шапке, версия «ci ...» в правом нижнем углу или заголовок открытого меню.
+func (m model) easterClickZone(msg tea.MouseMsg) string {
+	if m.dialog != nil && !m.dialog.docked() {
+		if m.dialog.ev.Kind == "text" {
+			return ""
+		}
+		om := m.overlayMouse(msg)
+		if om.Y == 0 && om.X >= 0 && om.X < m.dialog.boxW {
+			return "dialog"
+		}
+		return ""
+	}
+	if msg.Y == 0 && msg.X >= 0 && msg.X < 12 {
+		return "brand"
+	}
+	if m.dialog == nil {
+		verW := lipgloss.Width("ci " + version + " ")
+		lastRow := min(m.height, lipgloss.Height(m.viewMain())+lipgloss.Height(m.viewFooter())) - 1
+		if msg.Y == lastRow && msg.X >= max(0, m.width-verW-1) && msg.X <= m.width {
+			return "ver"
+		}
+	}
+	return ""
+}
+
 func (m model) View() string {
 	if m.width == 0 {
 		return "запуск…"
+	}
+	if m.arcade != nil && m.arcade.open {
+		return m.arcade.view(m)
+	}
+	if isGateSquished(m.width, m.height) {
+		return renderSquishedGate(m)
 	}
 	d := m.dialog
 	if m.testLog.window != nil {
@@ -658,7 +757,11 @@ func (m model) viewHeader() string {
 	short, _, _ := strings.Cut(m.verdict, ".")
 	badge := ""
 	if short != "" {
-		badge = verdictStyle(short).Render(" " + short + " ")
+		st := verdictStyle(short)
+		if m.verdictShimmer > 0 && strings.Contains(short, "ЗЕЛЁН") && (m.verdictShimmer/2)%2 == 1 {
+			st = styleBadgeOkGlow
+		}
+		badge = st.Render(" " + short + " ")
 	}
 	state := ""
 	switch {
@@ -873,6 +976,11 @@ func (m model) viewFooter() string {
 		lines = []string{""}
 	}
 	ver := styleHelp.Render("ci " + version + " ")
+	if m.arcade != nil {
+		if hint := m.arcade.comboFooterHint(); hint != "" {
+			ver = hint
+		}
+	}
 	last := lines[len(lines)-1]
 	if gap := width - lipgloss.Width(last) - lipgloss.Width(ver); gap >= 2 {
 		lines[len(lines)-1] = last + strings.Repeat(" ", gap) + ver
