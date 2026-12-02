@@ -5196,7 +5196,7 @@ function Original-Save-ProcessWindows {
             $cards = $state.commit
             Check ($save.ExitCode -eq 0 -and $cards -ne $base) 'явная выгрузка пропустила переименование карточки'
             $same = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
-            Check ($same.ExitCode -eq 0 -and ($same.Output -match 'загружать нечего')) 'снимок карточек остановил импорт'
+            Check ($same.ExitCode -eq 0 -and ($same.Output -match 'ещё не в main')) 'импорт не дождался решения по переименованию карточки'
             $module = 'extensions/Доработки/CommonModules/Д/Ext/Module.bsl'
             $changes = @(
                 [pscustomobject]@{Path=$module; Bytes=$utf8.GetBytes('Изменённый модуль')},
@@ -5922,7 +5922,7 @@ $card.use = 'Отключена'
     },
     @{
         Name = 'git-processings-all'
-        Text = 'обработки в git - все элементы справочника: два элемента с одним именем объекта - основной в <имя>/, помеченный на удаление в <имя>~<ссылка>/, элемент без файла - только в manifest.json (вид, публикация, безопасный режим, пометка, ссылка, хеш, назначение); повторная выгрузка - без конфигуратора; загрузка: правка в <имя>~<ссылка> не грузится, другой manifest в temp - не правка temp'
+        Text = 'обработки в git - все элементы справочника: два элемента с одним именем объекта - основной в <имя>/, помеченный на удаление в <имя>~<ссылка>/, элемент без файла - только в manifest.json (вид, публикация, безопасный режим, пометка, ссылка, хеш, назначение); повторная выгрузка - без конфигуратора; загрузка: правка в <имя>~<ссылка> не грузится, ручная правка карточки требует решения'
         Run = {
             param($Name)
             $sb = New-GitSandbox $Name
@@ -5980,9 +5980,10 @@ $card.use = 'Отключена'
             [System.IO.File]::WriteAllText((Join-Path $sb 'run.ps1'), $gitRunStub, $utf8Bom)
             Reset-FakeState $sb
             $imp = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport' -Fake @{ dumps = (New-GitDumps) } -Com $com2 -Answers @(
+                @{ Kind = 'one'; Header = 'правки после прошлой загрузки'; Item = 'Загрузить main всё равно' },
                 @{ Kind = 'confirm'; Header = 'Загрузить в erp_temp_test из main'; Yes = $true })
             Check-DeployCommon $imp -LocksExpected $false
-            Check ($imp.Unexpected.Count -eq 0) ("при загрузке неожиданные вопросы (manifest.json - правка temp?): " + ($imp.Unexpected -join ' | '))
+            Check ($imp.Unexpected.Count -eq 0) ("при загрузке неожиданные вопросы: " + ($imp.Unexpected -join ' | '))
             Check (@($imp.Output | Where-Object { $_ -match 'Печать~aaaaaaaa.*не основной элемент' }).Count -eq 1) 'не сказано, что правка не основного элемента не грузится'
             $stubs = @(Get-ChildItem -LiteralPath (Join-Path $sb 'runs') -Recurse -Filter 'stub.txt' -ErrorAction SilentlyContinue)
             Check ($stubs.Count -eq 1) 'загрузки не было'
