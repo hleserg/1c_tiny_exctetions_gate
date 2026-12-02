@@ -2352,14 +2352,13 @@ function Set-AcceptedBaseline {
             Write-AcceptResult $Report ("Пропущено: {0} - в том прогоне конфигуратор был занят, проверка не выполнялась" -f $file.Name) -Warning
             continue
         }
-        # ** Хлебников С.Ю. 20261202 Если в прогоне есть уже отфильтрованный *.norm.txt, берём его; иначе фильтруем как в Add-CheckStep.
+        # ** Хлебников С.Ю. 20261202 Если в прогоне есть уже отфильтрованный *.norm.txt, берём его; иначе разбираем сырой журнал без обращения к $cfg.
         $normSource = Join-Path $acceptDir ($file.BaseName + '.norm.txt')
         if (Test-Path -LiteralPath $normSource) {
             $acceptRecords = @([System.IO.File]::ReadAllLines($normSource, [System.Text.Encoding]::UTF8) | ForEach-Object { ([string]$_).TrimStart([char]0xFEFF) } | Where-Object { $_ -ne '' })
         }
         else {
-            $acceptIgnore = Get-UtCheckIgnorePattern
-            $acceptRecords = @(ConvertTo-CheckRecords $acceptLines -IgnorePattern $acceptIgnore)
+            $acceptRecords = @(ConvertTo-CheckRecords $acceptLines)
             if ($acceptRecords.Count -eq 0) {
                 Write-AcceptResult $Report ("Пропущено: {0} - в прогоне нет подтверждённого результата проверки" -f $file.Name) -Warning
                 continue
