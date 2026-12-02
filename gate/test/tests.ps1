@@ -6613,7 +6613,78 @@ exit 1
             $menus = @($m.Output | Where-Object { $_.StartsWith('@@ui:') -and $_.Contains('Гейт расширений') })
             Check ($menus.Count -eq 1 -and -not $menus[0].Contains('Продолжить прогон')) 'в меню после зелёного прогона есть «Продолжить прогон»'
         }
+    },
+    # ** Хлебников С.Ю. 20261202 Регрессионные тесты чистки эталона: checked-state.log, фильтр исключённых/сторонних и CheckConfigFlagsFromSite.
+    @{
+        Name = 'gate-accept-baseline-skips-checked-state'
+        Text = '-AcceptBaseline принимает только логи проверок конфигуратора и не копирует checked-state.log в эталон'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name
+            $r = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep' -Fake @{
+                designer = @(@{ match = @('/CheckConfig'); exit = 101; log = "Адаптация Документ.Заказ.МодульОбъекта Ошибка проверки`r`n" })
+            }
+            Check ($null -ne $r.RunDir) 'папка прогона не создана'
+            [IO.File]::WriteAllLines((Join-Path $r.RunDir 'checked-state.log'), @('Выгрузить обработки: идёт 0:00'), $utf8Bom)
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $sb 'run.ps1') -AcceptBaseline $r.RunDir | Out-Null
+            Check ($LASTEXITCODE -eq 0) ("код -AcceptBaseline {0}, ждали 0" -f $LASTEXITCODE)
+            $baseDir = Join-Path (Join-Path $sb 'baseline') 'erp_temp_test'
+            Check (Test-Path -LiteralPath (Join-Path $baseDir 'checkconfig_all.norm.txt')) 'checkconfig_all.norm.txt не записан в эталон'
+            Check (-not (Test-Path -LiteralPath (Join-Path $baseDir 'checked-state.norm.txt'))) 'checked-state.norm.txt попал в эталон'
+        }
+    },
+    @{
+        Name = 'gate-check-ignores-excluded-and-unresolved-context'
+        Text = 'Add-CheckStep отсекает ExcludedExtensions и CheckIgnoreExtensions, включая строки Неразрешимые ссылки без префикса'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name -Config @{
+                ExcludedExtensions = @('ЧужоеИскл')
+                CheckIgnoreExtensions = @('СтороннееРасш')
+            }
+            $ccLog = @(
+                'ЧужоеИскл Справочник.Тест.Форма.Форма.Форма Возможно ошибочное свойство: "Х"',
+                'Справочник.Тест.Форма.Форма.Форма Неразрешимые ссылки на объекты метаданных (1)',
+                'СтороннееРасш Документ.Чужой.МодульОбъекта Возможно ошибочное свойство: "Y"',
+                'Документ.Чужой.Форма.ФормаДокумента.Форма Неразрешимые ссылки на объекты метаданных (2)',
+                'Адаптация Документ.Наш.МодульОбъекта Ошибка проверки',
+                'Документ.Наш.Форма.ФормаДокумента.Форма Неразрешимые ссылки на объекты метаданных (3)'
+            ) -join "`r`n"
+            $caLog = @(
+                'СтороннееРасш (1.0): Не найден метод "СтарыйМетод".',
+                'Адаптация (1.0): Не найден метод "НашМетод".'
+            ) -join "`r`n"
+            $r = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep' -Fake @{
+                designer = @(
+                    @{ match = @('/CheckConfig'); exit = 101; log = $ccLog },
+                    @{ match = @('/CheckCanApplyConfigurationExtensions'); exit = 101; log = $caLog }
+                )
+            }
+            $ccNorm = @(Get-Content -LiteralPath (Join-Path $r.RunDir 'checkconfig_all.norm.txt') -Encoding UTF8)
+            Check ($ccNorm.Count -eq 2) ("ждали 2 записи в checkconfig_all.norm.txt, получили {0}: {1}" -f $ccNorm.Count, ($ccNorm -join ' | '))
+            Check (@($ccNorm | Where-Object { $_ -like '*ЧужоеИскл*' -or $_ -like '*СтороннееРасш*' -or $_ -like '*Документ.Чужой*' -or $_ -like '*Справочник.Тест*' }).Count -eq 0) 'исключённые/сторонние попали в norm'
+            Check (@($ccNorm | Where-Object { $_ -like '*Документ.Наш.Форма.ФормаДокумента*' }).Count -eq 1) 'неразрешимая ссылка рабочего расширения потерялась'
+            $caNorm = @(Get-Content -LiteralPath (Join-Path $r.RunDir 'checkcanapply.norm.txt') -Encoding UTF8)
+            Check ($caNorm.Count -eq 1 -and $caNorm[0] -like 'Адаптация:*') ("ждали 1 запись Адаптация в checkcanapply.norm.txt, получили: {0}" -f ($caNorm -join ' | '))
+        }
+    },
+    @{
+        Name = 'gate-checkconfig-flags-from-site'
+        Text = 'CheckConfigFlagsFromSite в config.site.psd1 перекрывает старый CheckConfigFlags из config.psd1'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name -Config @{
+                CheckConfigFlags = '-ConfigLogIntegrity -IncorrectReferences -ThinClient -Server -ExternalConnection -ExtendedModulesCheck'
+            }
+            [IO.File]::WriteAllText((Join-Path $sb 'config.site.psd1'), "@{`r`n    CheckConfigFlagsFromSite = `$true`r`n    CheckConfigFlags = '-ConfigLogIntegrity -IncorrectReferences -ThinClient -Server -ExternalConnection'`r`n}`r`n", $utf8Bom)
+            $r = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep'
+            Check-Verdict $r 'GREEN' 0
+            $calls = Get-Calls $r @('/CheckConfig')
+            Check ($calls.Count -eq 1) ("ждали 1 вызов /CheckConfig, получили {0}" -f $calls.Count)
+            Check (-not $calls[0].Line.Contains('-ExtendedModulesCheck')) ("флаг -ExtendedModulesCheck остался в вызове: {0}" -f $calls[0].Line)
+        }
     }
+    # ** Хлебников С.Ю. 20261202 конец
 )
 
 #endregion
