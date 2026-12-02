@@ -421,29 +421,20 @@ func wrapWordsWidths(s string, firstWidth, nextWidth int) []string {
 		}
 	}
 	for _, w := range joinUnitTokens(strings.Fields(s)) {
-		// Если склеенный токен (например, «1000 мин») не влезает в пустую строку целиком, переносим по кускам.
+		if cur != "" && len([]rune(cur))+1+len([]rune(w)) <= limit {
+			cur += " " + w
+			continue
+		}
+		if cur != "" {
+			flush()
+		}
 		for len([]rune(w)) > limit {
-			if cur != "" {
-				flush()
-				if len([]rune(w)) <= limit {
-					break
-				}
-			}
 			head, tail := splitLongRunes([]rune(w), limit)
 			lines = append(lines, string(head))
 			limit = nextWidth
 			w = string(tail)
 		}
-		if w == "" {
-			continue
-		}
-		switch {
-		case cur == "":
-			cur = w
-		case len([]rune(cur))+1+len([]rune(w)) <= limit:
-			cur += " " + w
-		default:
-			flush()
+		if w != "" {
 			cur = w
 		}
 	}

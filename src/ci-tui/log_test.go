@@ -305,6 +305,14 @@ func TestWrapIndentNoPhantomSpaceAndSmartPathBreak(t *testing.T) {
 			t.Fatalf("единица «с» оторвалась на отдельную строку: %#v", etaLines)
 		}
 	}
+
+	// Слово короче firstWidth (66), но длиннее nextWidth (64): после переноса должно разбиться под nextWidth.
+	narrowCont := wrapIndent("Путь: "+strings.Repeat("x", 65), 66)
+	for i, p := range narrowCont {
+		if w := ansi.StringWidth(p); w > 66 {
+			t.Fatalf("строка %d превысила ширину 66 (%d): %q", i, w, p)
+		}
+	}
 }
 
 func TestRenderGitImportRunScenarioFitsWindow(t *testing.T) {

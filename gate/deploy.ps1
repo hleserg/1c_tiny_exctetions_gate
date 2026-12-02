@@ -707,7 +707,7 @@ function Wait-ProdWarnLock {
     $script:WarnDeadline = $lockAt.AddSeconds($graceSec)
     $script:WarnLink = Connect-ClusterAgent
     $script:WarnShown = ''
-    Write-UiSection 'ЗАКРЫТИЕ РАБОЧЕЙ БАЗЫ' 'warn'
+    Write-UiSection 'Закрытие рабочей базы:' 'warn'
     $header = "Пользователи {0} предупреждены: в {1} база закрывается, в {2} оставшиеся сеансы deploy завершит сам; все выйдут раньше - продолжит сразу. Или:" -f `
         $script:ProdBase, $lockAt.ToString('HH:mm'), $script:WarnDeadline.ToString('HH:mm:ss')
     $answer = Read-UiChoice -Header $header -Dock -Keys @('1', '2') -CancelKey '2' -Labels @(
@@ -5339,7 +5339,7 @@ function Invoke-GitImport {
         }
     }
     foreach ($id in $newActions) { $incoming.Add([pscustomobject]@{ Path = ('actions/{0}.bsl' -f $id); Kind = 'add' }) }
-    Write-UiSection ("ИЗМЕНЕНИЯ ИЗ {0} ({1})" -f $Setup.Branch, (Get-GitShort $head.Sha))
+    Write-UiSection ("Загрузка изменит в {0} ({1}, {2})" -f $script:TempBase, $Setup.Branch, (Get-GitShort $head.Sha))
     $allIncomingFiles = @(Get-GitFileLines $incoming -Limit ([int]::MaxValue))
     if ($null -ne $script:DeployReport) { Add-GateOperationLine -Context $script:DeployReport -Text ($allIncomingFiles -join "`n") }
     foreach ($line in (Get-GitChangeLines $incoming)) { Write-Line ('  ' + $line) }
