@@ -677,7 +677,7 @@ if ($actions) {
     }
 }
 [System.IO.File]::WriteAllLines((Join-Path $dir 'stub.txt'), [string[]]$lines, (New-Object System.Text.UTF8Encoding($true)))
-$verdict = @{ verdict = 'GREEN'; runId = (Split-Path -Leaf $dir); kitDecision = ''; kitItems = $items; kitProcessings = @() }
+$verdict = @{ baseKey = 'erp_temp_test'; verdict = 'GREEN'; runId = (Split-Path -Leaf $dir); kitDecision = ''; kitItems = $items; kitProcessings = @() }
 [System.IO.File]::WriteAllText((Join-Path $dir 'verdict.json'), (ConvertTo-Json -InputObject $verdict -Depth 4), (New-Object System.Text.UTF8Encoding($true)))
 Write-Host 'заглушка гейта: прогон записан'
 exit 0
@@ -5912,6 +5912,13 @@ $card.use = 'Отключена'
                 $same = Invoke-Script @git -Arguments $mode
                 Check ($same.ExitCode -eq 0 -and ($same.Output -match '(загружать|выгружать) нечего') -and -not (Read-GitStateFile $sb).pendingCommit) ("архивная карточка повторно попала в PR при " + $mode)
             }
+            Copy-Item -LiteralPath (Join-Path $ciRoot 'run.ps1') -Destination (Join-Path $sb 'run.ps1') -Force
+            $menu = Invoke-Script -Sandbox $sb -Fake $git.Fake -Answers @(
+                @{Kind='one'; Header='Гейт расширений'; Item='^Загрузить из git'},
+                @{Kind='one'; Header='Посмотрел'; Item='Вернуться в меню'},
+                @{Kind='one'; Header='Гейт расширений'; Item='^Выход'})
+            Check-DeployCommon $menu -LocksExpected $false
+            Check ($menu.ExitCode -eq 0 -and ($menu.Output -match 'загружать нечего') -and -not (Read-GitStateFile $sb).pendingCommit) 'пункт главного меню создал повторный снимок'
             # На старой установке в state.json мог остаться уже закрытый ложный PR с деревом архива.
             $legacy = New-GhCommit $gh $head @([pscustomobject]@{Path='processings/Печать~aabbaabb/Печать.xml';Bytes=$utf8.GetBytes('<archive/>')}) 'Снимок до обновления'
             Set-GhBranch $gh 'temp/legacy' $legacy -Create
