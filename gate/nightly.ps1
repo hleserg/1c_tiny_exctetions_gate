@@ -135,7 +135,17 @@ if ($Status) {
     exit 0
 }
 
-# Ночной прогон.
+# Ночной прогон. Один родительский журнал связывает импорт и проверку в отдельных процессах.
+. (Join-Path $Root 'operations.ps1')
+. (Join-Path $Root 'operation-report.ps1')
+$nightOperation = Start-GateOperation $cfg $configPath 'nightly'
+$childArguments = @()
+if ($nightOperation) { $childArguments = @('-ParentOperationId', [IO.Path]::GetFileName($nightOperation.Dir)) }
+$nightOutcome = 'failed'
+$exitCode = 1
+$runId = ''
+try {
+Write-OperationEvent $nightOperation 'step' @{title='Подготовка ночного прогона'}
 New-Item -ItemType Directory -Path $nightlyDir -Force | Out-Null
 $started = Get-Date
 $stamp = $started.ToString('yyyyMMdd-HHmmss')
@@ -149,6 +159,8 @@ if (Test-NightlyDenied $started) {
     [System.IO.File]::WriteAllText((Join-Path $nightlyDir 'last.json'), (ConvertTo-Json -InputObject $record), $utf8Bom)
     [System.IO.File]::AppendAllText((Join-Path $nightlyDir 'history.txt'), ("{0}`t{1}`t{2}`t{3}`r`n" -f $record.time, 'NONE', '', 0), $utf8Bom)
     Write-Host $note
+    $nightOutcome = 'skipped'
+    $exitCode = 0
     exit 0
 }
 $runsRoot = Join-Path $Root ([string](Get-NightlySetting 'RunsDir' 'runs'))
@@ -161,6 +173,7 @@ if (Test-Path -LiteralPath $runsRoot) { foreach ($dir in @(Get-ChildItem -Litera
 $output = @()
 $exitCode = 0
 $gitRan = $false
+$importFailed = $false
 $mode = 'Текущее состояние базы'
 $commit = ''
 $importRun = ''
@@ -173,7 +186,8 @@ if ($extensionsRepo -and (Test-Path -LiteralPath (Join-Path $Root 'deploy.ps1'))
     $importFile = Join-Path (Join-Path $gitRoot ($extensionsRepo.Split('/')[-1])) 'last-import.json'
     if (Test-Path -LiteralPath $importFile) { Remove-Item -LiteralPath $importFile -Force }
     $ErrorActionPreference = 'Continue'
-    $output += @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root 'deploy.ps1') -GitImport -GitUnattended 2>&1)
+    Write-OperationEvent $nightOperation 'step' @{title='Загрузка из Git'}
+    $output += @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root 'deploy.ps1') -GitImport -GitUnattended @childArguments 2>&1)
     $exitCode = $LASTEXITCODE
     $ErrorActionPreference = 'Stop'
     if (Test-Path -LiteralPath $importFile) {
@@ -190,19 +204,22 @@ if ($extensionsRepo -and (Test-Path -LiteralPath (Join-Path $Root 'deploy.ps1'))
         catch { $output += ('Не удалось прочитать итог загрузки из Git. Проверьте файл {0} и вывод импорта в {1}. {2}' -f $importFile, $logFile, $_.Exception.Message) }
     }
     else { $output += 'Загрузка из git не дошла до итога (см. вывод выше): ночной прогон - «как есть».' }
+    if (-not $gitRan -and $exitCode -ne 0) {
+        $importFailed = $true
+        Write-OperationEvent $nightOperation 'fail' @{stage='import';status='failed';exitCode=$exitCode}
+    }
 }
 if (-not $gitRan) {
     $ErrorActionPreference = 'Continue'
-    $output += @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root 'run.ps1') -OnNotGreen Keep -OnSessions Continue 2>&1)
+    Write-OperationEvent $nightOperation 'step' @{title='Ночная проверка тестовой базы'}
+    $output += @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root 'run.ps1') -OnNotGreen Keep -OnSessions Continue @childArguments 2>&1)
     $exitCode = $LASTEXITCODE
     $ErrorActionPreference = 'Stop'
 }
 [System.IO.File]::WriteAllLines($logFile, [string[]]@($output | ForEach-Object { [string]$_ }), $utf8Bom)
 # Прогон оборвался (упал процесс, его сняли) - итог в GitHub отправит publish.ps1 -Pending, если отправка включена.
-$publishScript = Join-Path $Root 'publish.ps1'
-if (Test-Path -LiteralPath $publishScript) {
-    try { & $publishScript -Pending } catch { Write-Host ("Итог ночного прогона в GitHub не ушёл. После исправления причины запустите publish.ps1 -Pending с тем же профилем. {0}" -f $_.Exception.Message) }
-}
+try { Start-GatePendingReports $configPath $cfg }
+catch { Write-Warning 'Не удалось запустить отправку прежних итогов. Повторите publish.ps1 -Pending.' }
 
 $runId = ''
 $verdict = 'NONE'
@@ -232,4 +249,22 @@ $record = [ordered]@{
 $modeText = $mode
 if ($commit) { $modeText += (' · ' + $commit) }
 Write-Host ("Ночной прогон: {4}, вердикт {0}, прогон {1}, код {2}. Вывод - {3}" -f $verdict, $runId, $exitCode, $logFile, $modeText)
+# Код 2 у обычного run.ps1 означает жёлтый вердикт. У импорта дополнительно сверяем итог его прогона.
+if ($exitCode -eq 2 -and (-not $gitRan -or $verdict -eq 'YELLOW')) { $nightOutcome = 'warning' }
+elseif ($exitCode -eq 0) {
+    $nightOutcome = if ($importFailed -or $verdict -eq 'YELLOW') { 'warning' } else { 'completed' }
+}
 exit $exitCode
+} catch {
+    $exitCode = 1
+    throw
+} finally {
+    if ($nightOutcome -eq 'warning') { Write-OperationEvent $nightOperation 'warn' @{status='warning';exitCode=$exitCode} }
+    if ($nightOutcome -eq 'failed') { Write-OperationEvent $nightOperation 'fail' @{status='failed';exitCode=$exitCode} }
+    $fields = @{status=$nightOutcome;exitCode=$exitCode}
+    if ($runId) {
+        $fields['run'] = $runId
+        if ($cfg['RunProgressToGit']) { $fields['artifacts'] = @("live/$runId.txt") }
+    }
+    Write-OperationEvent $nightOperation 'finish' $fields
+}

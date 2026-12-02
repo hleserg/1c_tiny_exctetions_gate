@@ -23,11 +23,14 @@ if ($PSVersionTable.PSVersion.Major -lt 6 -and $env:PSModulePath) {
     }
 }
 
+$script:GateReportSettingsRoot = $PSScriptRoot
+$script:GatePendingReportWorkers = @{}
+
 function Read-PublishConfig {
     # config.psd1 и config.site.psd1 - как в run.ps1: ключа нет в config.psd1 или он там пустой - из config.site.psd1.
     param([string]$Path)
     $read = Import-PowerShellDataFile -LiteralPath $Path
-    $sitePath = Join-Path $PSScriptRoot 'config.site.psd1'
+    $sitePath = Join-Path $script:GateReportSettingsRoot 'config.site.psd1'
     if (Test-Path -LiteralPath $sitePath) {
         $site = Import-PowerShellDataFile -LiteralPath $sitePath
         foreach ($siteKey in @($site.Keys)) {
@@ -52,7 +55,7 @@ function Read-PublishSecretFile {
     # Пароль из файла DPAPI; не читается - пусто (секрет, которого гейт сам не прочтёт, в журнал не попадёт).
     param([string]$PassFile)
     $path = $PassFile
-    if (-not [System.IO.Path]::IsPathRooted($path)) { $path = Join-Path $PSScriptRoot $path }
+    if (-not [System.IO.Path]::IsPathRooted($path)) { $path = Join-Path $script:GateReportSettingsRoot $path }
     if (-not (Test-Path -LiteralPath $path)) { return '' }
     try {
         $encrypted = [string](Get-Content -LiteralPath $path -Raw)
@@ -129,14 +132,47 @@ function Protect-GateReportText {
     return $safe
 }
 
+function Read-GateReportText {
+    # Читаем один снимок. Windows должна разрешить замену имени файла, пока старый
+    # дескриптор открыт. Ошибка совместного доступа при самой замене кратковременна.
+    param([string]$Path)
+    for ($attempt = 0; ; $attempt++) {
+        try {
+            $stream = [IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite,Delete')
+            try {
+                $reader = [IO.StreamReader]::new($stream, [Text.Encoding]::UTF8, $true)
+                try { return $reader.ReadToEnd().TrimStart([char]0xFEFF) } finally { $reader.Dispose() }
+            } finally { $stream.Dispose() }
+        } catch [IO.FileNotFoundException] { return '' }
+        catch [IO.DirectoryNotFoundException] { return '' }
+        catch [IO.IOException] {
+            # ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION; EAGAIN на Unix.
+            $code = $_.Exception.GetBaseException().HResult -band 65535
+            if ($code -notin @(32,33,11) -or $attempt -ge 6) { throw }
+            Start-Sleep -Milliseconds (10 -shl $attempt)
+        }
+    }
+}
+
 function Save-GateReportJson {
     # Состояние меняется целиком: при обрыве остаётся предыдущая либо следующая версия.
     param([string]$Path, $Value)
     $tmp = $Path + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
     try {
         [IO.File]::WriteAllText($tmp, (ConvertTo-Json -InputObject $Value -Depth 8 -Compress), [Text.UTF8Encoding]::new($true))
-        if ([IO.File]::Exists($Path)) { [IO.File]::Replace($tmp, $Path, [System.Management.Automation.Language.NullString]::Value) }
-        else { [IO.File]::Move($tmp, $Path) }
+        for ($attempt = 0; ; $attempt++) {
+            try {
+                if ([IO.File]::Exists($Path)) { [IO.File]::Replace($tmp, $Path, [System.Management.Automation.Language.NullString]::Value) }
+                else { [IO.File]::Move($tmp, $Path) }
+                return
+            } catch [IO.IOException] {
+                # Внешний читатель может открыть без FileShare.Delete; другой писатель
+                # мог создать файл между Exists и Move. Подготовленные байты остаются теми же.
+                $code = $_.Exception.GetBaseException().HResult -band 65535
+                if ($code -notin @(32,33,11,80,183,17,2) -or $attempt -ge 6 -or -not [IO.File]::Exists($tmp)) { throw }
+                Start-Sleep -Milliseconds (10 -shl $attempt)
+            }
+        }
     } finally { if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) } }
 }
 
@@ -149,8 +185,78 @@ function New-GateLaunchMetadata {
 function Get-GateReportRoot {
     param([hashtable]$Settings)
     $path = [string](Get-PublishSetting $Settings 'RunsDir' 'runs')
-    if (-not [IO.Path]::IsPathRooted($path)) { $path = Join-Path $PSScriptRoot $path }
+    if (-not [IO.Path]::IsPathRooted($path)) { $path = Join-Path $script:GateReportSettingsRoot $path }
     return $path
+}
+
+function Test-GateBackgroundReport {
+    param([hashtable]$Settings)
+    return (($Settings['PublishOperations'] -or $Settings['RunProgressToGit']) -and [bool]$Settings['RunFilesRepo'])
+}
+
+function Start-GateReportProcess {
+    # В командной строке только режим, пути скрипта, профиля и очереди. Причина аварии остаётся в очереди.
+    param([string]$Config, [ValidateSet('Pending','DrainRun','OperationDir')][string]$Mode, [string]$Directory, $Sources, [switch]$PassThru)
+    $scriptFile = Join-Path $PSScriptRoot 'publish.ps1'
+    $arguments = '-{0}' -f $Mode
+    if ($Mode -eq 'Pending') { $arguments += ' -ReportsOnly' }
+    elseif ($Mode -eq 'DrainRun') { $arguments += ' -RunDir "' + $Directory + '"' }
+    else { $arguments += ' "' + $Directory + '"' }
+    if ($Sources) {
+        # После отката установленный publish.ps1 может ещё не знать -OperationDir.
+        # Копия содержит только код прежнего отправителя. Дочерний процесс уберёт её после загрузки.
+        $copy = Join-Path ([IO.Path]::GetTempPath()) ('gate-report-' + [guid]::NewGuid().ToString('N'))
+        [void][IO.Directory]::CreateDirectory($copy)
+        foreach ($file in $Sources.Keys) { [IO.File]::WriteAllBytes((Join-Path $copy $file), $Sources[$file]) }
+        $scriptFile = Join-Path $copy 'publish.ps1'
+        $arguments += ' -InstalledRoot "' + $PSScriptRoot + '"'
+    }
+    $configFile = (Resolve-Path -LiteralPath $Config).ProviderPath
+    $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -Config "{1}" {2}' -f $scriptFile, $configFile, $arguments
+    if ([Environment]::OSVersion.Platform -eq [PlatformID]::Unix) {
+        # Start-Process требует разные назначения двух потоков. Оба устройства отбрасывают вывод.
+        Start-Process -FilePath (Join-Path $PSHOME 'pwsh') -ArgumentList $arguments -RedirectStandardOutput '/dev/null' -RedirectStandardError '/dev/zero' -PassThru:$PassThru -ErrorAction Stop
+    } else {
+        Start-Process -FilePath 'powershell.exe' -ArgumentList $arguments -WindowStyle Hidden -PassThru:$PassThru -ErrorAction Stop
+    }
+}
+
+function Start-GatePendingReports {
+    param([string]$Config, [hashtable]$Settings)
+    try {
+        if (-not $Config) { $Config = Join-Path $PSScriptRoot 'config.psd1' }
+        if ($null -eq $Settings) { $Settings = Read-PublishConfig $Config }
+        if (-not $Settings['RunReportRepo']) { return }
+        # У текущей операции уже есть отправитель ветки. Здесь досылаем только прежние issue.
+        if (Test-GateBackgroundReport $Settings) {
+            $path = (Resolve-Path -LiteralPath $Config).ProviderPath
+            $worker = $script:GatePendingReportWorkers[$path]
+            if ($worker -and -not $worker.HasExited) { return }
+            if ($worker) { $script:GatePendingReportWorkers.Remove($path); $worker.Dispose() }
+            $script:GatePendingReportWorkers[$path] = Start-GateReportProcess $path Pending -PassThru
+        }
+        else { & (Join-Path $PSScriptRoot 'publish.ps1') -Pending -Config $Config }
+    } catch { Write-Warning 'Не удалось запустить досылку отчётов. Повторите publish.ps1 -Pending с профилем операции.' }
+}
+
+function Get-GateRunFilesRoute {
+    param([hashtable]$Settings)
+    $repo = [string]$Settings['RunFilesRepo']
+    if (-not $repo) { return 'disabled' }
+    $branch = [string](Get-PublishSetting $Settings 'RunFilesBranch' 'gate-runs')
+    return $repo.ToLowerInvariant() + '|' + $branch
+}
+
+function Add-GateRunReportRequest {
+    param([string]$Directory, [ValidateSet('verdict','final','crash')][string]$Stage, [string]$Reason, [string]$Config, [hashtable]$Settings)
+    $outbox = Join-Path $Directory 'dispatch'
+    [void][IO.Directory]::CreateDirectory($outbox)
+    $file = 'end.pending'
+    if ($Stage -eq 'verdict') { $file = 'verdict.pending' }
+    $safe = ''
+    if ($Reason) { $safe = Protect-GateReportText $Reason (Get-PublishSecrets -Settings $Settings -Token '') }
+    Save-GateReportJson (Join-Path $outbox $file) @{kind=$Stage; reason=$safe; repo=$Settings['RunReportRepo']; filesRoute=(Get-GateRunFilesRoute $Settings)}
+    Start-GateReportProcess $Config DrainRun $Directory
 }
 
 function Start-GateOperationReport {
@@ -163,7 +269,7 @@ function Start-GateOperationReport {
         $repo = [string](Get-PublishSetting $settings 'RunReportRepo' '')
         if (-not $repo) { return }
         # Досылаем из того же профиля. Ошибка старого отчёта не мешает завести новый.
-        try { & (Join-Path $PSScriptRoot 'publish.ps1') -Pending -Config $Config } catch { Write-Warning ("Не удалось проверить очередь отчётов для {0}. Проверьте доступ к папке RunsDir из этого профиля, затем повторите publish.ps1 -Pending." -f $Config) }
+        Start-GatePendingReports $Config $settings
         if ($null -eq $Launch) { $Launch = New-GateLaunchMetadata $Operation }
         $id = (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N')
         $dir = Join-Path (Join-Path (Get-GateReportRoot $settings) 'operations') $id
@@ -172,13 +278,21 @@ function Start-GateOperationReport {
         [IO.File]::WriteAllText((Join-Path $dir 'pid.txt'), $pidStamp)
         $secrets = Get-PublishSecrets -Settings $settings -Token ''
         $Launch['repo'] = $repo
+        $Launch['filesRoute'] = Get-GateRunFilesRoute $settings
         Save-GateReportJson (Join-Path $dir 'operation.json') $Launch
         $publisher = $null
+        $sources = $null
+        $background = Test-GateBackgroundReport $settings
         if ($Operation -eq 'update-gate') {
             # Установщик может заменить publish.ps1 более ранней версией до записи итога.
-            $publisher = (Get-Command (Join-Path $PSScriptRoot 'publish.ps1')).ScriptBlock
+            if ($background) {
+                $sources = @{}
+                foreach ($file in 'publish.ps1','operation-report.ps1','github.ps1') {
+                    $sources[$file] = [IO.File]::ReadAllBytes((Join-Path $PSScriptRoot $file))
+                }
+            } else { $publisher = (Get-Command (Join-Path $PSScriptRoot 'publish.ps1')).ScriptBlock }
         }
-        return [pscustomobject]@{ Publisher = $publisher; Dir = $dir; Config = $Config; Launch = $Launch; Secrets = $secrets; Done = $false }
+        return [pscustomobject]@{ Publisher = $publisher; Background = $background; Sources = $sources; Dir = $dir; Config = $Config; Launch = $Launch; Secrets = $secrets; Done = $false }
     } catch { Write-Warning ("Не удалось открыть журнал операции {0} для GitHub ({1}). Проверьте файл настроек {2} и право записи в папку RunsDir." -f $Operation, $_.Exception.GetBaseException().GetType().Name, $Config) }
 }
 
@@ -212,6 +326,7 @@ function Complete-GateOperation {
         Add-GateOperationLine $Context $Text
         Save-GateReportJson (Join-Path $Context.Dir 'result.json') @{ outcome = $Outcome; ended = [datetime]::UtcNow.ToString('o') }
         $Context.Done = $true
+        if ($Context.Background) { Start-GateReportProcess $Context.Config OperationDir $Context.Dir $Context.Sources; return }
         if ((Get-Variable UiStopState -ErrorAction SilentlyContinue) -and $UiStopState.Stopping) { return } # result.json отправит -Pending
         if ($null -ne $Context.Publisher) { & $Context.Publisher -OperationDir $Context.Dir -Config $Context.Config -OperationHelpersLoaded }
         else { & (Join-Path $PSScriptRoot 'publish.ps1') -OperationDir $Context.Dir -Config $Context.Config }

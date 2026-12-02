@@ -129,6 +129,23 @@ function Read-GhResponse {
     } finally { $target.Dispose() }
 }
 
+function Get-GhRetryDelay {
+    param($Headers, [int]$Status)
+    if ($Status -notin @(403,429,503)) { return 0 }
+    $now = [DateTimeOffset]::UtcNow
+    $delay = 0L
+    $retry = [string]$Headers['Retry-After']
+    if (-not [long]::TryParse($retry, [ref]$delay)) {
+        $until = [DateTimeOffset]::MinValue
+        if ([DateTimeOffset]::TryParse($retry, [ref]$until)) { $delay = [long][Math]::Ceiling(($until - $now).TotalSeconds) }
+    }
+    $reset = 0L
+    if ($Headers['X-RateLimit-Remaining'] -eq '0' -and [long]::TryParse([string]$Headers['X-RateLimit-Reset'], [ref]$reset)) {
+        $delay = [Math]::Max($delay, $reset - $now.ToUnixTimeSeconds())
+    }
+    return [int][Math]::Min([int]::MaxValue, [Math]::Max(0L, $delay))
+}
+
 function Invoke-GhApi {
     # Запрос к api.github.com. Возвращает Status и Text (тело ответа). AllowStatus - коды, которые не ошибка
     # (404 - нет ветки, 409 - пустой репозиторий). Прокси - системный, с учёткой Windows.
@@ -174,7 +191,9 @@ function Invoke-GhApi {
             $hint = ''
             if ($code -eq 401) { $hint = ': токен не подходит или истёк. Обновите его в разделе «Настройки — Обновление гейта и git»' }
             elseif ($code -eq 403 -or $code -eq 404) { $hint = (': у токена нет прав на {0} (нужны Contents и Pull requests: чтение и запись) или нет такого репозитория' -f $Gh.Repo) }
-            throw ("GitHub ответил {0} на {1} {2}{3} ({4})" -f $code, $Method, $Path, $hint, $apiText)
+            $failure = [InvalidOperationException]::new(("GitHub ответил {0} на {1} {2}{3} ({4})" -f $code, $Method, $Path, $hint, $apiText))
+            $failure.Data['RetryAfterSeconds'] = Get-GhRetryDelay $response.Headers $code
+            throw $failure
         }
         return [pscustomobject]@{ Status = $code; Text = $text; Location = [string]$response.Headers['Location'] }
     }

@@ -4,94 +4,186 @@ function Get-OperationRoot {
     param([hashtable]$Settings)
     $deploy = [string]$Settings['DeployDir']
     if (-not $deploy) { $deploy = 'deploy' }
-    if (-not [IO.Path]::IsPathRooted($deploy)) { $deploy = Join-Path $PSScriptRoot $deploy }
+    if (-not [IO.Path]::IsPathRooted($deploy)) {
+        $base = $PSScriptRoot
+        $configured = Get-Variable -Name GateReportSettingsRoot -Scope Script -ErrorAction SilentlyContinue
+        if ($configured -and $configured.Value) { $base = $configured.Value }
+        $deploy = Join-Path $base $deploy
+    }
     return (Join-Path $deploy 'operations')
 }
 
+function Test-OperationEnabled {
+    param([hashtable]$Settings)
+    return (($Settings['PublishOperations'] -or $Settings['RunProgressToGit']) -and [bool]$Settings['RunFilesRepo'])
+}
+
 function Start-OperationSender {
-    param([hashtable]$Settings, [string]$ConfigPath)
-    if (-not $Settings['PublishOperations'] -or -not $Settings['RunFilesRepo']) { return }
+    param([hashtable]$Settings, [string]$ConfigPath, [string]$InstalledRoot = '')
+    if (-not (Test-OperationEnabled $Settings)) { return }
     try {
         $ConfigPath = (Resolve-Path -LiteralPath $ConfigPath).Path
         $scriptFile = Join-Path $PSScriptRoot 'publish.ps1'
         $arguments = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -WatchOperations -Config "{1}"' -f $scriptFile, $ConfigPath
+        if ($InstalledRoot) { $arguments += ' -InstalledRoot "{0}"' -f (Resolve-Path -LiteralPath $InstalledRoot).Path }
         Start-Process -FilePath powershell.exe -ArgumentList $arguments -WindowStyle Hidden -ErrorAction Stop
-    } catch { Write-Warning ("Не удалось запустить отправку журнала операций с профилем {0}. Проверьте доступность powershell.exe и publish.ps1 и повторите publish.ps1 -Pending с этим профилем. {1}" -f $ConfigPath, $_.Exception.GetBaseException().Message) }
+    } catch { Write-Warning ("Не удалось запустить отправку журнала операций с профилем {0}. Проверьте доступность powershell.exe и publish.ps1 и повторите publish.ps1 -Pending с этим профилем." -f $ConfigPath) }
+}
+
+function Get-OperationRoute {
+    param([hashtable]$Settings)
+    $branch = [string]$Settings['RunFilesBranch']
+    if (-not $branch) { $branch = 'gate-runs' }
+    return ([string]$Settings['RunFilesRepo']).ToLowerInvariant() + '|' + $branch
+}
+
+function Get-OperationSenderStem {
+    param([string]$Route)
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try { return 'sender-' + [BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($Route))).Replace('-','') }
+    finally { $hash.Dispose() }
+}
+
+function Set-OperationRouteFile {
+    param([string]$Path, [string]$Route)
+    if ([IO.File]::Exists($Path)) { return }
+    $tmp = $Path + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+    try {
+        [IO.File]::WriteAllText($tmp,$Route)
+        try { [IO.File]::Move($tmp,$Path) } catch [IO.IOException] { if (-not [IO.File]::Exists($Path)) { throw } }
+    } finally { if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) } }
+}
+
+function Set-OperationHistoryRoute {
+    param([string]$Directory, [hashtable]$Settings)
+    try {
+        $route = 'disabled'
+        if ($Settings['PublishOperations'] -and $Settings['RunFilesRepo']) { $route = Get-OperationRoute $Settings }
+        Set-OperationRouteFile (Join-Path $Directory 'operation-route.txt') $route
+    } catch { Write-Warning 'Не удалось записать назначение истории выпуска. Проверьте права на папку выпуска.' }
+}
+
+function Test-OperationLegacyRoute {
+    # В старых очередях не было назначения. Их может принять только исходный основной профиль.
+    # Закрепляем назначение: смена профиля не отправляет исторические записи в другой репозиторий.
+    param([string]$Spool, [string]$Route)
+    $marker = Join-Path $Spool 'legacy-route.txt'
+    if (-not [IO.File]::Exists($marker)) {
+        $dir = $PSScriptRoot
+        $rootSetting = Get-Variable GateReportSettingsRoot -Scope Script -ErrorAction SilentlyContinue
+        if ($rootSetting -and $rootSetting.Value) { $dir = $rootSetting.Value }
+        $profile = Join-Path $dir 'config.psd1'
+        if (-not [IO.File]::Exists($profile)) { return $false }
+        $default = Read-PublishConfig $profile
+        if (-not $default['PublishOperations'] -or -not $default['RunFilesRepo'] -or (Get-OperationRoot $default) -ne $Spool) { return $false }
+        Set-OperationRouteFile $marker (Get-OperationRoute $default)
+    }
+    return [IO.File]::ReadAllText($marker) -ceq $Route
+}
+
+function Get-OperationPublicFields {
+    # Тексты интерфейса передаются как безопасные метки в точке выбора. Свободные
+    # ответы, диагностические сообщения, имена пользователей, баз и серверов не копируем.
+    param([hashtable]$Fields, $Secrets)
+    $safe = @{}
+    foreach ($key in $Fields.Keys) {
+        $value = $Fields[$key]
+        switch -Regex ($key) {
+            '^(step|total|done|unitsTotal|seconds|elapsedSeconds|stepEtaSeconds|etaSeconds|etaUnknown|exitCode)$' {
+                if ($null -ne $value -and "$value" -match '^-?\d{1,15}$') { $safe[$key] = [long]$value }
+            }
+            '^run$' { if ("$value" -match '^\d{8}-\d{6}$') { $safe.run = [string]$value } }
+            '^parentOperationId$' { if ("$value" -cmatch '^\d{8}-\d{6}-[a-f0-9]{32}$') { $safe[$key] = $value } }
+            '^waitId$' { if ("$value" -match '^[a-fA-F0-9]{32}$') { $safe[$key] = $value } }
+            '^answer$' { if ($value -in @('answered','cancelled','automatic','closed','interrupted','selected','provided')) { $safe.answer = [string]$value } }
+            '^selected$' {
+                $safe.selected = @($value | Where-Object { "$_" -match '^\d{1,8}$' } | ForEach-Object { [int]$_ })
+            }
+            '^(artifacts|pendingArtifacts)$' {
+                $safe[$key] = @($value | Where-Object { $_ -cmatch '^(runs/\d{8}-\d{6}/(?:README\.md|verdict\.json|report\.txt)|live/\d{8}-\d{6}\.txt|operations/\d{8}-\d{6}-[a-f0-9]{32}/(?:status\.(?:json|md)|\d{5,}-result\.json))$' })
+            }
+            '^(stage|status|questionKind|level|outcome|category)$' {
+                if ("$value" -match '^[a-z][a-z0-9_-]{0,48}$') { $safe[$key] = [string]$value }
+            }
+            '^(title|message|question|options|steps)$' {
+                $items = @(foreach ($item in @($value)) {
+                    $label = ([string]$item).Trim()
+                    if ($label.Length -gt 300 -or $label -match '(?i)([\r\n\x00-\x1f]|[:/\\]\/|[a-z]:[\\/]|\\\\|[\w.+-]+@[\w.-]+|\b(?:Srvr|Ref|File|Pwd|Password|Usr|Token|Authorization|UC|UnlockCode)\s*[:=]|(?:^|\s)/(?:S|F|N|P|UC)["\s]|\b(?:github_pat_|gh[pousr]_)\w+)') {
+                        '[скрыто]'
+                    } else {
+                        foreach ($secret in $Secrets) {
+                            if ($secret.Value -and $label.Contains([string]$secret.Value)) { $label = '[скрыто]'; break }
+                        }
+                        $label
+                    }
+                })
+                if ($key -in @('steps','options')) { $safe[$key] = $items } elseif ($items.Count) { $safe[$key] = $items[0] }
+            }
+        }
+    }
+    return $safe
 }
 
 function Write-OperationEvent {
     param($Operation, [string]$Event, [hashtable]$Fields = @{})
     if ($null -eq $Operation) { return }
     try {
-        $data = [ordered]@{ operation = $Operation.Name; event = $Event; time = [DateTimeOffset]::Now.ToString('o') }
-        foreach ($key in $Fields.Keys) { $data[$key] = $Fields[$key] }
-        $text = ConvertTo-Json -InputObject $data -Depth 5 -Compress
+        $Event = $Event.ToLowerInvariant()
+        if ($Event -notin @('start','step','result','finish','log','warn','fail','crash')) { return }
+        $id = [IO.Path]::GetFileName($Operation.Dir)
+        $data = [ordered]@{ schemaVersion = 1; operationId = $id; seq = $Operation.Next; operation = $Operation.Name; event = $Event; time = [DateTimeOffset]::UtcNow.ToString('o') }
+        $secrets = @()
+        if ($Operation.PSObject.Properties['Secrets']) { $secrets = $Operation.Secrets }
+        $safe = Get-OperationPublicFields $Fields $secrets
+        foreach ($key in $safe.Keys) { $data[$key] = $safe[$key] }
+        if ($Event -in @('warn','fail','crash')) { $data.level = $Event.ToUpperInvariant() }
         $leaf = '{0:D5}-{1}.json' -f $Operation.Next, $Event
-        $Operation.Next++
         $source = Join-Path $Operation.Dir ([guid]::NewGuid().ToString('N') + '.tmp')
-        [IO.File]::WriteAllText($source, $text, [Text.UTF8Encoding]::new($false))
-        [IO.File]::Move($source, (Join-Path $Operation.Dir $leaf))
-    } catch { Write-Warning ("Не удалось записать событие {0} в {1}. Проверьте право записи и свободное место в этой папке. {2}" -f $Event, $Operation.Dir, $_.Exception.GetBaseException().Message) }
+        try {
+            [IO.File]::WriteAllText($source, (ConvertTo-Json $data -Depth 6 -Compress), [Text.UTF8Encoding]::new($false))
+            [IO.File]::Move($source, (Join-Path $Operation.Dir $leaf))
+            $Operation.Next++
+        } finally { if ([IO.File]::Exists($source)) { [IO.File]::Delete($source) } }
+    } catch { Write-Warning ("Не удалось записать событие {0} в {1}. Проверьте право записи и свободное место в этой папке." -f $Event, $Operation.Dir) }
 }
 
 function Start-GateOperation {
-    param([hashtable]$Settings, [string]$ConfigPath, [string]$Name)
-    if (-not $Settings['PublishOperations'] -or -not $Settings['RunFilesRepo']) { return }
+    param([hashtable]$Settings, [string]$ConfigPath, [string]$Name, [string]$ParentOperationId = '', [switch]$LocalOnly)
+    if (-not (Test-OperationEnabled $Settings)) { return }
     try {
+        if ($Name -notmatch '^[a-z][a-z0-9_-]{0,64}$') { $Name = 'gate' }
+        if (-not (Get-Command Get-PublishSecrets -CommandType Function -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'operation-report.ps1') }
         $id = (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N')
         $dir = Join-Path (Get-OperationRoot $Settings) $id
         $null = [IO.Directory]::CreateDirectory($dir)
-        $op = [pscustomobject]@{ Dir = $dir; Name = $Name; Next = 0; LastTitle = ''; FinalStatus = '' }
+        $names = @(foreach ($setting in 'Extensions','CheckOnly','DeployExtensions') {
+            foreach ($value in @($Settings[$setting])) { if ($value -is [string] -and $value) { $value } }
+        })
+        $op = [pscustomobject]@{ Dir = $dir; Name = $Name; Next = 0; LastTitle = ''; FinalStatus = ''; Secrets = (Get-PublishSecrets $Settings ''); TelemetryExtensionNames=$names }
+        [IO.File]::WriteAllText((Join-Path $dir 'route.txt'), (Get-OperationRoute $Settings))
         [IO.File]::WriteAllText((Join-Path $dir 'pid.txt'), ('{0}|{1:o}' -f $PID, (Get-Process -Id $PID).StartTime))
-        Write-OperationEvent $op 'start'
-        Start-OperationSender $Settings $ConfigPath
+        Write-OperationEvent $op 'start' @{parentOperationId=$ParentOperationId}
+        if (-not $LocalOnly) { Start-OperationSender $Settings $ConfigPath }
         return $op
-    } catch { Write-Warning ("Не удалось открыть локальный журнал операции {0}. Проверьте путь DeployDir в {1} и права на создание папок. {2}" -f $Name, $ConfigPath, $_.Exception.GetBaseException().Message) }
-}
-
-function Send-OperationBatch {
-    # Файлы событий неизменяемы. Подтверждаем доставку только после перемещения ссылки Git.
-    param($Gh, [string]$Branch, $Batch)
-    for ($attempt = 1; $attempt -le 3; $attempt++) {
-        $head = Get-GhHead -Gh $Gh -Branch $Branch
-        if ($head.Empty) { throw 'В репозитории журнала ещё нет коммитов. Создайте начальный коммит в основной ветке и повторите отправку.' }
-        $commit = New-GhCommit -Gh $Gh -Parent $head.Sha -Changes @($Batch | ForEach-Object { $_.Change }) -Message 'Журнал заводских операций'
-        try {
-            if ($head.Sha) { Set-GhBranch -Gh $Gh -Branch $Branch -Sha $commit }
-            else { Set-GhBranch -Gh $Gh -Branch $Branch -Sha $commit -Create }
-            break
-        } catch { if ($attempt -eq 3) { throw } }
-    }
-    foreach ($entry in $Batch) { [IO.File]::Move($entry.File, $entry.File + '.sent') }
+    } catch { Write-Warning ("Не удалось открыть локальный журнал операции {0}. Проверьте путь DeployDir в {1} и права на создание папок." -f $Name, $ConfigPath) }
 }
 
 # ** Хлебников С.Ю. 20261124 Для старого выпуска тоже читаем результат действий из его собственного каталога.
 function Get-OperationActionDetail {
-    param($Record, [string]$Directory, [string[]]$Secrets = @())
+    param($Record, [string]$Directory)
     $detail = [ordered]@{ run = [IO.Path]::GetFileName($Directory); outcome = $Record.outcome; report = 'missing' }
     $result = Join-Path $Directory 'actions\result.txt'
-    $reason = ''
     if ([IO.File]::Exists($result)) {
         $detail.report = 'present'
         $rows = foreach ($line in [IO.File]::ReadLines($result, [Text.Encoding]::UTF8)) {
-            if ($line -cmatch '^user=(.{1,150})$') { $detail.user = $Matches[1] }
-            elseif ($line -cmatch '^error=(.+)$') { $reason = $Matches[1] }
-            elseif ($line -cmatch '^action=([\p{L}0-9_-]{1,150})\|(done|already|notrun|failed)(?:\|(.*))?$') {
-                $id = $Matches[1]; $state = $Matches[2]; $message = $Matches[3]
+            if ($line -cmatch '^action=([\p{L}0-9_-]{1,150})\|(done|already|notrun|failed)(?:\|(.*))?$') {
+                $id = $Matches[1]; $state = $Matches[2]
                 if ($Record.actions.ids -ccontains $id) {
-                    [ordered]@{ id = $id; status = $state }
-                    if ($state -eq 'failed' -and $message) { $reason = $message }
+                    [ordered]@{ status = $state }
                 }
             }
         }
         $detail.actions = @($rows | Where-Object { $_ })
-    }
-    if (-not $reason -and $Record.outcome -eq 'actionsFailed' -and $Record.PSObject.Properties['light']) {
-        $failure = $Record.light | Where-Object { $_.name -eq 'Действия после обновления' -and $_.status -eq 'FAIL' } | Select-Object -First 1
-        if ($failure -and $failure.PSObject.Properties['text']) { $reason = [string]$failure.text }
-    }
-    if ($reason) {
-        $detail.reason = Get-ActionErrorSummary $reason $Secrets
     }
     return $detail
 }
@@ -99,9 +191,12 @@ function Get-OperationActionDetail {
 
 function Get-OperationHistory {
     # Формируется и для выпуска, который прошёл на предыдущей версии гейта.
-    param([string]$Spool, [string[]]$Secrets = @())
+    param([string]$Spool,[string]$Route,[bool]$LegacyRoute)
     $root = Split-Path -Parent $Spool
     foreach ($dir in @(Get-ChildItem -LiteralPath $root -Directory | Where-Object Name -match '^\d{8}-\d{6}$')) {
+        $routing = Join-Path $dir.FullName 'operation-route.txt'
+        if ([IO.File]::Exists($routing)) { if ([IO.File]::ReadAllText($routing) -cne $Route) { continue } }
+        elseif (-not $LegacyRoute) { continue }
         $source = Join-Path $dir.FullName 'deploy.json'
         $out = Join-Path $Spool ('history-' + $dir.Name)
         $file = Join-Path $out '00000-release.json'
@@ -127,24 +222,28 @@ function Get-OperationHistory {
                 # ** Хлебников С.Ю. 20261124 В т.ч. для выпуска, уже отправленного прежней версией.
                 if ($needDetail -and $record.PSObject.Properties['actions'] -and $record.actions -and $record.actions.PSObject.Properties['ids']) {
                     $null = [IO.Directory]::CreateDirectory($out)
-                    $detail = Get-OperationActionDetail $record $dir.FullName $Secrets
-                    Write-OperationEvent ([pscustomobject]@{Dir=$out;Name='deploy';Next=1}) 'result' $detail
+                    Set-OperationRouteFile (Join-Path $out 'route.txt') $Route
+                    $detail = Get-OperationActionDetail $record $dir.FullName
+                    $detail.operation = 'deploy'
+                    $detail.event = 'result'
+                    Save-GateReportJson $detailFile $detail
                 }
                 if ($haveRelease) { continue }
                 # ** Хлебников С.Ю. 20261124 конец
-                $content = [ordered]@{ operation='deploy'; event='release'; run=$dir.Name; outcome=$record.outcome; mode=$record.mode; time=$record.time; base=$record.base }
+                $content = [ordered]@{ operation='deploy'; event='release'; run=$dir.Name; outcome=$record.outcome; mode=$record.mode; time=$record.time }
                 if ($record.PSObject.Properties['gate'] -and $record.gate) {
-                    $content.gate = $record.gate | Select-Object run,verdict,kitSource
+                    $content.gate = $record.gate | Select-Object run,verdict
                 }
                 foreach ($key in 'preparedRun','rollbackOf','riskAccepted') {
                     if ($record.PSObject.Properties[$key]) { $content[$key] = $record.$key }
                 }
-                if ($record.PSObject.Properties['light']) { $content.checks = @($record.light | Select-Object name,status) }
+                if ($record.PSObject.Properties['light']) { $content.checks = @($record.light | Select-Object status) }
                 foreach ($key in 'extensions','processings') {
-                    if ($record.PSObject.Properties[$key]) { $content[$key] = @($record.$key | Select-Object name,oldVersion,newVersion,status) }
+                    if ($record.PSObject.Properties[$key]) { $content[$key] = @($record.$key | Select-Object oldVersion,newVersion,status) }
                 }
             }
             $null = [IO.Directory]::CreateDirectory($out)
+            Set-OperationRouteFile (Join-Path $out 'route.txt') $Route
             $temporary = Join-Path $out ([guid]::NewGuid().ToString('N') + '.tmp')
             [IO.File]::WriteAllText($temporary, (ConvertTo-Json $content -Depth 5), [Text.UTF8Encoding]::new($false))
             [IO.File]::Move($temporary, $file)
@@ -152,62 +251,478 @@ function Get-OperationHistory {
     }
 }
 
+function Get-OperationSnapshot {
+    param($Directory)
+    $checkpoint = Join-Path $Directory.FullName 'status.checkpoint'
+    if ([IO.File]::Exists($checkpoint)) {
+        try {
+            $saved = [IO.File]::ReadAllText($checkpoint) | ConvertFrom-Json -ErrorAction Stop
+            # ConvertFrom-Json может разобрать структуру даже с испорченной строкой времени.
+            # Все три значения нужны при следующем heartbeat, завершении и выборе live-зеркала.
+            foreach ($field in 'startedAt','heartbeatAt','lastEventAt') {
+                if (-not $saved.$field) { throw 'Отсутствует время в снимке.' }
+                $null = [DateTimeOffset]$saved.$field
+            }
+            if ($saved.operationId -eq $Directory.Name -and [long]$saved.lastSeq -ge 0) {
+                $state = @{}
+                foreach ($p in $saved.PSObject.Properties) { $state[$p.Name] = $p.Value }
+                return $state
+            }
+        } catch { } # Курсор восстанавливается из неизменяемых .sent.
+    }
+    return @{ schemaVersion=1; operationId=$Directory.Name; lastSeq=-1; operation='gate'; status='running'
+        startedAt=$Directory.CreationTimeUtc.ToString('o'); heartbeatAt=$null; elapsedSeconds=0; tail=@(); wait=$null }
+}
+
+function Update-OperationSnapshot {
+    param([hashtable]$State, $Record)
+    if ($Record.seq -le $State.lastSeq) { return }
+    $State.lastSeq = $Record.seq
+    $State.operation = $Record.operation
+    $State.lastEvent = $Record.event
+    $State.lastEventAt = $Record.time
+    if ($Record.event -eq 'start') { $State.startedAt = $Record.time }
+    if ($Record['status'] -eq 'planned') {
+        foreach ($key in 'step','total','done','unitsTotal','title','stepEtaSeconds','etaSeconds','etaUnknown') { $State.Remove($key) }
+    }
+    if (($Record.Contains('title') -and $Record.title -ne $State['title']) -or ($Record.Contains('step') -and $Record.step -ne $State['step'])) {
+        foreach ($key in 'step','done','unitsTotal','stepEtaSeconds','etaSeconds','etaUnknown') { $State.Remove($key) }
+    }
+    foreach ($key in 'parentOperationId','run','title','step','total','steps','done','unitsTotal','artifacts','pendingArtifacts') {
+        if ($Record.Contains($key)) { $State[$key] = $Record[$key] }
+    }
+    # У очередного замера на том же шаге оценка может исчезнуть, например при
+    # превышении обычного времени. Служебные события между замерами её не меняют.
+    $sample = $Record.event -eq 'step' -and $Record['status'] -in @('running','OK','WARN','FAIL','SKIP')
+    foreach ($key in 'stepEtaSeconds','etaSeconds','etaUnknown') {
+        if ($Record.event -ne 'finish' -and $Record.Contains($key)) { $State[$key] = $Record[$key] }
+        elseif ($sample -or $Record.event -eq 'finish') { $State.Remove($key) }
+    }
+    if ($Record['status'] -eq 'waitingForOperator') {
+        $State.status = 'waitingForOperator'
+        $State.wait = @{waitId=$Record['waitId']; questionKind=$Record['questionKind']; question=$Record['question']; options=$Record['options']; since=$Record.time}
+    } elseif ($Record['status'] -eq 'resumed') {
+        $State.status = 'running'
+        $labels = @()
+        if ($State.wait -and $State.wait.waitId -eq $Record['waitId'] -and $State.wait.options) {
+            $labels = @(foreach ($index in $Record['selected']) { if ($index -lt $State.wait.options.Count) { $State.wait.options[$index] } })
+        }
+        $State.lastClosedWait = @{ waitId=$Record['waitId']; answer=$Record['answer']; selected=$Record['selected']; labels=$labels; time=$Record.time }
+        $State.wait = $null
+    }
+    if ($Record.event -eq 'crash' -and $State.wait) {
+        $State.lastClosedWait = @{ waitId=$State.wait.waitId; answer='interrupted'; labels=@(); time=$Record.time }
+        $State.wait = $null
+    }
+    if ($Record.event -eq 'finish') {
+        if ($State.wait) { $State.lastClosedWait = @{ waitId=$State.wait.waitId; answer='closed'; labels=@(); time=$Record.time } }
+        $State.outcome = $Record['status']
+        $State.status = switch ($Record['status']) {
+            { $_ -in @('warning','crashed','failed','cancelled','interrupted') } { $_; break }
+            { $_ -in @('blocked','partial','pending','difference') } { 'warning'; break }
+            'updated' {
+                # update.ps1 возвращает 10, чтобы ci.exe перезапустил обновлённый гейт.
+                if (-not $Record['exitCode'] -or ($Record.operation -eq 'update-gate' -and $Record['exitCode'] -eq 10)) { 'completed' }
+                else { 'failed' }
+                break
+            }
+            default { if ($Record['exitCode']) { 'failed' } else { 'completed' } }
+        }
+        $State.wait = $null
+        if ($Record.Contains('exitCode')) { $State.exitCode = $Record.exitCode }
+    }
+    $label = @($Record.time, $Record.event, $Record['status'], $Record['title'], $Record['message'], $Record['question'], $Record['answer'] | Where-Object { $_ }) -join '  '
+    $State.tail = @( (@($State.tail) + $label) | Select-Object -Last 20 )
+}
+
+function Format-OperationSnapshot {
+    param([hashtable]$State)
+    $lines = @(
+        "# $($State.operation)"
+        "Операция: $($State.operationId)"
+        "Состояние: $($State.status)"
+        "Начало: $($State.startedAt)"
+        "Последняя проверка процесса: $($State.heartbeatAt) (прошло $($State.elapsedSeconds) с)"
+        if ($State['title'] -or $State.Contains('step')) { "Шаг $($State['step'])/$($State['total']): $($State['title'])" }
+        if ($State.Contains('done')) { "Внутри шага: $($State.done)/$($State['unitsTotal'])" }
+        if ($State.Contains('etaSeconds')) { "Оценка до конца операции: $($State.etaSeconds) с (этапов без оценки: $($State['etaUnknown']))" }
+        if ($State.Contains('stepEtaSeconds')) { "Оценка до конца шага: $($State.stepEtaSeconds) с" }
+        if ($State.wait) {
+            "Вопрос: $($State.wait.question)"
+            $index = 0
+            foreach ($option in @($State.wait.options)) { "$index. $option"; $index++ }
+        }
+        if ($State['lastClosedWait']) {
+            $selection = ''
+            $chosen = $State.lastClosedWait.labels
+            if ($chosen) { $selection = ' — ' + ($chosen -join ', ') }
+            "Последний ответ: $($State.lastClosedWait.answer)$selection"
+        }
+        if ($State.Contains('outcome')) { "Итог: $($State.outcome)" }
+        foreach ($artifact in @($State['pendingArtifacts'])) { if ($artifact) { "Ожидается публикация: $artifact" } }
+        foreach ($artifact in @($State['artifacts'])) { if ($artifact) { "Артефакт: [$artifact](../../$artifact)" } }
+        ''
+        $State.tail
+    )
+    return ($lines -join "  `n") + "`n"
+}
+
+function Get-OperationWireRecord {
+    # Старые очереди читаются после обновления. В них встречаются свободные title,
+    # summary, reason, имена баз, пользователь и реквизиты соединения.
+    param($File, $Directory, $Secrets)
+    $json = [IO.File]::ReadAllText($File.FullName)
+    $fields = @{}
+    try {
+        $row = $json | ConvertFrom-Json -ErrorAction Stop
+        foreach ($p in $row.PSObject.Properties) { $fields[$p.Name] = $p.Value }
+    } catch {
+        # Повреждённая старая запись не должна останавливать остальные операции.
+        $fields = @{ status='unreadable' }
+    }
+    $name = [string]$fields['operation']
+    if ($name -notmatch '^[a-z][a-z0-9_-]{0,64}$') { $name = 'gate' }
+    $time = $File.LastWriteTimeUtc
+    if ($fields['time']) {
+        try { $time = ([DateTimeOffset]$fields.time).UtcDateTime } catch {}
+    }
+    $prefix, $kind = ($File.Name -replace '\.json(?:\.sent)?$','') -split '-',2
+    $record = [ordered]@{schemaVersion=1; operationId=$Directory.Name; seq=[long]$prefix; operation=$name; event=$kind; time=$time.ToString('o')}
+    if (-not $fields['schemaVersion']) {
+        foreach ($key in 'title','question','options','message','steps') { $fields.Remove($key) }
+    }
+    $safe = Get-OperationPublicFields $fields $Secrets
+    foreach ($key in $safe.Keys) { $record[$key] = $safe[$key] }
+    if ($Directory.Name.StartsWith('history-')) {
+        # В выпусках прежних версий поля были шире: восстанавливаем только типизированные результаты.
+        foreach ($key in 'mode','riskAccepted','preparedRun','rollbackOf') {
+            if ($fields.ContainsKey($key) -and "$($fields[$key])" -match '^[a-z0-9_-]{1,48}$') { $record[$key] = $fields[$key] }
+        }
+        if ($fields['gate']) {
+            $gate = @{}
+            foreach ($p in $fields.gate.PSObject.Properties) {
+                if ($p.Name -eq 'run' -and $p.Value -match '^\d{8}-\d{6}$') { $gate.run = $p.Value }
+                if ($p.Name -eq 'verdict' -and $p.Value -in @('RED','YELLOW','GREEN','WARN','FAIL','OK')) { $gate.verdict = $p.Value }
+            }
+            $record.gate = $gate
+        }
+        foreach ($key in 'extensions','processings','actions','checks') {
+            if ($fields.ContainsKey($key)) {
+                $record[$key] = @(foreach ($item in $fields[$key]) {
+                    $part = @{}
+                    foreach ($p in $item.PSObject.Properties) {
+                        if ($p.Name -in @('oldVersion','newVersion') -and $p.Value -match '^\d[0-9.]{0,47}$') { $part[$p.Name] = $p.Value }
+                        if ($p.Name -eq 'status' -and $p.Value -match '^[a-z][a-z_-]{0,31}$') { $part.status = $p.Value }
+                    }
+                    $part
+                })
+            }
+        }
+        if ($fields['report'] -in @('present','missing')) { $record.report = $fields.report }
+    }
+    return $record
+}
+
+function New-OperationChange {
+    param([string]$Path, [string]$Text)
+    return [pscustomobject]@{Path=$Path; Bytes=[Text.UTF8Encoding]::new($false).GetBytes($Text)}
+}
+
+function Get-OperationMirrorTime {
+    param([string]$Spool, [string]$Run, [string]$Route, [bool]$LegacyRoute, $Secrets, [ref]$CheckHead)
+    $path = Join-Path $Spool ('mirror-' + $Run + '.txt')
+    if (-not [IO.File]::Exists($path)) { return [DateTimeOffset]::MinValue }
+    $stamp = [IO.File]::ReadAllText($path)
+    $time = [DateTimeOffset]::MinValue
+    if ([DateTimeOffset]::TryParseExact($stamp,'o',[Globalization.CultureInfo]::InvariantCulture,
+            [Globalization.DateTimeStyles]::None,[ref]$time)) { return $time }
+    # После обрыва более поздний run-resume может быть уже закрыт. Учитываем и
+    # завершённые каталоги, чтобы старый прогон не затёр его опубликованный live.
+    $latest = $null
+    foreach ($dir in @(Get-ChildItem -LiteralPath $Spool -Directory | Where-Object Name -match '^\d{8}-\d{6}-[0-9a-f]{32}$')) {
+        $routing = Join-Path $dir.FullName 'route.txt'
+        if ([IO.File]::Exists($routing)) { if ([IO.File]::ReadAllText($routing) -cne $Route) { continue } }
+        elseif (-not $LegacyRoute) { continue }
+        $start = Join-Path $dir.FullName '00000-start.json.sent'
+        if (-not [IO.File]::Exists($start)) { continue }
+        $initial = Get-OperationWireRecord (Get-Item -LiteralPath $start) $dir $Secrets
+        if ($initial.operation -notin @('run','run-resume')) { continue }
+        $started = [DateTimeOffset]$initial.time
+        if ($latest -and $started -le $latest) { continue }
+        foreach ($file in @(Get-ChildItem -LiteralPath $dir.FullName -File -Filter '*.json.sent' | Where-Object Name -match '^\d{5,}-[a-z]+\.json\.sent$')) {
+            $record = Get-OperationWireRecord $file $dir $Secrets
+            if ($record['run'] -eq $Run) { $latest = $started; break }
+        }
+    }
+    if ($null -eq $latest) {
+        # Локальный архив может быть очищен. Прежде чем записать первое зеркало,
+        # отправитель сверит фактического владельца в голове ветки.
+        $CheckHead.Value = $true
+        return [DateTimeOffset]::MinValue
+    }
+    return $latest
+}
+
+function Read-OperationQueue {
+    # Один обход, максимум 100 записей на коммит. Курсор и текущее состояние
+    # подтверждаются на диске лишь после обновления ссылки ветки.
+    param([string]$Spool, [string]$Route, $Secrets, [bool]$WithHistory, [bool]$LegacyRoute = $false, [bool]$MirrorRuns = $true)
+    $changes = @{}
+    $files = New-Object System.Collections.Generic.List[object]
+    $checkpoints = @{}
+    $mirrors = @{}
+    $ownerTimes = @{}
+    $checkMirrorHead = @{}
+    $active = $false
+    $now = [DateTimeOffset]::UtcNow
+    $dirs = @(Get-ChildItem -LiteralPath $Spool -Directory | Where-Object {
+        if ($_.Name -notmatch '^(?:\d{8}-\d{6}-[0-9a-f]{32}|history-\d{8}-\d{6})$') { return $false }
+        if ($_.Name.StartsWith('history-') -and -not $WithHistory) { return $false }
+        if ([IO.File]::Exists((Join-Path $_.FullName 'finished.sent'))) { return $false }
+        $routing = Join-Path $_.FullName 'route.txt'
+        if ([IO.File]::Exists($routing)) {
+            try { return [IO.File]::ReadAllText($routing) -ceq $Route } catch { return $false }
+        }
+        return $LegacyRoute
+    } | Sort-Object @{Expression={$_.Name.StartsWith('history-')}}, @{Expression={$_.Name}; Descending=$true})
+    $contenders = @($dirs | Where-Object { -not $_.Name.StartsWith('history-') })
+    $quota = [Math]::Max(1,[int][Math]::Floor(100.0 / [Math]::Max(1,$contenders.Count)))
+    foreach ($dir in $dirs) {
+        $before = $files.Count
+        $pendingChanges = @{}
+        try {
+            $history = $dir.Name.StartsWith('history-')
+            $state = $null
+            $alive = $false
+            if (-not $history) {
+                $state = Get-OperationSnapshot $dir
+                $finished = @(Get-ChildItem -LiteralPath $dir.FullName -Filter '*-finish.json*').Count -gt 0
+                if ($state.lastSeq -eq -1) {
+                    # Состояния прежних выпусков восстанавливаются из уже доставленных событий только при продолжении/обрыве.
+                    if ($finished -and -not @(Get-ChildItem $dir.FullName -Filter '*.json').Count) {
+                        [IO.File]::WriteAllText((Join-Path $dir.FullName 'finished.sent'), '')
+                        continue
+                    }
+                    foreach ($oldFile in @(Get-ChildItem -LiteralPath $dir.FullName -File -Filter '*.json.sent' | Where-Object Name -match '^\d{5,}-[a-z]+\.json\.sent$' | Sort-Object { [long]($_.Name.Split('-')[0]) })) {
+                        Update-OperationSnapshot $state (Get-OperationWireRecord $oldFile $dir $Secrets)
+                    }
+                }
+                if (-not $finished -and [IO.File]::Exists((Join-Path $dir.FullName 'pid.txt'))) {
+                    $alive = Test-RunAlive $dir.FullName
+                    if ($alive) { $active = $true }
+                    elseif (-not @(Get-ChildItem -LiteralPath $dir.FullName -Filter '*-finish.json*').Count) {
+                        $start = Get-ChildItem -LiteralPath $dir.FullName -Filter '*-start.json*' | Select-Object -First 1
+                        if ($start) {
+                            $last = Get-ChildItem -LiteralPath $dir.FullName -File | Where-Object Name -match '^\d{5,}-[a-z]+\.json(?:\.sent)?$' |
+                                Sort-Object { [long]($_.Name.Split('-')[0]) } -Descending | Select-Object -First 1
+                            $initial = Get-OperationWireRecord $start $dir $Secrets
+                            $op = [pscustomobject]@{Dir=$dir.FullName; Name=$initial.operation; Next=1+[long]($last.Name.Split('-')[0])}
+                            if ($last.Name -notmatch '-crash\.json') { Write-OperationEvent $op 'crash' @{status='interrupted'} }
+                            Write-OperationEvent $op 'finish' @{status='interrupted'}
+                        }
+                    }
+                }
+            }
+            foreach ($file in @(Get-ChildItem -LiteralPath $dir.FullName -File -Filter '*.json' | Where-Object Name -match '^\d{5,}-(start|step|log|warn|fail|crash|result|finish|release)\.json$' | Sort-Object { [long]($_.Name.Split('-')[0]) })) {
+                $record = Get-OperationWireRecord $file $dir $Secrets
+                $value = ConvertTo-Json -InputObject $record -Depth 6 -Compress
+                foreach ($secret in $Secrets) {
+                    if (Test-GateReportSecretValue $value $secret) {
+                        $record = [ordered]@{schemaVersion=1; operationId=$dir.Name; seq=$record.seq; operation='gate'; event=$record.event; time=$record.time; redacted=$true}
+                        $value = ConvertTo-Json $record -Compress
+                        break
+                    }
+                }
+                $path = 'operations/' + $dir.Name + '/' + $file.Name
+                $pendingChanges[$path] = New-OperationChange $path $value
+                $files.Add($file.FullName)
+                if ($state) { Update-OperationSnapshot $state $record }
+                if ($files.Count -ge 100 -or (-not $history -and ($files.Count - $before) -ge $quota)) { break }
+            }
+            if ($state -and $state.lastSeq -ge 0 -and ($files.Count -gt $before -or ($alive -and
+                    ($null -eq $state.heartbeatAt -or ($now - [DateTimeOffset]$state.heartbeatAt).TotalSeconds -ge 60)))) {
+                $observed = $now
+                if ($state.lastEvent -eq 'finish') { $observed = [DateTimeOffset]$state.lastEventAt }
+                $state.heartbeatAt = $observed.UtcDateTime.ToString('o')
+                $state.elapsedSeconds = [Math]::Max(0,[long]($observed - [DateTimeOffset]$state.startedAt).TotalSeconds)
+                $prefix = 'operations/' + $dir.Name + '/'
+                if (-not [IO.File]::Exists((Join-Path $dir.FullName 'status.checkpoint'))) {
+                    $day = ([DateTimeOffset]$state.startedAt).UtcDateTime.ToString('yyyy-MM-dd')
+                    $index = 'operations/by-date/' + $day + '/' + $dir.Name + '.json'
+                    $entry = @{schemaVersion=1; operationId=$dir.Name; operation=$state.operation; startedAt=$state.startedAt; statusPath=($prefix+'status.json')}
+                    $pendingChanges[$index] = New-OperationChange $index (ConvertTo-Json $entry -Compress)
+                }
+                $human = Format-OperationSnapshot $state
+                $pendingChanges[$prefix+'status.json'] = New-OperationChange ($prefix+'status.json') (ConvertTo-Json $state -Depth 6 -Compress)
+                $pendingChanges[$prefix+'status.md'] = New-OperationChange ($prefix+'status.md') $human
+                if ($MirrorRuns -and $state.operation -in @('run','run-resume') -and $state['run']) {
+                    $live = 'live/' + $state.run + '.txt'
+                    if (-not $mirrors.ContainsKey($live) -or [DateTimeOffset]$state.startedAt -gt [DateTimeOffset]$mirrors[$live]) {
+                        if (-not $ownerTimes.ContainsKey($live)) {
+                            $checkHead = $false
+                            try { $ownerTimes[$live] = Get-OperationMirrorTime $Spool $state.run $Route $LegacyRoute $Secrets ([ref]$checkHead) }
+                            catch { $ownerTimes[$live] = $null }
+                            if ($checkHead) { $checkMirrorHead[$live] = $true }
+                        }
+                        $ownerTime = $ownerTimes[$live]
+                        # Если владельца не удалось доказать, доставляем статус операции без подмены live.
+                        if ($null -ne $ownerTime) {
+                            if ([DateTimeOffset]$state.startedAt -ge $ownerTime) {
+                                $pendingChanges[$live] = New-OperationChange $live ($human.Replace('(../../','(../'))
+                                $mirrors[$live] = $state.startedAt
+                            } else { $mirrors[$live] = $ownerTime }
+                        }
+                    }
+                }
+                $checkpoints[$dir.FullName] = $state
+            }
+            foreach ($path in $pendingChanges.Keys) { $changes[$path] = $pendingChanges[$path] }
+        } catch {
+            # Пакет этой операции целиком остаётся на диске. Сеть используется только
+            # после обхода; отказ GitHub по-прежнему оставляет в очереди весь общий пакет.
+            $files.RemoveRange($before, $files.Count - $before)
+            Write-Warning ("Не удалось прочитать очередь операции {0}. Проверьте файлы и повторите publish.ps1 -Pending." -f $dir.Name)
+        }
+        if ($files.Count -ge 100) { break }
+    }
+    return [pscustomobject]@{ Changes=@($changes.Values); Files=$files.ToArray(); Checkpoints=$checkpoints; Mirrors=$mirrors; CheckMirrorHead=$checkMirrorHead; Spool=$Spool; Active=$active }
+}
+
+function Send-OperationBatch {
+    param($Gh, [string]$Branch, $Batch)
+    $head = Get-GhHead -Gh $Gh -Branch $Branch
+    if ($head.Empty) { throw 'В репозитории журнала ещё нет коммитов. Создайте начальный коммит в основной ветке и повторите отправку.' }
+    $skip = @{}
+    foreach ($live in $Batch.CheckMirrorHead.Keys) {
+        if (-not $head.Sha) { continue }
+        $current = Get-GhFileAtRevision $Gh $head.Sha $live
+        if (-not $current) { continue }
+        $body = [Text.Encoding]::UTF8.GetString((Get-GhBlob $Gh $current))
+        $remote = $null
+        if ($body -match '(?m)^Операция: (\d{8}-\d{6}-[0-9a-f]{32})\s*$') {
+            $snapshot = Get-GhFileAtRevision $Gh $head.Sha ('operations/' + $Matches[1] + '/status.json')
+            if ($snapshot) {
+                $json = [Text.Encoding]::UTF8.GetString((Get-GhBlob $Gh $snapshot))
+                try { $remote = [DateTimeOffset](($json | ConvertFrom-Json -ErrorAction Stop).startedAt) } catch { }
+            }
+        }
+        if (-not $remote -or $remote -gt [DateTimeOffset]$Batch.Mirrors[$live]) {
+            $skip[$live] = $true
+            if ($remote) { $Batch.Mirrors[$live] = $remote } else { $Batch.Mirrors.Remove($live) }
+        }
+    }
+    $commit = New-GhCommit -Gh $Gh -Parent $head.Sha -Changes @($Batch.Changes | Where-Object { -not $skip.ContainsKey($_.Path) }) -Message 'Журнал заводских операций'
+    if ($head.Sha) { Set-GhBranch -Gh $Gh -Branch $Branch -Sha $commit }
+    else { Set-GhBranch -Gh $Gh -Branch $Branch -Sha $commit -Create }
+    foreach ($live in $Batch.Mirrors.Keys) {
+        $file = Join-Path $Batch.Spool ('mirror-' + [IO.Path]::GetFileNameWithoutExtension($live) + '.txt')
+        $stamp = ([DateTimeOffset]$Batch.Mirrors[$live]).UtcDateTime.ToString('o')
+        $temp = $file + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+        try {
+            [IO.File]::WriteAllText($temp,$stamp)
+            if ([IO.File]::Exists($file)) { [IO.File]::Replace($temp,$file,[System.Management.Automation.Language.NullString]::Value) }
+            else { [IO.File]::Move($temp,$file) }
+        } finally { if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) } }
+    }
+    foreach ($directory in $Batch.Checkpoints.Keys) {
+        Save-GateReportJson (Join-Path $directory 'status.checkpoint') $Batch.Checkpoints[$directory]
+    }
+    foreach ($file in $Batch.Files) { [IO.File]::Move($file, $file + '.sent') }
+    foreach ($directory in $Batch.Checkpoints.Keys) {
+        if ($Batch.Checkpoints[$directory].lastEvent -eq 'finish') {
+            [IO.File]::WriteAllText((Join-Path $directory 'finished.sent'), '')
+        }
+    }
+}
+
+function Test-OperationQueueActive {
+    param([string]$SpoolPath,[string]$Route)
+    $running = @(Get-ChildItem -LiteralPath $SpoolPath -Directory | Where-Object {
+        $target = Join-Path $_.FullName 'route.txt'
+        [IO.File]::Exists($target) -and [IO.File]::ReadAllText($target) -ceq $Route -and
+            -not @(Get-ChildItem -LiteralPath $_.FullName -Filter '*-finish.json*').Count -and (Test-RunAlive $_.FullName)
+    } | Select-Object -First 1)
+    return $running.Count -gt 0
+}
+
 function Watch-GateOperations {
     param([hashtable]$Settings)
     $repo = [string]$Settings['RunFilesRepo']
     $branch = [string](Get-PublishSetting $Settings 'RunFilesBranch' 'gate-runs')
-    if (-not $Settings['PublishOperations'] -or -not $repo -or -not $branch -or $branch -in @('main','master','prod')) { return }
+    if (-not (Test-OperationEnabled $Settings) -or -not $branch -or $branch -in @('main','master','prod')) { return }
     $spoolPath = Get-OperationRoot $Settings
     $null = [IO.Directory]::CreateDirectory($spoolPath)
-    try { $lock = [IO.File]::Open((Join-Path $spoolPath 'sender.lock'), 'OpenOrCreate', 'ReadWrite', 'None') } catch [IO.IOException] { return }
-    try {
-        $token = Get-PublishToken ([string]$Settings['GitHubTokenPassFile'])
-        $gh = New-GhContext -Repo $repo -Token $token
-        if (-not $gh.FakeDir) {
-            $info = (Invoke-GhApi -Gh $gh -Method GET -Path ('/repos/' + $repo)).Text | ConvertFrom-Json
-            if (-not $info.private -or $info.default_branch -eq $branch) { throw 'Журналу нужна отдельная ветка закрытого репозитория. Проверьте RunFilesRepo и укажите в RunFilesBranch ветку, отличную от основной.' }
-        }
-        $secretPatterns = New-Object System.Collections.Generic.List[string]
-        foreach ($secret in (Get-PublishSecrets -Settings $Settings -Token $token)) {
-            $plain = [string]$secret.Value
-            $secretPatterns.Add($plain)
-            $quoted = ConvertTo-Json -InputObject $plain -Compress
-            $encoded = $quoted.Substring(1, $quoted.Length - 2)
-            if ($encoded -cne $plain) { $secretPatterns.Add($encoded) }
-        }
-        do {
-            Get-OperationHistory $spoolPath $secretPatterns.ToArray()
-            $active = $false
-            $batch = New-Object System.Collections.Generic.List[object]
-            foreach ($dir in @(Get-ChildItem -LiteralPath $spoolPath -Directory | Where-Object Name -match '^(?:\d{8}-\d{6}-[0-9a-f]{32}|history-\d{8}-\d{6})$')) {
-                if (-not $dir.Name.StartsWith('history-') -and -not @(Get-ChildItem -LiteralPath $dir.FullName -Filter '*-finish.json*').Count) {
-                    if (Test-RunAlive $dir.FullName) { $active = $true }
-                    elseif ([IO.File]::Exists((Join-Path $dir.FullName 'pid.txt'))) {
-                        $start = Get-ChildItem -LiteralPath $dir.FullName -Filter '*-start.json*' | Select-Object -First 1
-                        if ($start) {
-                            $name = ((Read-TextFile $start.FullName) | ConvertFrom-Json).operation
-                            Write-OperationEvent ([pscustomobject]@{Dir=$dir.FullName;Name=$name;Next=99999}) 'finish' @{status='interrupted'}
+    $route = Get-OperationRoute $Settings
+    $legacyRoute = $false
+    if ($Settings['PublishOperations']) { $legacyRoute = Test-OperationLegacyRoute $spoolPath $route }
+    $stem = Get-OperationSenderStem $route
+    $lockPath = Join-Path $spoolPath ($stem + '.lock')
+    # Если предыдущий отправитель уже завершает пустой обход, он проверит wake
+    # после освобождения блокировки. Это исключает потерю запуска на границе двух процессов.
+    $wake = Join-Path $spoolPath ($stem + '.wake')
+    $signal = [IO.File]::Open($wake,'OpenOrCreate','Write','ReadWrite,Delete')
+    $signal.Dispose()
+    do {
+        try { $lock = [IO.File]::Open($lockPath, 'OpenOrCreate','ReadWrite','None') } catch [IO.IOException] { return }
+        try {
+            $gh = $null
+            $delay = 2
+            $failures = 0
+            $historyDue = [DateTime]::MinValue
+            do {
+                try {
+                    [IO.File]::Delete($wake)
+                    if (-not $gh) {
+                        try { $token = Get-PublishToken ([string]$Settings['GitHubTokenPassFile']) }
+                        catch {
+                            if (-not (Test-OperationQueueActive $spoolPath $route)) {
+                                Write-Warning 'Не удалось прочитать токен отправки. Очередь сохранена. После настройки токена запустите publish.ps1 -Pending.'
+                                break
+                            }
+                            throw
                         }
-                    }
-                }
-                foreach ($file in @(Get-ChildItem -LiteralPath $dir.FullName -File -Filter '*.json' | Where-Object Name -match '^\d{5}-(start|step|result|finish|release)\.json$' | Sort-Object Name)) {
-                    $value = Read-TextFile $file.FullName
-                    foreach ($pattern in $secretPatterns) {
-                        if ($value.Contains($pattern)) {
-                            $value = '{"event":"redacted"}'
-                            break
+                        $context = New-GhContext -Repo $repo -Token $token
+                        if (-not $context.FakeDir) {
+                            $info = (Invoke-GhApi -Gh $context -Method GET -Path ('/repos/' + $repo)).Text | ConvertFrom-Json
+                            if (-not $info.private -or $info.default_branch -eq $branch) { throw 'Для журнала нужна отдельная ветка закрытого репозитория.' }
                         }
+                        $secrets = Get-PublishSecrets -Settings $Settings -Token $token
+                        $gh = $context
                     }
-                    $change = [pscustomobject]@{Path=('operations/{0}/{1}' -f $dir.Name,$file.Name); Bytes=$Utf8NoBom.GetBytes($value)}
-                    $batch.Add([pscustomobject]@{File=$file.FullName;Change=$change})
-                    if ($batch.Count -ge 100) { break }
+                    $batch = Read-OperationQueue $spoolPath $route $secrets ([bool]$Settings['PublishOperations']) $legacyRoute ([bool]$Settings['RunProgressToGit'])
+                    if ($batch.Changes.Count) { Send-OperationBatch $gh $branch $batch }
+                    $failures = 0
+                    $delay = 2
+                    # deploy.json и итог подготовки появляются перед finish, иногда сразу после планового обхода.
+                    # Досылаем историю до выхода отправителя даже при коротком запуске.
+                    if ($Settings['PublishOperations'] -and ([DateTime]::UtcNow -ge $historyDue -or ($batch.Files -like '*-finish.json'))) {
+                        Get-OperationHistory $spoolPath $route $legacyRoute
+                        $historyDue = [DateTime]::UtcNow.AddSeconds(60)
+                        continue
+                    }
+                    if (-not $batch.Active -and -not $batch.Changes.Count) { break }
+                    if ($batch.Active -or $batch.Files.Count -ge 100) { Start-Sleep -Seconds 10 }
+                } catch {
+                    # Сеть, ограничение GitHub и конкурирующая запись ветки оставляют весь пакет в очереди.
+                    # Длительную паузу хранит только фоновый отправитель. После его остановки очередь подберёт -Pending.
+                    $failures++
+                    $gh = $null
+                    $pause = $delay
+                    $errorPart = $_.Exception
+                    while ($errorPart) {
+                        if ($errorPart.Data.Contains('RetryAfterSeconds')) { $pause = [Math]::Max($pause,[int]$errorPart.Data['RetryAfterSeconds']); break }
+                        $errorPart = $errorPart.InnerException
+                    }
+                    if ($failures -eq 1) { Write-Warning 'Отправка телеметрии отложена. События остаются на диске. Для досылки запустите publish.ps1 -Pending с профилем операции.' }
+                    if ($failures -ge 6) {
+                        # При живой операции продолжаем проверять связь даже после длительного отключения.
+                        if (-not (Test-OperationQueueActive $spoolPath $route)) { break }
+                    }
+                    Start-Sleep -Seconds $pause
+                    $delay = [Math]::Min(120,2*$delay)
                 }
-                if ($batch.Count -ge 100) { break }
-            }
-            if ($batch.Count) { Send-OperationBatch -Gh $gh -Branch $branch -Batch $batch.ToArray() }
-            if ($batch.Count -ge 100) { continue }
-            if ($active) { Start-Sleep -Seconds 10 }
-        } while ($active -or $batch.Count -gt 0)
-    } finally { $lock.Dispose() }
+            } while ($true)
+        } finally { $lock.Dispose() }
+    } while ([IO.File]::Exists($wake))
 }
 # ** Хлебников С.Ю. 20261124 конец

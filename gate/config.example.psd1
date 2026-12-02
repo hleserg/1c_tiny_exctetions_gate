@@ -198,7 +198,7 @@
     # RunFilesRepo = 'владелец/репозиторий'
     RunFilesBranch = 'gate-runs'
     # PublishOperations = $true  # ** Хлебников С.Ю. 20261124 Журнал операций в отдельной ветке закрытого RunFilesRepo.
-    # RunProgressToGit = $false  # промежуточный журнал live/<номер>.txt в той же ветке
+    # RunProgressToGit = $false  # ход операций в operations/<id>/status.json и ход прогона в live/<номер>.txt
     # Расширения и обработки через git (раздел 5.23): «Загрузить из git», «Выгрузить temp в git». Токен - тот же,
     # с правами Contents и Pull requests: чтение и запись.
     # ExtensionsRepo = 'владелец/репозиторий'

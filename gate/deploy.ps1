@@ -128,6 +128,7 @@ param(
     [string]$DeliveryId = '',
     # Папка канала интерфейса ci.exe: его задаёт сам ci.exe (или run.ps1 из ci.exe), руками не нужен.
     [string]$UiChannel = '',
+    [Parameter(DontShow)][string]$ParentOperationId = '',
     [Parameter(DontShow)]$OperationContext = $null # ** Хлебников С.Ю. 20261124 Локальный журнал этого запуска.
 )
 
@@ -154,6 +155,7 @@ $script:DeploySessionsReport = 'этот запуск не ставил'
 $script:DeployJobsReport = 'этот запуск не ставил'
 
 trap {
+    $deployFault = $_
     $deployError = $_.Exception.Message
     if (Get-Variable MaskValues -Scope Script -ErrorAction SilentlyContinue) { $deployError = Get-MaskedLine $deployError }
     $errorOutcome = 'failed'
@@ -174,7 +176,13 @@ trap {
             $fields.script = [IO.Path]::GetFileName($_.InvocationInfo.ScriptName)
             $fields.line = $_.InvocationInfo.ScriptLineNumber
         }
-        Write-OperationEvent $script:GateOperation 'result' $fields
+        if ($status -eq 'failed') {
+            if ([string]$deployFault.FullyQualifiedErrorId -eq $deployFault.Exception.Message) {
+                Write-OperationEvent $script:GateOperation 'fail' $fields
+            } else {
+                Write-OperationEvent $script:GateOperation 'crash' $fields
+            }
+        } else { Write-OperationEvent $script:GateOperation 'result' $fields }
         # ** Хлебников С.Ю. 20261124 конец
     }
     if ($null -ne $script:ProdLockState) {
@@ -232,6 +240,13 @@ function Set-DeployReportResult {
     param([string]$Outcome, [string]$Text = '', [switch]$Show)
     if ($Show) { Write-Host $Text }
     $script:DeployReportOutcome = $Outcome
+    if ($script:GateOperation) {
+        # Код возврата оставляем вызывающему. Ветви просмотра, отмены и частичного применения различаются в журнале.
+        Write-OperationEvent $script:GateOperation 'result' @{status=$Outcome}
+        if ($Outcome -eq 'cancelled') { $script:GateOperation.FinalStatus = 'cancelled' }
+        elseif ($Outcome -in @('partial','blocked','conflict','pending','moved','rolled-back')) { $script:GateOperation.FinalStatus = 'warning' }
+        elseif ($Outcome -in @('failed','nostart','noverdict')) { $script:GateOperation.FinalStatus = 'failed' }
+    }
     if ($null -eq $script:DeployReport) { return }
     if ($Text) { Add-GateOperationLine -Context $script:DeployReport -Text $Text }
     if (-not $script:DeployReportDeferred) { Complete-DeployReport $Outcome }
@@ -239,6 +254,9 @@ function Set-DeployReportResult {
 
 function Write-RunLog {
     param([string]$Text)
+    if ($script:GateOperation -and (Get-Command Write-UiTelemetryLog -CommandType Function -ErrorAction SilentlyContinue)) {
+        Write-UiTelemetryLog -Operation $script:GateOperation -Text $Text
+    }
     $stamp = Get-Date -Format 'HH:mm:ss'
     [System.IO.File]::AppendAllText($script:RunLogPath, ("{0} {1}`r`n" -f $stamp, (Get-MaskedLine $Text)), $Utf8Bom)
 }
@@ -250,7 +268,10 @@ function Write-Line {
     Write-UiStyled -Text $Text -Color $Color
     Write-RunLog $Text
     # ** Хлебников С.Ю. 20261124 Итог операции, в том числе подготовки, без сырых команд и их аргументов.
-    if ($script:GateOperation -and $Text -match '^ИТОГ:|: в рабочей новее \(') { Write-OperationEvent $script:GateOperation 'result' @{summary=$Text} }
+    if ($script:GateOperation -and $Text -match '^\s*\[(WARN|FAIL)\]') {
+        $level = $Matches[1].ToLowerInvariant()
+        Write-OperationEvent $script:GateOperation $level @{level=$level}
+    }
     if ($null -ne $script:DeployReport) { Add-GateOperationLine -Context $script:DeployReport -Text $Text }
 }
 
@@ -1011,7 +1032,7 @@ function Write-DeployCancellation {
 # ** Хлебников С.Ю. 20261124 конец
 
 if ($Resume) {
-    $otherModes = @($PSBoundParameters.Keys | Where-Object { $_ -notin @('Config','Resume','UiChannel','OperationContext') -and
+    $otherModes = @($PSBoundParameters.Keys | Where-Object { $_ -notin @('Config','Resume','UiChannel','OperationContext','ParentOperationId') -and
         $_ -notin [System.Management.Automation.Cmdlet]::CommonParameters })
     if ($otherModes.Count) { throw 'Продолжение обновления запускается отдельным ключом -Resume.' }
 }
@@ -1019,17 +1040,13 @@ $cfg = Read-DeployConfig
 # ** Хлебников С.Ю. 20261124 Один журнал на вызов из меню, CMD или планировщика. Код возврата сохраняется.
 . (Join-Path $Root 'operations.ps1')
 $script:GateOperation = $OperationContext
-. (Join-Path $Root 'ui.ps1')
-Initialize-Ui -Channel $UiChannel
-:GateUiWork do {
-$UiStopState.Boundary = $true
-Test-UiStop
-if (-not $OperationContext -and $cfg['PublishOperations'] -and -not $SnapshotTemp) {
+if ($script:GateOperation) { $childConfig['ParentOperationId'] = [IO.Path]::GetFileName($script:GateOperation.Dir) }
+if (-not $OperationContext) {
     $kind = 'Deploy'
-    foreach ($flag in 'Prepare','ApplyPrepared','CancelPrepared','Resume','Rollback','StatusOnly','CompareExtensions','CompareProcessings','BaseState','ProdPreCheck','ComCheck','ManualLocks','CloseBase','OpenBase','PullExtensions','PullProcessings','GitExport','GitImport','GitProd','GitTypical','Delivery') {
+    foreach ($flag in 'Prepare','ApplyPrepared','CancelPrepared','Resume','Rollback','StatusOnly','CompareExtensions','CompareProcessings','BaseState','ProdPreCheck','ComCheck','ManualLocks','CloseBase','OpenBase','PullExtensions','PullProcessings','GitExport','GitImport','GitProd','GitTypical','Delivery','SnapshotTemp') {
         if ($PSBoundParameters[$flag]) { $kind = $flag; break }
     }
-    $operation = Start-GateOperation $cfg $configPath $kind
+    $operation = Start-GateOperation $cfg $configPath $kind $ParentOperationId
     if ($operation) {
         $code = 1
         try {
@@ -1040,14 +1057,25 @@ if (-not $OperationContext -and $cfg['PublishOperations'] -and -not $SnapshotTem
             # ** Хлебников С.Ю. 20261124 Вложенный запуск мог записать результат до возврата управления в меню.
             $status = $operation.FinalStatus
             if (-not $status) { $status = if ($code -eq 0) { 'completed' } else { 'failed' } }
-            if ($status -eq 'failed' -and $code -eq 0) { $code = 1 }
+            if ($code -ne 0 -and $status -ne 'cancelled') {
+                $status = if ($GitImport -and $code -eq 2) { 'warning' } else { 'failed' }
+            }
             # ** Хлебников С.Ю. 20261124 конец
+            # После записи deploy.json старый контракт возвращает ошибку частично завершённого выпуска.
+            if ($status -eq 'failed' -and $code -eq 0 -and -not $SnapshotTemp) { $code = 1 }
             Write-OperationEvent $operation 'finish' @{status=$status;exitCode=$code}
         }
         exit $code
     }
 }
 # ** Хлебников С.Ю. 20261124 конец
+
+. (Join-Path $Root 'ui.ps1')
+Initialize-Ui -Channel $UiChannel
+:GateUiWork do {
+$UiStopState.Boundary = $true
+Test-UiStop
+Write-OperationEvent $script:GateOperation 'step' @{stage='prepare';title='Подготовка операции'}
 
 # Выбираем тот же вход, что разбор ключей ниже. Снимок состава для run.ps1 — внутренний шаг его прогона.
 if (-not $SnapshotTemp) {
@@ -1267,7 +1295,8 @@ else {
     }
 }
 if ($script:UiChannelDir) { Send-UiEvent @{ kind = 'run-log'; text = $script:RunLogPath } }
-if ($script:GateOperation) { Write-OperationEvent $script:GateOperation 'step' @{run=$runId; base=$script:ProdBase; tempBase=$script:TempBase} } # ** Хлебников С.Ю. 20261124
+if (-not $viewOnly) { Set-OperationHistoryRoute $script:RunDir $cfg }
+if ($script:GateOperation -and -not $viewOnly) { Write-OperationEvent $script:GateOperation 'step' @{run=$runId;stage='prepare'} }
 $runsRoot = Resolve-RootPath ([string](Get-Setting $cfg 'RunsDir' 'runs'))
 
 if (-not $viewOnly) {
@@ -3476,7 +3505,13 @@ if ($SnapshotTemp) {
         }
         $snapshot.ok = $true
     }
-    catch { $snapshot.error = [string]$_.Exception.Message }
+    catch {
+        $snapshot.error = [string]$_.Exception.Message
+        if ($script:GateOperation) {
+            Write-OperationEvent $script:GateOperation 'fail' @{stage='snapshot';status='failed'}
+            $script:GateOperation.FinalStatus = 'failed'
+        }
+    }
     [System.IO.File]::WriteAllText($SnapshotTemp, (ConvertTo-Json -InputObject $snapshot -Depth 5), $Utf8Bom)
     exit 0
 }
@@ -5143,6 +5178,7 @@ function Invoke-GitImport {
     # Возвращает код прогона.
     # ExpectCommit - грузить только этот коммит (приёмка поставки: проверенный SHA); main другой - не грузить.
     param($Setup, $State, [switch]$Unattended, [string]$ExpectCommit = '')
+    Write-OperationEvent $script:GateOperation 'step' @{stage='git-read';title='Чтение состояния ветки Git';step=1;total=5}
     Save-GitImportResult -Setup $Setup -Ran $false -Run '' -Code 0 -Note 'загрузка не закончилась' -Outcome 'nostart'
     $head = Get-GhHead -Gh $Setup.Gh -Branch $Setup.Branch
     if (-not $head.Sha) { throw ("в {0} ({1}) пусто: сначала «Выгрузить temp в git»" -f $Setup.Repo, $Setup.Branch) }
@@ -5164,8 +5200,10 @@ function Invoke-GitImport {
     $withProcessings = $tracked.HasProcessings -or (Get-GitFolders $headFiles).HasProcessings
     Write-UiSection ("ЗАГРУЗКА ИЗ GIT: {0} → {1}" -f $Setup.Branch, $script:TempBase)
     Write-Line ("Проверяю, не правили ли {0} после прошлой загрузки: выгружаю и сравниваю с коммитом {1}" -f $script:TempBase, $knownName) 'DarkGray'
+    Write-OperationEvent $script:GateOperation 'step' @{stage='snapshot';title='Выгрузка тестовой базы для сравнения';step=2;total=5}
     Initialize-GitBinaryShas -Setup $Setup -FileSets @($knownFiles, $headFiles)
     $snapshot = Get-TempSnapshot -Setup $Setup -Extensions $tracked.Extensions -WithProcessings:$withProcessings
+    Write-OperationEvent $script:GateOperation 'step' @{stage='compare';title='Сравнение выгрузки с Git';step=3;total=5}
     $skippedPaths = Get-GitSkippedPaths $snapshot $knownFiles
     # ** Хлебников С.Ю. 20261124 SHA и ссылка из снимка подтверждают исходный EPF поставщика, даже если выгрузка форм отличается.
     $manifestRefs = Get-GitManifestRefs -Setup $Setup -Files $headFiles
@@ -5358,6 +5396,7 @@ function Invoke-GitImport {
 
     # Комплект: выгрузки изменившихся папок из main, каждая - своей папкой (гейт сам видит, что в ней), и действия -
     # папкой actions. Только действия - комплекта нет, прогон с -ActionsDir.
+    Write-OperationEvent $script:GateOperation 'step' @{stage='prepare-kit';title='Подготовка комплекта из Git';step=4;total=5}
     $kitName = 'kit-{0}-{1}' -f (Get-GitShort $head.Sha), (Get-Date -Format 'yyyyMMdd-HHmmss')
     if ($toLoad.Count -eq 0) { $kitName = 'actions-{0}-{1}' -f (Get-GitShort $head.Sha), (Get-Date -Format 'yyyyMMdd-HHmmss') }
     $source = Join-Path $Setup.Root ($kitName + '-src')
@@ -5403,6 +5442,7 @@ function Invoke-GitImport {
     # забрал бы весь вывод в её результат - хода прогона не было бы видно.
     $quote = { param([string]$Text) '"' + $Text.Replace('"', '\"') + '"' }
     $runArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (& $quote (Join-Path $Root 'run.ps1')))
+    if ($script:GateOperation) { $runArgs += @('-ParentOperationId', [IO.Path]::GetFileName($script:GateOperation.Dir)) }
     if ($toLoad.Count -gt 0) { $runArgs += @('-Kit', (& $quote $kitDir)) }
     else { $runArgs += @('-ActionsDir', (& $quote $actionsDir)) }
     $runArgs += @('-KitSource', (& $quote ("git {0}@{1}" -f $Setup.Repo, [string]$head.Sha)), '-KitBranch', (& $quote $Setup.Branch))
@@ -5418,13 +5458,39 @@ function Invoke-GitImport {
     if ($toLoad.Count -gt 0) { Write-Line ("Прогон гейта с комплектом из git: {0}" -f $kitDir) 'Cyan' }
     else { Write-Line ("Прогон гейта с действиями после обновления из git: {0}" -f $actionsDir) 'Cyan' }
     Test-UiStop
+    Write-OperationEvent $script:GateOperation 'step' @{stage='run';title='Прогон гейта';step=5;total=5}
     $process = Start-Process -FilePath 'powershell.exe' -ArgumentList ($runArgs -join ' ') -NoNewWindow -PassThru
     $null = $process.Handle
     $process.WaitForExit()  # вложенный гейт сам снимает свои блокировки
     Test-UiStop
     $runCode = $process.ExitCode
     $fresh = @()
-    if (Test-Path -LiteralPath $runsRoot) { $fresh = @(Get-ChildItem -LiteralPath $runsRoot -Directory | Where-Object { -not $before.ContainsKey($_.Name) -and $_.Name -match '^\d{8}-\d{6}$' } | Sort-Object Name | Select-Object -Last 1) }
+    if (Test-Path -LiteralPath $runsRoot) {
+        $candidates = @(Get-ChildItem -LiteralPath $runsRoot -Directory | Where-Object {
+            -not $before.ContainsKey($_.Name) -and $_.Name -match '^\d{8}-\d{6}$'
+        })
+        $owned = @(foreach ($candidate in $candidates) {
+            $owner = Join-Path $candidate.FullName 'pid.txt'
+            $parent = Join-Path $candidate.FullName 'parent-operation.id'
+            try {
+                if ($script:GateOperation -and [IO.File]::Exists($parent)) {
+                    if ([IO.File]::ReadAllText($parent) -ceq [IO.Path]::GetFileName($script:GateOperation.Dir)) { $candidate }
+                }
+                elseif ([IO.File]::Exists($owner) -and ([IO.File]::ReadAllText($owner) -split '\|')[0] -eq [string]$process.Id) { $candidate }
+            } catch { }
+        })
+        if ($owned.Count -eq 1) {
+            $fresh = $owned
+            $childId = $owned[0].Name
+            $childFields = @{run=$childId;stage='run'}
+            if ($cfg['RunProgressToGit']) { $childFields.artifacts = @("live/$childId.txt") }
+            Write-OperationEvent $script:GateOperation 'step' $childFields
+        }
+        elseif ($candidates.Count -eq 1) { $fresh = $candidates }
+        elseif ($candidates.Count -gt 1) {
+            throw 'Несколько одновременных прогонов без подтверждённого владельца. Состояние загрузки из Git сохранено без привязки к чужому прогону.'
+        }
+    }
     if ($fresh.Count -eq 0) {
         Write-Line 'Прогон не начался: temp не трогал, состояние git не меняю.' 'Yellow'
         Save-GitImportResult -Setup $Setup -Ran $false -Run '' -Code $runCode -Note 'прогон гейта с комплектом из git не начался' -Outcome 'nostart' -Commit $head.Sha
@@ -7693,10 +7759,10 @@ if ($null -ne $actionsWithTargets -and $mode -notin @('asis','epf','rollback')) 
         $precheck = Invoke-UiBackground -Script $checkTargets -Arguments $argsForCheck -Title 'Проверить условия действий в рабочей базе' -TimeoutSec $comTimeoutSec
         if (-not $precheck.Ok) {
             $problem = Get-ActionErrorSummary (Get-MaskedLine $precheck.Error)
-            Write-OperationEvent $script:GateOperation 'result' @{stage='actionPrecheck';status='failed'; reason=$problem}
+            Write-OperationEvent $script:GateOperation 'result' @{stage='actionPrecheck';status='failed'}
             throw ("Проверка перед выпуском: {0} В этом запуске рабочая база не изменена." -f $problem)
         }
-        Write-OperationEvent $script:GateOperation 'result' @{stage='actionPrecheck';status='ok';ids=$targetIds}
+        Write-OperationEvent $script:GateOperation 'result' @{stage='actionPrecheck';status='ok'}
     }
 }
 # ** Хлебников С.Ю. 20261124 конец

@@ -698,6 +698,9 @@ func buildGate() []entry {
 	// ** Хлебников С.Ю. 20261123 Проверяем также скрипты удалённой приёмки.
 	// ** Хлебников С.Ю. 20261124 В установленный комплект входит отправитель журнала операций.
 	scripts := []string{"run.ps1", "deploy.ps1", "nightly.ps1", "report.ps1", "settings.ps1", "stats.ps1", "ui.ps1", "unittests.ps1", "unittests-cli.ps1", "update.ps1", "publish.ps1", "operation-report.ps1", "test/operation-report.tests.ps1", "test/run-operation-report.tests.ps1", "test/deploy-operation-report.tests.ps1", "github.ps1", "operations.ps1", "delivery.ps1", "delivery-parcel.ps1", "delivery-worker.ps1", "delivery-designer.ps1", "delivery-git.ps1", "cluster-target.ps1", "canary-users.ps1", "locks.ps1", "post-update.ps1", "timeline.ps1", "selfcheck-compare.ps1", "check.ps1", "test/tests.ps1", "test/fakecom.ps1", "test/deploy-contract.tests.ps1", "test/delivery.tests.ps1", "test/operator-support.tests.ps1", "test/action-file-preflight.tests.ps1", "test/run-error-guidance.tests.ps1", "test/unit-failure-report.tests.ps1"}
+	scripts = append(scripts, "test/deploy-optional-file.tests.ps1",
+		"test/telemetry-entry.tests.ps1", "test/telemetry-legacy.tests.ps1", "test/telemetry-other.tests.ps1",
+		"test/telemetry-sender.tests.ps1", "test/telemetry-ui.tests.ps1")
 	stamped := map[string]bool{"run.ps1": true, "deploy.ps1": true, "nightly.ps1": true, "report.ps1": true, "settings.ps1": true, "stats.ps1": true, "unittests-cli.ps1": true, "update.ps1": true, "publish.ps1": true, "operation-report.ps1": true, "github.ps1": true, "timeline.ps1": true, "selfcheck-compare.ps1": true, "test/tests.ps1": true, "test/fakecom.ps1": true}
 	var files []entry
 	texts := map[string]string{}
@@ -771,6 +774,7 @@ func buildGate() []entry {
 	}
 	manual := replaceCounted(readText(filepath.Join(gate, "readme.txt")), "@@ВЕРСИЯ@@", stamp, strings.Count(readText(filepath.Join(gate, "readme.txt")), "@@ВЕРСИЯ@@"), "readme.txt")
 	files = append(files, entry{"ci/readme.txt", windowsBytes(manual, true)})
+	files = append(files, entry{"ci/operation-telemetry.md", []byte(readText(filepath.Join(root, "docs", "operation-telemetry.md")))})
 	files = append(files, entry{"ci/ci.exe", goBuild(filepath.Join(root, "src", "ci-tui"), filepath.Join(outDir, "ci.exe"), "-s -w -X main.version="+stamp)})
 	files = append(files, entry{"ci/test/fake1c.exe", goBuild(filepath.Join(root, "src", "fake1c"), filepath.Join(outDir, "fake1c.exe"), "-s -w")})
 	// Объединение поставок подрядчика (deploy.ps1 -Delivery, раздел 5.26 руководства).
