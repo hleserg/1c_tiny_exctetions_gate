@@ -6696,6 +6696,49 @@ exit 1
             Check ($calls.Count -eq 1) ("ждали 1 вызов /CheckConfig, получили {0}" -f $calls.Count)
             Check (-not $calls[0].Line.Contains('-ExtendedModulesCheck')) ("флаг -ExtendedModulesCheck остался в вызове: {0}" -f $calls[0].Line)
         }
+    },
+    @{
+        Name = 'gate-checkconfig-no-errors-message'
+        Text = 'CheckConfig с кодом 0 и строкой Ошибок не обнаружено даёт OK без эталона, а код 101 без замечаний остаётся FAIL'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name -Config @{ CheckOnly = @('РасшЧистое') }
+            $r = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep' -Fake @{
+                designer = @(@{ match = @('/CheckConfig'); exit = 0; log = "Ошибок не обнаружено`r`n" })
+            }
+            Check-Common $r
+            Check-Verdict $r 'GREEN' 0
+            Check-Step $r 'Проверка конфигурации (РасшЧистое)' 'OK'
+            $normPath = Join-Path $r.RunDir 'checkconfig_РасшЧистое.norm.txt'
+            Check (Test-Path -LiteralPath $normPath) 'checkconfig_РасшЧистое.norm.txt не создан'
+            $normLines = @([System.IO.File]::ReadAllLines($normPath, $utf8) | ForEach-Object { ([string]$_).Trim().TrimStart([char]0xFEFF) } | Where-Object { $_ -ne '' })
+            Check ($normLines.Count -eq 0) ("ждали 0 записей в norm при чистом логе, получили {0}: {1}" -f $normLines.Count, ($normLines -join ' | '))
+
+            # -AcceptBaseline не переносит «Ошибок не обнаружено» из старого norm.txt в эталон.
+            [System.IO.File]::WriteAllLines($normPath, @('Ошибок не обнаружено'), $utf8Bom)
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $sb 'run.ps1') -AcceptBaseline $r.RunDir | Out-Null
+            Check ($LASTEXITCODE -eq 0) ("код -AcceptBaseline {0}, ждали 0" -f $LASTEXITCODE)
+            $baseNorm = Join-Path $sb 'baseline\erp_temp_test\checkconfig_РасшЧистое.norm.txt'
+            Check (Test-Path -LiteralPath $baseNorm) 'эталон checkconfig_РасшЧистое.norm.txt не создан'
+            $baseLines = @([System.IO.File]::ReadAllLines($baseNorm, $utf8) | ForEach-Object { ([string]$_).Trim().TrimStart([char]0xFEFF) } | Where-Object { $_ -ne '' })
+            Check ($baseLines.Count -eq 0) ("в эталон попала служебная строка: {0}" -f ($baseLines -join ' | '))
+
+            # Повтор с пустым эталоном и английской локалью также зелёный.
+            $rEn = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep' -Fake @{
+                designer = @(@{ match = @('/CheckConfig'); exit = 0; log = "No errors found.`r`n" })
+            }
+            Check-Common $rEn
+            Check-Verdict $rEn 'GREEN' 0
+            Check-Step $rEn 'Проверка конфигурации (РасшЧистое)' 'OK'
+
+            # Контроль: код 101 с одной строкой «Ошибок не обнаружено» не маскируется и остаётся FAIL.
+            $r101 = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep' -Fake @{
+                designer = @(@{ match = @('/CheckConfig'); exit = 101; log = "Ошибок не обнаружено`r`n" })
+            }
+            Check-Common $r101
+            Check-Verdict $r101 'RED' 1
+            Check-Step $r101 'Проверка конфигурации (РасшЧистое)' 'FAIL'
+        }
     }
     # ** Хлебников С.Ю. 20261202 конец
 )

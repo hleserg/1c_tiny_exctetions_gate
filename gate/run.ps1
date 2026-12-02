@@ -488,6 +488,9 @@ function ConvertTo-CheckRecords {
         if ($null -eq $line) { continue }
         $record = $line.Trim().Trim([char]0xFEFF)
         if ($record.Length -eq 0) { continue }
+        # ** Хлебников С.Ю. 20261202 Служебная строка конфигуратора при чистой проверке - не замечание.
+        if ($record -match '^(?:Ошибок не обнаружено|No errors found)\.?$') { continue }
+        # ** Хлебников С.Ю. 20261202 конец
         if ($record.StartsWith('{')) {
             if ($record -match '^\{([^\s\.\{\}]+)\s+') {
                 $extCand = $Matches[1]
@@ -2510,7 +2513,7 @@ function Set-AcceptedBaseline {
         # ** Хлебников С.Ю. 20261202 Если в прогоне есть уже отфильтрованный *.norm.txt, берём его; иначе разбираем сырой журнал без обращения к $cfg.
         $normSource = Join-Path $acceptDir ($file.BaseName + '.norm.txt')
         if (Test-Path -LiteralPath $normSource) {
-            $acceptRecords = @([System.IO.File]::ReadAllLines($normSource, [System.Text.Encoding]::UTF8) | ForEach-Object { ([string]$_).TrimStart([char]0xFEFF) } | Where-Object { $_ -ne '' })
+            $acceptRecords = @([System.IO.File]::ReadAllLines($normSource, [System.Text.Encoding]::UTF8) | ForEach-Object { ([string]$_).Trim().TrimStart([char]0xFEFF) } | Where-Object { $_ -ne '' -and $_ -notmatch '^(?:Ошибок не обнаружено|No errors found)\.?$' })
         }
         else {
             $acceptRecords = @(ConvertTo-CheckRecords $acceptLines)
