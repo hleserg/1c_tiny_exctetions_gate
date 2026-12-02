@@ -47,7 +47,20 @@ public class FakeComList {
 
 function Read-FakeComState {
     param([string]$File)
-    return ([System.IO.File]::ReadAllText($File, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF) | ConvertFrom-Json)
+    $state = [System.IO.File]::ReadAllText($File, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF) | ConvertFrom-Json
+    if ($state.PSObject.Properties['useRegistrationReceipt']) {
+        $deploy = Join-Path (Split-Path (Split-Path $File)) 'deploy'
+        foreach ($receipt in @(Get-ChildItem "$deploy\*\epf\*\result.txt" -File -ErrorAction SilentlyContinue)) {
+            $values = Get-Content -LiteralPath $receipt.FullName -Encoding UTF8 -Raw | ConvertFrom-StringData
+            if ($values.status -ne 'done' -or $values.check -ne 'ok') { continue }
+            $cards = @($state.bases.erp_base.processings | Where-Object ref -eq $values.ref)
+            if ($cards.Count -ne 1) { continue }
+            $bytes = [Convert]::FromBase64String([IO.File]::ReadAllText((Join-Path $receipt.DirectoryName 'new.b64')))
+            $cards[0].content = [Text.Encoding]::UTF8.GetString($bytes)
+            $cards[0].version = $values.objversion
+        }
+    }
+    return $state
 }
 
 function Save-FakeComState {

@@ -607,6 +607,8 @@ function New-ActionsKit {
                 '20261121-02-второе' = (New-ActionText 'Второе' "Журнал.Добавить(""второе сделано"");")
                 '20261121-01-первое' = (New-ActionText 'Первое' "Значение = 1;")
             }
+            $deps = '{"20261121-01-первое":[],"20261121-02-второе":["after/20261121-01-первое"]}'
+            [IO.File]::WriteAllText((Join-Path $kit 'actions\dependencies.json'), $deps, $utf8)
             $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f $kit) -Fake @{ actions = @(@{ log = @('второе сделано') }) }
             Check-Common $r
             Check-Step $r 'Действия после обновления' 'OK'
@@ -614,6 +616,10 @@ function New-ActionsKit {
                 $verdict = Get-Content -LiteralPath (Join-Path $r.RunDir 'verdict.json') -Raw -Encoding UTF8 | ConvertFrom-Json
                 $hash = (Get-FileHash -LiteralPath (Join-Path $r.RunDir 'actions\ДействияПослеОбновления.epf')).Hash
                 Check ($verdict.verifiedActions.sha256 -eq $hash) 'в вердикте указан другой исполнитель действий'
+                $proof = [IO.File]::ReadAllText((Join-Path $r.RunDir 'actions\verified.json')) | ConvertFrom-Json
+                foreach ($entry in @($proof,$verdict.verifiedActions)) {
+                    Check ($entry.dependencies.'20261121-02-второе'[0] -ceq 'after/20261121-01-первое') 'в проверенном пакете потеряна зависимость действия'
+                }
                 Check (($verdict.verifiedActions.ids -join ',') -ceq '20261121-01-первое,20261121-02-второе') 'не зафиксирован порядок действий'
             }
             $step = Get-Step $r 'Действия после обновления'

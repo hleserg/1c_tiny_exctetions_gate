@@ -2345,9 +2345,10 @@ function Resolve-ActionProcessingCard {
 }
 
 function Get-ActionProcessingProblems {
-    param($Verdict, $ProdExport, [array]$Planned, [array]$Candidates, $TempExport, [switch]$AfterWrite)
+    param($Verdict, $ProdExport, [array]$Planned, [array]$Candidates, $TempExport, [switch]$AfterWrite,
+        [array]$Files = @(Get-JsonValue $Verdict 'kitProcessings' @()), $AddToSelection = $null)
     $snapshot = $Verdict.checkedState
-    foreach ($proc in @(Get-JsonValue $Verdict 'kitProcessings' @() | Where-Object { $_ })) {
+    foreach ($proc in @($Files | Where-Object { $_ })) {
         $name = [string](Get-JsonValue $proc 'objectName' '')
         if (-not $name) {
             "В прогоне $($lastRun.Name) не записано имя объекта для файла $(Get-JsonValue $proc 'fileName' 'комплекта'). Повтори тестовый прогон перед выполнением действий."
@@ -2398,6 +2399,10 @@ function Get-ActionProcessingProblems {
         }
         $candidate = @($Candidates | Where-Object { $_.ObjName -eq $name -and $_.TempHash -eq $expected.hash -and (-not $ref -or $_.RefAtComparison -eq $ref) })
         if (-not $AfterWrite -and $candidate.Count -eq 1) {
+            if ($null -ne $AddToSelection -and $selectedFile.Count -eq 0) {
+                if (-not $AddToSelection.Contains($candidate[0])) { $AddToSelection.Add($candidate[0]) }
+                continue
+            }
             $remedy = "Выбери этот файл в списке выпуска или в «Обновить только внешние обработки», затем повтори действия."
         } elseif ($null -ne $card) {
             $source = [string](Get-JsonValue $proc 'file' '')
@@ -2414,6 +2419,59 @@ function Get-ActionProcessingProblems {
         }
         "«$name»: $actual. В прогоне $($lastRun.Name) на $script:TempBase проверена версия $(Get-JsonValue $expected 'version' 'не указана').$why $remedy"
     }
+}
+
+# У зависимости бывает свой файл в уже установленном справочнике, даже когда его не перевозили в комплекте.
+function Get-ActionFileSpec {
+    param($Verdict, [string]$Name)
+    $files = @(Get-JsonValue $Verdict 'kitProcessings' @() | Where-Object { $_.objectName -eq $Name })
+    if ($files.Count -eq 1) { return $files[0] }
+    $cards = Get-JsonValue $Verdict.checkedState 'processingCards' $null
+    if ($null -eq $cards) { throw "В проверенном снимке нет ссылок карточек для зависимости $Name." }
+    $matchesByName = @($cards.PSObject.Properties | Where-Object { $_.Value.name -eq $Name })
+    if ($matchesByName.Count -ne 1 -or $files.Count -gt 1) {
+        throw ("Зависимость {0}: в проверенном снимке требуется однозначная карточка." -f $Name)
+    }
+    return [pscustomobject]@{objectName=$Name;targetRef=$matchesByName[0].Name;newVersion=$matchesByName[0].Value.version}
+}
+
+function Get-ReleaseActionPlan {
+    param($Verdict, $Extensions, [hashtable]$PlannedHashes, $InstalledFiles, [array]$PlannedFiles, [string[]]$Ids, [hashtable]$Done = @{})
+    $ready = New-Object System.Collections.Generic.List[string]
+    $deferred = [ordered]@{}
+    $reasons = @{}
+    foreach ($id in $Ids) {
+        if ($Done.ContainsKey($id)) { $ready.Add($id); continue }
+        $missing = @(foreach ($dep in $Verdict.verifiedActions.dependencies.$id) {
+            if (-not $reasons.ContainsKey($dep)) {
+                $kind,$name = $dep.Split('/',2)
+                $reason = ''
+                switch ($kind) {
+                    'after' { if (-not $ready.Contains($name)) { $reason = "сначала действие $name" } }
+                    'extension' {
+                        $expected = Get-JsonValue $Verdict.checkedState.extensions $name $null
+                        if (-not $expected -or -not $expected.hash) { throw "Для действия $id в снимке нет расширения $name." }
+                        if (-not $Extensions.Ok) { throw "Не удалось прочитать расширения для действия $id." }
+                        $hash = if ($PlannedHashes.ContainsKey($name)) { $PlannedHashes[$name] } elseif ($Extensions.Items.ContainsKey($name)) { $Extensions.Items[$name].Hash }
+                        if ($expected.hash -ne $hash) { $reason = "нужно расширение $name версии $($expected.version)" }
+                    }
+                    'processing' {
+                        if (-not (Get-JsonValue $InstalledFiles 'Ok' $false)) {
+                            $reason = "не удалось сверить файл $name"
+                        } else {
+                            $spec = Get-ActionFileSpec $Verdict $name
+                            $issues = @(Get-ActionProcessingProblems $Verdict $InstalledFiles $PlannedFiles @() $null -Files @($spec))
+                            if ($issues.Count) { $reason = "нужен проверенный файл $name. " + ($issues -join ' ') }
+                        }
+                    }
+                }
+                $reasons[$dep] = $reason
+            }
+            if ($reasons[$dep]) { $reasons[$dep] }
+        })
+        if ($missing.Count) { $deferred[$id] = $missing -join ' ' } else { $ready.Add($id) }
+    }
+    return [pscustomobject]@{Ids=$ready.ToArray(); Deferred=$deferred}
 }
 
 function Get-ProcessingDump {
@@ -3949,7 +4007,7 @@ function Read-GitState {
     # loadedExtensions/loadedProcessings - что сам гейт уже загрузил в temp (в том числе в прогоне без verdict.json).
     param($Setup)
     $state = [ordered]@{
-        repo = $Setup.Repo; commit = ''; how = ''; run = ''; time = ''; pendingBranch = ''; pendingNumber = 0; pendingUrl = ''; pendingCommit = ''; actionsDone = @()
+        repo = $Setup.Repo; commit = ''; how = ''; run = ''; time = ''; pendingBranch = ''; pendingNumber = 0; pendingUrl = ''; pendingCommit = ''; actionsDone = @(); actionDependenciesBlob = ''
         loadedExtensions = [hashtable]::new([StringComparer]::Ordinal); loadedProcessings = [hashtable]::new([StringComparer]::Ordinal)
     }
     if (Test-Path -LiteralPath $Setup.StatePath) {
@@ -3966,6 +4024,7 @@ function Read-GitState {
         foreach ($name in @('commit', 'how', 'run', 'pendingBranch', 'pendingUrl', 'pendingCommit')) { $state[$name] = '' }
         $state['pendingNumber'] = 0
         $state['actionsDone'] = @()
+        $state['actionDependenciesBlob'] = ''
         $state['loadedExtensions'] = [hashtable]::new([StringComparer]::Ordinal)
         $state['loadedProcessings'] = [hashtable]::new([StringComparer]::Ordinal)
         $state['repo'] = $Setup.Repo
@@ -5247,14 +5306,18 @@ function Invoke-GitImport {
     # пропускает по регистру. Прогон только ради действий - если есть файлы, которых нет среди выполненных в temp.
     $actionFiles = @(@($headFiles.Keys) | ForEach-Object { [string]$_ } | Where-Object { $_ -match '^actions/[^/]+\.bsl$' } | Sort-Object)
     $doneIds = @($State['actionsDone'])
+    $depsPath = 'actions/dependencies.json'
+    $depsBlob = [string]$headFiles[$depsPath]
+    $depsChanged = $actionFiles.Count -gt 0 -and $depsBlob -cne [string]$State['actionDependenciesBlob']
     $newActions = @($actionFiles | ForEach-Object { [System.IO.Path]::GetFileNameWithoutExtension($_) } | Where-Object { $doneIds -notcontains $_ })
-    if ($toLoad.Count -eq 0 -and $newActions.Count -eq 0) {
+    if ($toLoad.Count -eq 0 -and $newActions.Count -eq 0 -and -not $depsChanged) {
         Write-Line ("{0} уже совпадает с {1} (коммит {2}): загружать нечего." -f $script:TempBase, $Setup.Branch, (Get-GitShort $head.Sha)) 'Green'
         Set-GitLoaded -Setup $Setup -State $State -Commit $head.Sha -Run ''
         Save-GitImportResult -Setup $Setup -Ran $false -Run '' -Code 0 -Note ('temp уже на ' + $Setup.Branch) -Outcome 'same' -Commit $head.Sha
         return 0
     }
     $whatList = @($toLoad | ForEach-Object { if ($_.Kind -eq 'extension') { 'расширение ' + $_.Name } elseif ($_.Kind -eq 'binary') { 'обработка файлом целиком ' + $_.Name } else { 'обработка ' + $_.Name } })
+    if ($depsChanged) { $whatList += 'зависимости действий' }
     if ($newActions.Count -gt 0) { $whatList += ('действия после обновления ({0}): {1}' -f $newActions.Count, ($newActions -join ', ')) }
     $what = $whatList -join ', '
     # Что изменит загрузка - на экран до вопроса: файлы main против того, что в temp сейчас. Вопрос после ответа с
@@ -5326,6 +5389,7 @@ function Invoke-GitImport {
         $actionsDir = Join-Path $kitDir 'actions'
         New-Item -ItemType Directory -Path $actionsDir -Force | Out-Null
         foreach ($path in $actionFiles) { Move-Item -LiteralPath (Join-Path (Join-Path $source 'actions') ($path.Substring(8))) -Destination $actionsDir }
+        if ($depsBlob) { Copy-Item -LiteralPath (Join-Path $source $depsPath) -Destination $actionsDir }
     }
     Remove-Item -LiteralPath $source -Recurse -Force
 
@@ -5378,6 +5442,10 @@ function Invoke-GitImport {
         }
     }
     if ($newActions.Count -gt 0 -and -not (Test-Path -LiteralPath $actionsResult)) { $failedActions = $newActions }
+    if ($depsChanged -and $failedActions.Count -eq 0 -and (Test-Path -LiteralPath (Join-Path $fresh[0].FullName 'actions\verified.json'))) {
+        $State['actionDependenciesBlob'] = $depsBlob
+        Save-GitState $Setup $State
+    }
     if ($failedActions.Count -gt 0) { Write-Line ("Действия после обновления не выполнены: {0} - следующая загрузка из git запустит их снова." -f ($failedActions -join ', ')) 'Yellow' }
     if ($toLoad.Count -eq 0) {
         # Только действия: расширения и обработки temp и так на main.
@@ -6309,6 +6377,14 @@ function Assert-ResumeProof {
     $proof = Get-JsonValue $Verdict 'verifiedActions' $null
     $ids = @(Get-JsonValue $proof 'ids' @())
     $savedActions = Get-JsonValue $Record 'actions' $null
+    if ($null -ne $Record.PSObject.Properties['plannedActionIds']) {
+        $plannedIds = @($Record.plannedActionIds)
+        if ($null -eq (Get-JsonValue $proof 'dependencies' $null) -or
+            (@($ids | Where-Object { $plannedIds -ccontains $_ }) -join '|') -cne ($plannedIds -join '|')) {
+            throw 'Продолжение: выбор действий не соответствует проверенному списку.'
+        }
+        $ids = $plannedIds
+    }
     $savedHash = [string](Get-JsonValue $Record.gate 'verdictHash' (Get-JsonValue $savedActions 'verdictHash' ''))
     if (($resumeBeforeWrite -or $resumeCardWork) -and -not $savedHash) { throw 'Продолжение: в журнале нет хеша проверенного прогона до записи.' }
     $needsActions = $null -ne $savedActions -or (-not $resumeBeforeWrite -and -not $resumeChecksOnly -and -not $resumeCardWork)
@@ -6329,7 +6405,8 @@ function Assert-ResumeProof {
     if (-not (Get-JsonValue (Get-JsonValue $Verdict 'checkedState' $null) 'ok' $false)) { throw 'Продолжение: нет проверенного снимка тестовой базы.' }
 }
 
-function Assert-ResumeProgress {
+function Read-ProdActionProgress {
+    param($Actions)
     $readDone = {
         param($Line,$Register,[string[]]$Ids,$Library,$FakeScript,$FakeFile)
         if ($Register -cnotmatch '^[\p{L}_][\p{L}\p{Nd}_]*$') { throw 'Неверное имя регистра выполненных действий.' }
@@ -6360,9 +6437,13 @@ function Assert-ResumeProgress {
             }
         }
     }
-    $arguments = @((Get-ComConnectionLine $script:ProdBase $script:ProdUser $script:ProdPassword), $prodActions.done,
-        $prodActions.ids,(Join-Path $Root 'delivery-designer.ps1'),$script:FakeComScript,[string]$env:CI_FAKE_COM)
-    $progress = Invoke-UiBackground -Script $readDone -Arguments $arguments -Title 'Сверить журнал с регистром выполненных действий' -TimeoutSec $comTimeoutSec
+    $arguments = @((Get-ComConnectionLine $script:ProdBase $script:ProdUser $script:ProdPassword), $Actions.done,
+        $Actions.ids,(Join-Path $Root 'delivery-designer.ps1'),$script:FakeComScript,[string]$env:CI_FAKE_COM)
+    return Invoke-UiBackground -Script $readDone -Arguments $arguments -Title 'Сверить журнал с регистром выполненных действий' -TimeoutSec $comTimeoutSec
+}
+
+function Assert-ResumeProgress {
+    $progress = Read-ProdActionProgress $prodActions
     if (-not $progress.Ok -or $progress.Result -isnot [hashtable]) { throw ("Продолжение: не прочитан регистр выполненных действий. {0}" -f (Get-MaskedLine $progress.Error)) }
     foreach ($id in $resumeDoneEvidence.Keys) {
         if (-not $progress.Result.ContainsKey($id)) { throw ("Продолжение: действие {0} отмечено выполненным в журнале, а в регистре рабочей базы его нет. Проверь историю восстановления базы." -f $id) }
@@ -6513,6 +6594,10 @@ function Save-DeployJournal {
         light = @(); article = ''
     }
     if ($resumeOf -and -not $resumeBeforeWrite) { $journal['resumeOf'] = $resumeOf }
+    if ($null -ne $actionPlan) {
+        $journal['plannedActionIds'] = @($actionPlan.Ids)
+        $journal['deferredActions'] = $actionPlan.Deferred
+    }
     if ($null -ne $prodActions) {
         $journal['actions'] = @{ ids = @($prodActions.ids); sha256 = $prodActions.sha256; gateRun = $lastRun.Name; verdictHash = $actionVerdictHash }
     }
@@ -6633,6 +6718,9 @@ $actionVerdictHash = ''
 $resumeOf = ''
 $resumeChecks = $false
 $prodActions = $null
+$actionPlan = $null
+$doneBeforeRelease = @{}
+$scopedActionIds = @()
 $deployActionEpf = ''
 $rollbackOf = ''
 # Внешние обработки этого запуска. Action: register - записать (Source - файл, SourceB64 - уже base64),
@@ -7268,7 +7356,12 @@ else {
         $header = ("Какие необновлённые расширения загрузить из {0} в {1}" -f $script:TempBase, $script:ProdBase)
         if ($choices.Count -eq 0) { $choices = @($fromTemp); $header = ("Необновлённых нет. Какие расширения загрузить из {0} в {1} заново" -f $script:TempBase, $script:ProdBase) }
         $labels = @($choices | ForEach-Object { '{0}  {1}' -f $_.Name, $_.Text })
-        $picked = Select-UiMany -Header $header -Items $labels
+        $filesWithActions = $processingsPending.Count -gt 0 -and $null -ne (Get-JsonValue $prodActions 'dependencies' $null) -and -not $Prepare
+        $notes = @()
+        if ($filesWithActions) { $notes = @('Enter без расширений — выбрать внешние файлы и выполнить доступные действия.') }
+        $picked = if (-not $choices.Count -and $filesWithActions) { ,([int[]]@()) } else {
+            Select-UiMany -Header $header -Items $labels -Notes $notes -AllowEmpty:$filesWithActions
+        }
         if ($null -eq $picked) { Set-DeployReportResult 'cancelled' -Show -Text 'Выход, ничего не обновлял.'; exit 0 }
         $selected = @($picked | Sort-Object | ForEach-Object { $choices[$_] })
     }
@@ -7295,6 +7388,47 @@ else {
         $selectedProcessings = @($procPicked | Sort-Object | ForEach-Object { $processingsPending[$_] })
     }
     if ($selected.Count -eq 0 -and $selectedProcessings.Count -eq 0 -and $mode -ne 'actions') { Set-DeployReportResult 'cancelled' -Show -Text 'Ничего не выбрано: выход, ничего не обновлял.'; exit 0 }
+    $plannedHashes = @{}
+    foreach ($entry in $selected) {
+        if ($mode -eq 'prepared') { $plannedHashes[$entry.Name] = Get-JsonValue $preparedByName[$entry.Name] 'tempHash' '' }
+        elseif ($tempStates.Ok -and $tempStates.Items.ContainsKey($entry.Name)) { $plannedHashes[$entry.Name] = $tempStates.Items[$entry.Name].Hash }
+        else { $plannedHashes[$entry.Name] = '' }
+    }
+    if (-not $Prepare -and $mode -in @('1','2','prepared','actions','resume-cards') -and $null -ne (Get-JsonValue $prodActions 'dependencies' $null)) {
+        $progress = Read-ProdActionProgress $prodActions
+        if ($progress.Ok -and $progress.Result -is [hashtable]) { $doneBeforeRelease = $progress.Result }
+    }
+    if (-not $Prepare -and -not $Resume -and $mode -in @('1','2','prepared') -and $null -ne $prodActions -and
+        $processingsPending.Count -and (Get-JsonValue (Get-JsonValue $lastVerdict 'checkedState' $null) 'ok' $false)) {
+        $requirements = Get-JsonValue $prodActions 'dependencies' $null
+        $requiredFiles = @(Get-JsonValue $lastVerdict 'kitProcessings' @())
+        if ($null -ne $requirements) {
+            Assert-GateActionDependencies $requirements $prodActions.ids
+            $components = @(@($selected | ForEach-Object { 'extension/' + $_.Name }) + @($selectedProcessings | ForEach-Object { 'processing/' + $_.ObjName }))
+            $possible = Get-ReleaseActionPlan $lastVerdict $prodStates $plannedHashes $prodProcExport $processingsPending $prodActions.ids $doneBeforeRelease
+            $prerequisites = @{}
+            $needed = @(for ($i = $possible.Ids.Count - 1; $i -ge 0; $i--) {
+                $id = $possible.Ids[$i]
+                if ($doneBeforeRelease.ContainsKey($id)) { continue }
+                if ($prerequisites.ContainsKey($id) -or @($requirements.$id | Where-Object { $components -contains $_ }).Count) {
+                    foreach ($dep in $requirements.$id) {
+                        if ($dep -clike 'processing/*') { $dep }
+                        elseif ($dep -clike 'after/*') { $prerequisites[$dep.Substring(6)] = $true }
+                    }
+                }
+            })
+            $requiredFiles = @(foreach ($dep in @($needed | Sort-Object -Unique)) { Get-ActionFileSpec $lastVerdict ($dep.Split('/',2)[1]) })
+        }
+        $addFiles = New-Object System.Collections.Generic.List[object]
+        $null = @(Get-ActionProcessingProblems $lastVerdict $prodProcExport $selectedProcessings $processingsPending $tempProcExport -Files $requiredFiles -AddToSelection $addFiles)
+        foreach ($file in $addFiles) {
+            $selectedProcessings += $file
+            $why = if ($null -ne $requirements) { @($prodActions.ids | Where-Object { $requirements.$_ -contains ('processing/' + $file.ObjName) }) -join ', ' } else { 'состав ранее проверенного прогона' }
+            $line = "Добавлен проверенный файл $($file.ObjName) версии $($file.TempVersion). Требует: $why."
+            Write-Line $line
+            $ciLines.Add($line)
+        }
+    }
     if ($selectedProcessings.Count) {
         $hasVendor = @($selectedProcessings | Where-Object { $vendorProcessings -contains $_.ObjName }).Count -gt 0
         Update-SelfCheckEpf -RequireCurrent:$hasVendor
@@ -7475,14 +7609,23 @@ if ($null -ne $prodActions) {
     try {
         $snapshot = Get-JsonValue $lastVerdict 'checkedState' $null
         if (-not (Get-JsonValue $snapshot 'ok' $false)) { throw ("Прогон {0} не сохранил состав базы {1}. Повтори тестовый прогон и проверь снимок состава." -f $lastRun.Name, $script:TempBase) }
-        $plannedHashes = @{}
-        foreach ($entry in $selected) {
-            if ($mode -eq 'prepared') { $plannedHashes[$entry.Name] = Get-JsonValue $preparedByName[$entry.Name] 'tempHash' '' }
-            elseif ($tempStates.Ok -and $tempStates.Items.ContainsKey($entry.Name)) { $plannedHashes[$entry.Name] = $tempStates.Items[$entry.Name].Hash }
-            else { $plannedHashes[$entry.Name] = '' }
+        if ($null -ne (Get-JsonValue $prodActions 'dependencies' $null)) {
+            Assert-GateActionDependencies $prodActions.dependencies $requested
+            $scopedActionIds = @($requested)
+            if ($Resume -and $null -ne $resumeSource.PSObject.Properties['plannedActionIds']) { $scopedActionIds = @($resumeSource.plannedActionIds) }
+            $actionPlan = Get-ReleaseActionPlan $lastVerdict $prodStates $plannedHashes $prodProcExport $selectedProcessings $scopedActionIds $doneBeforeRelease
+            if ($Resume -and $actionPlan.Ids.Count -ne $scopedActionIds.Count) { throw 'Изменились зависимости действий исходного выпуска. Сверьте состав базы.' }
+            foreach ($id in $actionPlan.Deferred.Keys) {
+                $note = "Отложено действие $id — $($actionPlan.Deferred[$id])"
+                Write-Line $note 'Yellow'
+                $ciLines.Add($note)
+            }
+            $prodActions = $prodActions.PSObject.Copy()
+            $prodActions.ids = $actionPlan.Ids
+        } else {
+            Assert-ActionExtensionState $snapshot $prodStates $plannedHashes
         }
-        Assert-ActionExtensionState $snapshot $prodStates $plannedHashes
-        if (@(Get-JsonValue $lastVerdict 'kitProcessings' @() | Where-Object { $_ }).Count -gt 0) {
+        if ($null -eq $actionPlan -and @(Get-JsonValue $lastVerdict 'kitProcessings' @() | Where-Object { $_ }).Count -gt 0) {
             if (-not $prodProcExport.Ok) { throw ("Не удалось прочитать файлы справочника в {0}. {1}. Проверь подключение и повтори сверку." -f $script:ProdBase, $prodProcExport.Error) }
             $problems = @(Get-ActionProcessingProblems $lastVerdict $prodProcExport $selectedProcessings $processingsPending $tempProcExport)
             if ($problems.Count) { throw ($problems -join [Environment]::NewLine) }
@@ -7490,11 +7633,25 @@ if ($null -ne $prodActions) {
     } catch {
         throw ("Перед выпуском в {0} сверка остановилась. Действия не запускались. Этот запуск ещё не закрывал базу. {1}" -f $script:ProdBase, $_.Exception.Message)
     }
-    $workActions = Join-Path $script:RunDir 'actions'
-    New-Item -ItemType Directory -Path $workActions -Force | Out-Null
-    $deployActionEpf = Join-Path $workActions 'ДействияПослеОбновления.epf'
-    Copy-VerifiedActionEpf $lastRun.FullName $deployActionEpf $prodActions.sha256
-    if ($Resume -and -not $resumeBeforeWrite) { Assert-ResumeProgress }
+    if ($null -ne $actionPlan -and $actionPlan.Ids.Count -eq 0) {
+        $prodActions = $null
+        $actionsWithTargets = $null
+        if ($mode -eq 'actions' -and -not $Resume) {
+            Set-DeployReportResult 'unchanged' -Show -Text 'Для действий нужны перечисленные выше компоненты. Запись не требуется.'
+            exit 0
+        }
+    } else {
+        $actionsWithTargets = $prodActions
+        $workActions = Join-Path $script:RunDir 'actions'
+        New-Item -ItemType Directory -Path $workActions -Force | Out-Null
+        $deployActionEpf = Join-Path $workActions 'ДействияПослеОбновления.epf'
+        Copy-VerifiedActionEpf $lastRun.FullName $deployActionEpf $prodActions.sha256
+        if ($Resume -and -not $resumeBeforeWrite) { Assert-ResumeProgress }
+    }
+}
+if ($Resume -and $null -ne $resumeSource.PSObject.Properties['deferredActions']) {
+    if ($null -eq $actionPlan) { $actionPlan = [pscustomobject]@{Ids=@();Deferred=[ordered]@{}} }
+    foreach ($row in $resumeSource.deferredActions.PSObject.Properties) { $actionPlan.Deferred[$row.Name] = $row.Value }
 }
 if ($null -ne $lastRun -and $null -ne $lastVerdict -and -not $Rollback) {
     $verdictBytes = [IO.File]::ReadAllBytes((Join-Path $lastRun.FullName 'verdict.json'))
@@ -7566,6 +7723,7 @@ elseif ($mode -ne 'rollback') { $confirmLines.Add('Гейт: прогонов н
 if ($riskReason) { $confirmLines.Add(("Выпуск с красным гейтом, причина: {0}" -f $riskReason)) }
 if ($mode -ne 'rollback' -and $checkedNote) { $confirmLines.Add(("Проверка: {0}" -f $checkedNote)) }
 if ($null -ne $prodActions) { $confirmLines.Add(('Действия прогона {0}: {1}' -f $lastRun.Name, ($prodActions.ids -join ', '))) }
+if ($null -ne $actionPlan -and $actionPlan.Deferred.Count) { $confirmLines.Add(('Отложены до установки зависимостей: ' + ($actionPlan.Deferred.Keys -join ', '))) }
 if (-not $Prepare -and $deniedFrom -ne $deniedTo) { $confirmLines.Add(("Окно обновления: {0}" -f (Get-DeployWindowText))) } # ** Хлебников С.Ю. 20261124
 Show-UiTitle -Text ("Перед записью в {0}" -f $script:ProdBase) -Kind 'warn' -More $confirmLines.ToArray()
 Write-RunLog ('Сводка перед подтверждением: ' + ($confirmLines -join ' | '))
@@ -8376,9 +8534,18 @@ if ($outcome -eq 'updated' -and $null -ne $prodActions) {
         if (-not (Get-JsonValue $snapshot 'ok' $false)) { throw 'нет снимка состава проверенной базы' }
         $current = Get-ExtensionStates -BaseName $script:ProdBase -User $script:ProdUser -Password $script:ProdPassword
         if (-not $current.Ok) { throw ('состав рабочей базы не прочитан: ' + $current.Error) }
-        Assert-ActionExtensionState $snapshot $current @{}
+        if ($null -eq $actionPlan) { Assert-ActionExtensionState $snapshot $current @{} }
         $testedProcs = @(Get-JsonValue $lastVerdict 'kitProcessings' @() | Where-Object { $_ })
-        if ($testedProcs.Count -gt 0) {
+        if ($null -ne $actionPlan) {
+            $lockedDone = @{}
+            $progress = Read-ProdActionProgress $prodActions
+            if ($progress.Ok -and $progress.Result -is [hashtable]) { $lockedDone = $progress.Result }
+            $requiresFiles = @($prodActions.ids | Where-Object { -not $lockedDone.ContainsKey($_) -and @($prodActions.dependencies.$_ -clike 'processing/*').Count })
+            $actualProcs = $null
+            if ($requiresFiles.Count) { $actualProcs = Export-Processings -BaseName $script:ProdBase -User $script:ProdUser -Password $script:ProdPassword -Dir (Join-Path $workActions 'compare') }
+            $lockedPlan = Get-ReleaseActionPlan $lastVerdict $current @{} $actualProcs @() $prodActions.ids $lockedDone
+            if ($lockedPlan.Deferred.Count) { throw ('После записи изменилась зависимость действия: ' + ($lockedPlan.Deferred.Values -join ' ')) }
+        } elseif ($testedProcs.Count -gt 0) {
             $actualProcs = Export-Processings -BaseName $script:ProdBase -User $script:ProdUser -Password $script:ProdPassword -Dir (Join-Path $workActions 'compare')
             if (-not $actualProcs.Ok) { throw ('не удалось сверить состав обработок: ' + $actualProcs.Error) }
             $problems = @(Get-ActionProcessingProblems $lastVerdict $actualProcs @() @() $tempProcExport -AfterWrite)
@@ -8393,6 +8560,9 @@ if ($outcome -eq 'updated' -and $null -ne $prodActions) {
                 ('branch=' + $prodActions.branch), ('gate=' + $lastVerdict.gateVersion), ('done=' + $prodActions.done),
                 ('history=' + $prodActions.history), ('items=' + ((@($selected | ForEach-Object { $_.Name }) + @($selectedProcessings | ForEach-Object { $_.ObjName })) -join ', ')))
             $params += @($prodActions.ids | ForEach-Object { 'action=' + $_ })
+            if ($null -ne $actionPlan -and $prodActions.ids.Count -ne $lastVerdict.verifiedActions.ids.Count) {
+                $params += @($lastVerdict.verifiedActions.ids | ForEach-Object { 'compiled=' + $_ })
+            }
             [IO.File]::WriteAllLines($paramsFile, [string[]]$params, $Utf8Bom)
             if (Test-Path -LiteralPath $outFile) { throw 'в каталоге этого запуска уже есть результат действий' }
             Assert-ProdActionLock
@@ -8852,7 +9022,7 @@ if ($outcome -eq 'updated') {
     # вопрос может ждать ответа долго, а пользователи и регламентные задания ждать не должны). Выпуск несмотря на гейт -
     # эталон не трогается: падения останутся новыми, пока их не исправят или не примут вручную. Жёлтый, ещё не
     # принятый - вопрос, по умолчанию «не принимать». Зелёный - как раньше (нового в нём нет).
-    if ($mode -eq '1' -and $null -ne $lastRun) {
+    if ($mode -eq '1' -and $null -ne $lastRun -and ($null -eq $actionPlan -or -not $actionPlan.Deferred.Count)) {
         $lastVerdictText = [string](Get-JsonValue $lastVerdict 'verdict' '')
         $lastAccepted = Test-Path -LiteralPath (Join-Path $lastRun.FullName 'accepted.txt')
         if ($riskAccepted) {
@@ -8871,7 +9041,7 @@ if ($outcome -eq 'updated') {
         }
     }
     # Отметка в папке прогона: его комплект выпущен в рабочую этим обновлением (вердикт прогона не меняется).
-    if ($null -ne $lastRun -and $mode -ne 'rollback') {
+    if ($null -ne $lastRun -and $mode -ne 'rollback' -and ($null -eq $actionPlan -or -not $actionPlan.Deferred.Count)) {
         $releasedLine = ("time={0}`tdeploy={1}`tbase={2}`tmode={3}`tuser={4}`triskAccepted={5}`treason={6}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $runId, $script:ProdBase, $mode, $env:USERNAME, [int][bool]$riskAccepted, ($riskReason -replace '[\t\r\n]+', ' '))
         try { [System.IO.File]::AppendAllText((Join-Path $lastRun.FullName 'released.txt'), $releasedLine + "`r`n", $Utf8Bom) }
         catch { Write-Line ("Отметка выпуска в прогоне {0} не записалась: {1}" -f $lastRun.Name, $_.Exception.Message) 'Yellow' }
@@ -8885,6 +9055,7 @@ if ($outcome -eq 'updated') {
 $summary = New-Object System.Collections.Generic.List[string]
 $summary.Add($reportTitle)
 $summary.Add(('Итог: ' + $outcomeNames[$outcome]))
+if ($null -ne $actionPlan -and $actionPlan.Deferred.Count) { $summary.Add(('Отложены до установки зависимостей: ' + ($actionPlan.Deferred.Keys -join ', '))) }
 if ($Resume) { $summary.Add(('Продолжение исходного выпуска ' + $resumeOf)) }
 if ($resumeCardWork) { $summary.Add(("Резервные копии записанных в этой попытке карточек — в {0}. Копии ранее применённых объектов — в исходных установках. Откатывай попытки в обратном порядке." -f $beforeDir)) }
 if ($riskAccepted) { $summary.Add(('Несмотря на гейт: ' + ($gateRisks -join '; '))) }
@@ -8978,6 +9149,11 @@ if ($null -ne $script:ProdClosedAt -and $null -ne $script:ProdOpenedAt) {
     $record['downtimeSec'] = [int][Math]::Max(0, ([datetime]$script:ProdOpenedAt - [datetime]$script:ProdClosedAt).TotalSeconds)
 }
 if ($null -ne $prodActions) { $record['actions'] = [ordered]@{ ids = @($prodActions.ids); sha256 = $prodActions.sha256; gateRun = $lastRun.Name; result = 'actions\result.txt' } }
+if ($null -ne $actionPlan) {
+    $record['plannedActionIds'] = @($actionPlan.Ids)
+    $record['deferredActions'] = $actionPlan.Deferred
+    if ($actionPlan.Deferred.Count) { Write-Line ('Действия отложены: ' + ($actionPlan.Deferred.Keys -join ', ')) 'Yellow' }
+}
 if ($null -ne $plainLogin) { $record['plainLogin'] = [ordered]@{ status = $plainLogin.Status; text = $plainLogin.Text } }
 if ($outcome -eq 'updated' -and $mode -notin @('rollback','asis') -and @($light | Where-Object Status -eq 'FAIL').Count) {
     $record['pendingStep'] = 'checks'

@@ -1,5 +1,26 @@
 ﻿#requires -Version 5.1
 # Протокол общей обработки действий в тестовой и рабочей базах.
+function Assert-GateActionDependencies {
+    param($Dependencies, [string[]]$Ids)
+    if ($Dependencies -isnot [pscustomobject]) { throw 'actions/dependencies.json: нужен объект с идентификаторами действий.' }
+    $known = @{}
+    foreach ($id in $Ids) {
+        $row = $Dependencies.PSObject.Properties[$id]
+        if ($null -eq $row -or $row.Name -cne $id -or $row.Value -isnot [array]) {
+            throw ("actions/dependencies.json: для {0} нужен список зависимостей (пустой для самостоятельного действия)." -f $id)
+        }
+        foreach ($dep in $row.Value) {
+            if ($dep -isnot [string] -or ($dep -cnotmatch '^(extension|processing)/[\p{L}_][\p{L}\p{Nd}_]*$' -and
+                ($dep -cnotmatch '^after/(.+)$' -or -not $known.ContainsKey($Matches[1])))) {
+                throw ("Действие {0}: неизвестная зависимость «{1}». Укажите расширение, файл или предшествующее действие." -f $id,$dep)
+            }
+        }
+        $known[$id] = $true
+    }
+    foreach ($row in $Dependencies.PSObject.Properties) {
+        if (-not $known.ContainsKey($row.Name)) { throw ("actions/dependencies.json: нет действия {0} в комплекте." -f $row.Name) }
+    }
+}
 # ** Хлебников С.Ю. 20261124 Основная ошибка и её причина. Полный стек остаётся в исходном файле 1С.
 function Get-ActionErrorSummary {
     param([string]$Reason, [string[]]$Secrets = @())
