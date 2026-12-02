@@ -3158,20 +3158,165 @@ function Update-SelfCheckEpf {
     Write-Line ("  обработка самопроверки собрана из поставки: {0} (прежняя - {0}.old)" -f $selfCheckEpf) 'Green'
 }
 
+# ** Хлебников С.Ю. 20261202 Снимок расширений и обработок за одно COM-соединение; SHA-256 файлов - в памяти 1С через DataHashing (с откатом на запись во временный файл).
+function Get-BaseSnapshotData {
+    param([string]$BaseName, [string]$User, [string]$Password, [string]$Dir)
+    New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+    $reader = {
+        param([string]$Line, [string]$Dir, [string]$FakeScript, [string]$FakeFile, [string[]]$ExcludedProcessings)
+        if ($FakeScript) { . $FakeScript; $connector = New-FakeComConnector $FakeFile }
+        else { $connector = New-Object -ComObject V83.COMConnector }
+        $member = {
+            param($Object, [string]$Name, [object[]]$Arguments = $null)
+            if ($null -eq $Object) { throw ("нет объекта, у которого брать «{0}»" -f $Name) }
+            if ([Runtime.InteropServices.Marshal]::IsComObject($Object)) {
+                $flags = [System.Reflection.BindingFlags]::GetProperty
+                $raw = $null
+                if ($null -ne $Arguments) {
+                    $flags = [System.Reflection.BindingFlags]::InvokeMethod
+                    $raw = New-Object 'object[]' $Arguments.Count
+                    for ($k = 0; $k -lt $Arguments.Count; $k++) { if ($null -ne $Arguments[$k]) { $raw[$k] = $Arguments[$k].PSObject.BaseObject } }
+                }
+                $comType = [type]::GetType('System.__ComObject')
+                if ($null -eq $comType) { $comType = $Object.GetType() }
+                try { return , ($comType.InvokeMember($Name, $flags, $null, $Object, $raw)) }
+                catch {
+                    $memberError = $_.Exception
+                    while ($null -ne $memberError.InnerException) { $memberError = $memberError.InnerException }
+                    throw ("{0}: {1}" -f $Name, [string]$memberError.Message)
+                }
+            }
+            if ($null -ne $Arguments) { return , ($Object.$Name.Invoke($Arguments)) }
+            return , ($Object.$Name)
+        }
+        $connection = $null
+        $extItems = @{}
+        $procFound = New-Object System.Collections.Generic.List[object]
+        $stage = 'подключение'
+        try {
+            try { $connection = $connector.Connect($Line) }
+            catch {
+                $connectError = $_.Exception
+                while ($null -ne $connectError.InnerException) { $connectError = $connectError.InnerException }
+                throw ([string]$connectError.Message)
+            }
+            if ($null -eq $connection) { throw 'внешнее соединение не вернуло объект соединения' }
+
+            $stage = 'расширения'
+            $manager = $null
+            $managerError = ''
+            foreach ($managerName in @('ConfigurationExtensions', 'РасширенияКонфигурации')) {
+                try { $manager = & $member $connection $managerName }
+                catch { $manager = $null; $managerError = [string]$_.Exception.Message }
+                if ($null -ne $manager) { break }
+            }
+            if ($null -eq $manager) {
+                if (-not $managerError) { $managerError = 'свойство пустое' }
+                throw ('расширения не прочитаны: РасширенияКонфигурации недоступны через внешнее соединение: {0} (диагностика - .\deploy.ps1 -ComCheck)' -f $managerError)
+            }
+            $list = $null
+            $source = $null
+            try { $source = & $member (& $member $connection 'ConfigurationExtensionsSource') 'Database' } catch { $source = $null }
+            if ($null -ne $source) { try { $list = & $member $manager 'Get' @((& $member $connection 'NewObject' @('Structure')), $source) } catch { $list = $null } }
+            if ($null -eq $list) { $list = & $member $manager 'Get' @() }
+            if ($null -eq $list) { throw 'расширения не прочитаны: РасширенияКонфигурации.Получить() вернул пусто' }
+            $count = [int](& $member $list 'Count' @())
+            for ($i = 0; $i -lt $count; $i++) {
+                $extension = & $member $list 'Get' @($i)
+                $hash = ''
+                try { $hash = [string](& $member $connection 'Base64String' @((& $member $extension 'HashSum'))) } catch { $hash = '' }
+                $extItems[[string](& $member $extension 'Name')] = [pscustomobject]@{ Version = [string](& $member $extension 'Version'); Hash = $hash }
+            }
+
+            $stage = 'обработки'
+            $query = $connection.NewObject('Query')
+            $query.Text = 'ВЫБРАТЬ Спр.Наименование КАК Title, Спр.ИмяОбъекта КАК ObjName, Спр.Версия КАК Version, ' +
+                'ПРЕДСТАВЛЕНИЕ(Спр.Вид) КАК Kind, Спр.ХранилищеОбработки КАК Storage, Спр.ПометкаУдаления КАК Deleted, ' +
+                'ПРЕДСТАВЛЕНИЕ(Спр.Публикация) КАК Use, Спр.БезопасныйРежим КАК SafeMode, Спр.Ссылка КАК Ref ' +
+                'ИЗ Справочник.ДополнительныеОтчетыИОбработки КАК Спр ГДЕ НЕ Спр.ПометкаУдаления'
+            $selection = $query.Execute().Select()
+            $shaEnum = $null
+            if ([Runtime.InteropServices.Marshal]::IsComObject($connection)) {
+                try {
+                    $hashFunc = & $member $connection 'HashFunction'
+                    $shaEnum = & $member $hashFunc 'SHA256'
+                } catch { $shaEnum = $null }
+            }
+            $sha = [System.Security.Cryptography.SHA256]::Create()
+            try {
+                while ($selection.Next()) {
+                    $objName = [string]$selection.Get(1)
+                    $version = [string]$selection.Get(2)
+                    if (-not $objName -or $objName -in $ExcludedProcessings) { continue }
+                    $storage = $selection.Get(4)
+                    if ($null -eq $storage -or $storage -is [System.DBNull]) { continue }
+                    $data = $storage.Get()
+                    if ($null -eq $data -or $data -is [System.DBNull]) { continue }
+                    $refId = [guid]::Parse([string]$connection.String($selection.Get(8).UUID())).ToString()
+                    $hash = ''
+                    if ($null -ne $shaEnum) {
+                        try {
+                            $hasher = & $member $connection 'NewObject' @('DataHashing', $shaEnum)
+                            $null = & $member $hasher 'Append' @($data)
+                            $sumData = & $member $hasher 'HashSum'
+                            $hex = [regex]::Replace(([string](& $member $connection 'GetHexStringFromBinaryData' @($sumData))).ToUpperInvariant(), '[^0-9A-F]', '')
+                            if ($hex.Length -eq 64) { $hash = [regex]::Replace($hex, '(..)(?!$)', '$1-') }
+                        } catch { $hash = '' }
+                    }
+                    if (-not $hash) {
+                        $tmpFile = Join-Path $Dir ($refId + '.bin')
+                        $data.Write($tmpFile)
+                        if (-not (Test-Path -LiteralPath $tmpFile)) { continue }
+                        $hash = [System.BitConverter]::ToString($sha.ComputeHash([System.IO.File]::ReadAllBytes($tmpFile)))
+                        Remove-Item -LiteralPath $tmpFile -Force -ErrorAction SilentlyContinue
+                    }
+                    $procFound.Add([pscustomobject]@{ ObjName = $objName; Version = $version; Hash = $hash; Ref = $refId })
+                }
+            }
+            finally { $sha.Dispose() }
+        }
+        catch {
+            if ($stage -eq 'обработки' -and [string]$_.Exception.Message -notlike 'обработки не выгружены:*') {
+                throw ('обработки не выгружены: ' + [string]$_.Exception.Message)
+            }
+            throw
+        }
+        finally {
+            foreach ($comObject in @($connection, $connector)) {
+                if ($null -ne $comObject -and [Runtime.InteropServices.Marshal]::IsComObject($comObject)) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($comObject) }
+            }
+            [GC]::Collect()
+            [GC]::WaitForPendingFinalizers()
+        }
+        return [pscustomobject]@{ Extensions = $extItems; Processings = @($procFound.ToArray()) }
+    }
+    $call = Invoke-UiBackground -ProgressTitle ("Снимок расширений и обработок {0}" -f $BaseName) -Script $reader `
+        -Arguments @((Get-ComConnectionLine $BaseName $User $Password), $Dir, $script:FakeComScript, [string]$env:CI_FAKE_COM, $excludedProcessings) `
+        -Title ("Снимок {0}" -f $BaseName) -TimeoutSec ($comTimeoutSec * 3)
+    $message = $call.Error
+    if ($Password -and $message) { $message = $message.Replace($Password, '***') }
+    if (-not $call.Ok -or $null -eq $call.Result) {
+        if (-not $message) { $message = 'внешнее соединение ничего не вернуло' }
+        if (Test-SessionLockError $message) { $message = 'Начало сеанса с информационной базой запрещено' }
+        Write-RunLog ("Снимок {0} через COM не снят: {1}" -f $BaseName, $message)
+        return [pscustomobject]@{ Ok = $false; Error = $message; Extensions = @{}; Processings = @() }
+    }
+    return [pscustomobject]@{ Ok = $true; Error = ''; Extensions = $call.Result.Extensions; Processings = @($call.Result.Processings | Where-Object { $null -ne $_ }) }
+}
+# ** Хлебников С.Ю. 20261202 конец
+
 # ** Хлебников С.Ю. 20261120 Снимок «что проверено» (#27): расширения - хеш-сумма конфигурации из базы, обработки -
 # хеш файла справочника. Ошибка - в файле (ok = false), а не исключением: прогон гейта от снимка не зависит.
 if ($SnapshotTemp) {
     $snapshot = [ordered]@{ time = (Get-Date).ToString('yyyy-MM-ddTHH:mm:ss'); base = $script:TempBase; ok = $false; error = ''; extensions = [ordered]@{}; processings = [ordered]@{}; processingCards = [ordered]@{} }
     try {
-        $snapStates = Get-ExtensionStates -BaseName $script:TempBase -User $script:TempUser -Password $script:TempPassword
-        if (-not $snapStates.Ok) { throw ('расширения не прочитаны: ' + $snapStates.Error) }
-        foreach ($snapName in @($snapStates.Items.Keys | Sort-Object)) {
-            $snapItem = $snapStates.Items[$snapName]
+        $snapData = Get-BaseSnapshotData -BaseName $script:TempBase -User $script:TempUser -Password $script:TempPassword -Dir (Join-Path $script:RunDir 'snapshot')
+        if (-not $snapData.Ok) { throw $snapData.Error }
+        foreach ($snapName in @($snapData.Extensions.Keys | Sort-Object)) {
+            $snapItem = $snapData.Extensions[$snapName]
             $snapshot.extensions[[string]$snapName] = [ordered]@{ version = [string]$snapItem.Version; hash = [string]$snapItem.Hash }
         }
-        $snapExport = Export-Processings -BaseName $script:TempBase -User $script:TempUser -Password $script:TempPassword -Dir (Join-Path $script:RunDir 'snapshot')
-        if (-not $snapExport.Ok) { throw ('обработки не выгружены: ' + $snapExport.Error) }
-        foreach ($snapProc in @($snapExport.Items | Sort-Object ObjName)) {
+        foreach ($snapProc in @($snapData.Processings | Sort-Object ObjName)) {
             $snapshot.processingCards[[string]$snapProc.Ref] = [ordered]@{ name = $snapProc.ObjName; version = $snapProc.Version; hash = $snapProc.Hash }
             $snapshot.processings[[string]$snapProc.ObjName] = [ordered]@{ version = [string]$snapProc.Version; hash = [string]$snapProc.Hash }
         }

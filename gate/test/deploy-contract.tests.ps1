@@ -1077,5 +1077,193 @@ function New-ActionsKit {
             Check ($singleLink.Agent.Closed.Count -eq 1 -and $singleLink.Agent.Closed[0] -eq ('{0}/{1}' -f $a.ClusterId, $a.BaseId)) 'положительный контроль: ожидаемый сеанс не завершён или выбран другой UUID'
 
         }
+    },
+    # ** Хлебников С.Ю. 20261202 Оптимизации прогонов гейта: пустая база сборки EPF, кеш действий,
+    # фоновая очередь CheckOnly с неблокирующей подсказкой, пропуск лишних дампов и ignoreext в отпечатке.
+    @{
+        Name = 'gate-fast-epf-empty-ib-and-actions-cache'
+        Text = 'сборка обработок в пустой файловой базе: без cfg: идёт в empty-ib, с cfg: — в основную базу; на processing-only канарейка не пересобирается; действия кешируются в tools\cache и сбрасываются при правке'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name -Config @{ ActionsRegister = 'ВыполненныеДействия'; HistoryRegister = 'ИсторияЗагрузок' }
+            $src = Join-Path $sb 'tools\src'
+            foreach ($toolName in @('ВыполнитьПослеОбновления', 'Канарейка')) {
+                New-Item -ItemType Directory -Path (Join-Path $src ($toolName + '\Ext')) -Force | Out-Null
+                [System.IO.File]::WriteAllText((Join-Path $src ($toolName + '.xml')), ('<MetaDataObject><ExternalDataProcessor><Properties><Name>' + $toolName + '</Name></Properties></ExternalDataProcessor></MetaDataObject>'), $utf8)
+                [System.IO.File]::WriteAllText((Join-Path $src ($toolName + '\Ext\ObjectModule.bsl')), 'Процедура А() КонецПроцедуры', $utf8)
+            }
+            New-ActionsTemplate $sb
+
+            # 1) Processing-only без cfg: — создаётся empty-ib, Канарейка пропускается, сборка идёт через empty-ib.
+            $fastXml = Add-InboxFile $sb 'Быстрая\Быстрая.xml' ($epfDump.Replace('Печать', 'Быстрая'))
+            $r1 = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f (Split-Path -Parent $fastXml))
+            Check-Common $r1; Check-Verdict $r1 'GREEN' 0
+            Check ((Get-Calls $r1 @('CREATEINFOBASE', 'empty-ib')).Count -eq 1) 'пустая база tools\empty-ib не создана'
+            $builds1 = Get-Calls $r1 @('/LoadExternalDataProcessorOrReportFromFiles')
+            Check (@($builds1 | Where-Object { $_.Line -match 'Канарейка' }).Count -eq 0) 'на комплекте только обработок пересобиралась Канарейка'
+            $selfBuild1 = @($builds1 | Where-Object { $_.Line -match 'ВыполнитьПослеОбновления' })
+            $fastBuild1 = @($builds1 | Where-Object { $_.Line -match 'Быстрая\.xml' })
+            Check ($selfBuild1.Count -eq 1 -and $selfBuild1[0].Line.Contains('\tools\empty-ib')) 'ВыполнитьПослеОбновления собиралась не через empty-ib'
+            Check ($fastBuild1.Count -eq 1 -and $fastBuild1[0].Line.Contains('\tools\empty-ib')) 'обработка без cfg: собиралась не через empty-ib'
+
+            # 2) Комплект с расширением (.cfe) + обработкой с cfg: + действия: Канарейка собирается в empty-ib, обработка с cfg: — в основной базе, действия — в empty-ib и кладутся в кеш.
+            Start-Sleep -Seconds 2
+            Reset-FakeState $sb
+            $kit2 = New-ActionsKit $sb 'kit2' -Cfe -Actions @{ '20261202-01-тест' = (New-ActionText 'Тест' 'А = 1;') }
+            New-Item -ItemType Directory -Path (Join-Path $kit2 'Типовая') -Force | Out-Null
+            $cfgXml = $epfDump.Replace('Печать', 'Типовая').Replace('</Properties>', '</Properties><Attribute><Type>cfg:CatalogRef.Номенклатура</Type></Attribute>')
+            [System.IO.File]::WriteAllText((Join-Path $kit2 'Типовая\Типовая.xml'), $cfgXml, $utf8Bom)
+            $r2 = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f $kit2) -Fake @{ actions = @(@{ already = @('20261202-01-тест') }) }
+            Check-Common $r2; Check-Verdict $r2 'GREEN' 0
+            $builds2 = Get-Calls $r2 @('/LoadExternalDataProcessorOrReportFromFiles')
+            $canary2 = @($builds2 | Where-Object { $_.Line -match 'Канарейка' })
+            $typed2 = @($builds2 | Where-Object { $_.Line -match 'Типовая\.xml' })
+            $act2 = @($builds2 | Where-Object { $_.Line -match 'ДействияПослеОбновления\.xml' })
+            Check ($canary2.Count -eq 1 -and $canary2[0].Line.Contains('\tools\empty-ib')) 'Канарейка не собралась через empty-ib при первом нужном прогоне'
+            Check ($typed2.Count -eq 1 -and -not $typed2[0].Line.Contains('\tools\empty-ib') -and $typed2[0].Line.Contains('erp_temp_test')) ("обработка с cfg: пошла не в основную базу (count={0}, line={1})" -f $typed2.Count, $(if ($typed2.Count -gt 0) { $typed2[0].Line } else { '' }))
+            Check ($act2.Count -eq 1 -and $act2[0].Line.Contains('\tools\empty-ib')) 'ДействияПослеОбновления собиралась не через empty-ib'
+            $cacheFiles = @(Get-ChildItem -LiteralPath (Join-Path $sb 'tools\cache') -Filter 'actions-*.epf' -ErrorAction SilentlyContinue)
+            Check ($cacheFiles.Count -ge 1) ("в tools\cache ожидался кеш действий, нашли {0}" -f $cacheFiles.Count)
+
+            # 3) Повтор с тем же текстом действия: попадание в кеш (0 сборок ДействияПослеОбновления).
+            Start-Sleep -Seconds 2
+            Reset-FakeState $sb
+            $kit3 = New-ActionsKit $sb 'kit3' -Actions @{ '20261202-01-тест' = (New-ActionText 'Тест' 'А = 1;') }
+            $r3 = Invoke-Script -Sandbox $sb -Arguments ('-ActionsDir "{0}" -OnNotGreen Keep' -f (Join-Path $kit3 'actions')) -Fake @{ actions = @(@{ already = @('20261202-01-тест') }) }
+            Check-Common $r3; Check-Verdict $r3 'GREEN' 0
+            $act3 = Get-Calls $r3 @('/LoadExternalDataProcessorOrReportFromFiles', 'ДействияПослеОбновления')
+            Check ($act3.Count -eq 0) ("повтор с теми же действиями пересобирал EPF ({0} раз)" -f $act3.Count)
+
+            # 4) Изменился текст действия: промах кеша, пересборка через empty-ib.
+            Start-Sleep -Seconds 2
+            Reset-FakeState $sb
+            $kit4 = New-ActionsKit $sb 'kit4' -Actions @{ '20261202-01-тест' = (New-ActionText 'Тест' 'А = 2;') }
+            $r4 = Invoke-Script -Sandbox $sb -Arguments ('-ActionsDir "{0}" -OnNotGreen Keep' -f (Join-Path $kit4 'actions')) -Fake @{ actions = @(@{ already = @('20261202-01-тест') }) }
+            Check-Common $r4; Check-Verdict $r4 'GREEN' 0
+            $act4 = Get-Calls $r4 @('/LoadExternalDataProcessorOrReportFromFiles', 'ДействияПослеОбновления')
+            Check ($act4.Count -eq 1 -and $act4[0].Line.Contains('\tools\empty-ib')) 'после правки действия обработка не пересобралась через empty-ib'
+        }
+    },
+    @{
+        Name = 'gate-parallel-checkconfig-queue-and-remind'
+        Text = 'очередь фоновой проверки CheckOnly по нескольким расширениям, неблокирующий совет на старте раз в N прогонов и сброс счётчика при -FullCheckConfig'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name -Config @{ CheckOnly = @('Адаптация', 'Доработки'); FullCheckRemindRuns = 2 }
+            $f1 = Add-InboxFile $sb $cfeName
+            $r1 = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f $f1) -Fake @{ designer = @(@{ match = @('/CheckConfig', 'Адаптация'); sleep = 2 }) }
+            Check-Common $r1; Check-Verdict $r1 'GREEN' 0
+            $cc1 = Get-Calls $r1 @('/CheckConfig')
+            Check ($cc1.Count -eq 2) ("ожидали 2 проверки CheckOnly, было {0}" -f $cc1.Count)
+            Check (@($cc1 | Where-Object { $_.Line.Contains('-AllExtensions') }).Count -eq 0) 'с CheckOnly запускалась проверка -AllExtensions'
+            Check (@($r1.Output | Where-Object { $_ -match 'Совет: полная проверка всех расширений' }).Count -eq 0) 'на 1-м прогоне подсказка появилась слишком рано'
+
+            Start-Sleep -Seconds 2
+            Reset-FakeState $sb
+            $f2 = Add-InboxFile $sb $cfeName
+            $r2 = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f $f2)
+            Check-Common $r2; Check-Verdict $r2 'GREEN' 0
+            Check (@($r2.Output | Where-Object { $_ -match 'Совет: полная проверка всех расширений' }).Count -eq 0) 'на 2-м прогоне (после 1) подсказка появилась слишком рано'
+
+            # На 3-м прогоне уже накоплено 2 прогона без полной проверки: на старте неблокирующий совет, вопросов нет.
+            Start-Sleep -Seconds 2
+            Reset-FakeState $sb
+            $f3 = Add-InboxFile $sb $cfeName
+            $r3 = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f $f3)
+            Check-Common $r3; Check-Verdict $r3 'GREEN' 0
+            Check (@($r3.Output | Where-Object { $_ -match 'Совет: полная проверка всех расширений \(-FullCheckConfig\) не выполнялась уже 2 прогонов' }).Count -eq 1) 'не показан неблокирующий совет на старте после FullCheckRemindRuns прогонов'
+
+            # Запуск с -FullCheckConfig: выполняется -AllExtensions, счётчик обнуляется.
+            Start-Sleep -Seconds 2
+            Reset-FakeState $sb
+            $f4 = Add-InboxFile $sb $cfeName
+            $r4 = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -FullCheckConfig -OnNotGreen Keep' -f $f4)
+            Check-Common $r4; Check-Verdict $r4 'GREEN' 0
+            $cc4 = Get-Calls $r4 @('/CheckConfig')
+            Check ($cc4.Count -eq 1 -and $cc4[0].Line.Contains('-AllExtensions')) 'ключ -FullCheckConfig не запустил проверку -AllExtensions'
+            $counterFile = Join-Path $sb 'baseline\erp_temp_test\checkconfig.full.txt'
+            Check ((Test-Path -LiteralPath $counterFile) -and ([System.IO.File]::ReadAllText($counterFile, $utf8) -match 'runs_since_full=0')) 'после -FullCheckConfig счётчик runs_since_full не обнулился'
+        }
+    },
+    @{
+        Name = 'gate-dumps-skip-xml-and-unchanged-hash'
+        Text = 'выгрузка расширений в dumps: расширение из XML-комплекта копируется без конфигуратора, расширение с неизменным хешем не выгружается повторно, при смене хеша — выгружается'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name
+            $ns = 'xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20"'
+            $extXml = Add-InboxFile $sb 'Адаптация_src\Configuration.xml' ('<MetaDataObject ' + $ns + '><Configuration><Properties><Name>Адаптация</Name></Properties></Configuration></MetaDataObject>')
+            $null = Add-InboxFile $sb 'Адаптация_src\CommonModules\Тест\Ext\Module.bsl' 'Процедура Проба() КонецПроцедуры'
+            $extInfo1 = @('Адаптация|1|active|hashA1', 'Доработки|1|active|hashB1')
+            $r1 = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f (Split-Path -Parent $extXml)) -Fake @{ selfcheck = @(@{ ext = $extInfo1 }, @{ ext = $extInfo1; fingerprint = 'p1' }) }
+            Check-Common $r1; Check-Verdict $r1 'GREEN' 0
+            $dumps1 = Get-Calls $r1 @('/DumpConfigToFiles')
+            Check (@($dumps1 | Where-Object { $_.Line.Contains('-Extension Адаптация') }).Count -eq 0) 'расширение, загруженное из XML, лишний раз выгружалось конфигуратором'
+            Check (@($dumps1 | Where-Object { $_.Line.Contains('-Extension Доработки') }).Count -eq 1) 'нетронутое расширение без маркера хеша не выгрузилось в первый раз'
+            Check (Test-Path -LiteralPath (Join-Path $sb 'baseline\erp_temp_test\dump\Адаптация\CommonModules\Тест\Ext\Module.bsl')) 'исходник XML-расширения не скопирован в dumps'
+            $hashFileB = Join-Path $sb 'baseline\erp_temp_test\dump\Доработки\dump-hash.txt'
+            Check ((Test-Path -LiteralPath $hashFileB) -and ([System.IO.File]::ReadAllText($hashFileB, $utf8).Trim() -eq 'hashB1')) 'не сохранён dump-hash.txt для Доработки'
+
+            # 2) В следующем прогоне грузим .cfe для Адаптация, а Доработки с тем же хешем hashB1 — Доработки пропускает дамп.
+            Start-Sleep -Seconds 2
+            Reset-FakeState $sb
+            $f2 = Add-InboxFile $sb $cfeName
+            $extInfo2 = @('Адаптация|2|active|hashA2', 'Доработки|1|active|hashB1')
+            $r2 = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f $f2) -Fake @{ selfcheck = @(@{ ext = $extInfo1; fingerprint = 'p1' }, @{ ext = $extInfo2; fingerprint = 'p2' }) }
+            Check-Common $r2; Check-Verdict $r2 'GREEN' 0
+            $dumps2 = Get-Calls $r2 @('/DumpConfigToFiles')
+            Check (@($dumps2 | Where-Object { $_.Line.Contains('-Extension Адаптация') }).Count -eq 1) 'обновлённое из .cfe расширение не выгрузилось'
+            Check (@($dumps2 | Where-Object { $_.Line.Contains('-Extension Доработки') }).Count -eq 0) 'расширение с неизменным хешем hashB1 выгружалось повторно'
+
+            # 3) Хеш Доработки изменился (hashB2) — обязано выгрузиться.
+            Start-Sleep -Seconds 2
+            Reset-FakeState $sb
+            $f3 = Add-InboxFile $sb $cfeName
+            $extInfo3 = @('Адаптация|2|active|hashA2', 'Доработки|2|active|hashB2')
+            $r3 = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f $f3) -Fake @{ selfcheck = @(@{ ext = $extInfo3; fingerprint = 'p3' }, @{ ext = $extInfo3; fingerprint = 'p4' }) }
+            Check-Common $r3; Check-Verdict $r3 'GREEN' 0
+            $dumps3 = Get-Calls $r3 @('/DumpConfigToFiles')
+            Check (@($dumps3 | Where-Object { $_.Line.Contains('-Extension Доработки') }).Count -eq 1) 'при смене хеша Доработки выгрузка не выполнилась'
+        }
+    },
+    @{
+        Name = 'gate-selfcheck-ignoreext-fingerprint'
+        Text = 'самопроверка получает ignoreext для тестовых и исключённых расширений, а сравнение отпечатка не считает их правки причиной переснимать «до»'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name -Config @{ UnitTestExtensions = @('ТестыРасш'); ExcludedExtensions = @('ЧужоеРасш') }
+            $f1 = Add-InboxFile $sb $cfeName
+            $ext1 = @('Адаптация|1|active|hashA1', 'Доработки|1|active|hashB1', 'ТестыРасш|1|active|hashT1', 'YAXUNIT|1|active|hashY1', 'ЧужоеРасш|1|active|hashE1')
+            $r1 = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f $f1) -Fake @{ selfcheck = @(@{ ext = $ext1; fingerprint = 'fp1' }, @{ ext = $ext1; fingerprint = 'fp1' }) }
+            Check-Common $r1; Check-Verdict $r1 'GREEN' 0
+            $scCalls = Get-Calls $r1 @('selfcheck', 'ignoreext=')
+            Check ($scCalls.Count -ge 1) 'в аргументы самопроверки не передан параметр ignoreext='
+            if ($scCalls.Count -ge 1) {
+                $line = $scCalls[0].Line
+                Check ($line.Contains('ТестыРасш') -and $line.Contains('YAXUNIT') -and $line.Contains('ЧужоеРасш')) ("в ignoreext= не все ожидаемые расширения: {0}" -f $line)
+            }
+
+            # Меняются только ТестыРасш и ЧужоеРасш (отпечаток fp1 не меняется, так как обработка их игнорирует): «до» не переснимается.
+            Start-Sleep -Seconds 2
+            Reset-FakeState $sb
+            $f2 = Add-InboxFile $sb $cfeName
+            $ext2 = @('Адаптация|1|active|hashA1', 'Доработки|1|active|hashB1', 'ТестыРасш|2|active|hashT2', 'YAXUNIT|1|active|hashY1', 'ЧужоеРасш|2|active|hashE2')
+            $r2 = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f $f2) -Fake @{ selfcheck = @(@{ ext = $ext2; fingerprint = 'fp1' }, @{ ext = $ext2; fingerprint = 'fp1' }) }
+            Check-Common $r2; Check-Verdict $r2 'GREEN' 0
+            $before2 = Get-Step $r2 'Самопроверка до загрузки'
+            Check ($null -ne $before2 -and [string]$before2.detail -like 'не запускалась*') ("«до» переснималась при неизменном отпечатке: {0}" -f $(if ($null -ne $before2) { $before2.detail } else { 'нет шага' }))
+
+            # Меняется рабочее расширение Адаптация + тестовое ТестыРасш: «до» переснимается, в причине названа Адаптация и не названы игнорируемые.
+            Start-Sleep -Seconds 2
+            Reset-FakeState $sb
+            $f3 = Add-InboxFile $sb $cfeName
+            $ext3 = @('Адаптация|2|active|hashA2', 'Доработки|1|active|hashB1', 'ТестыРасш|3|active|hashT3', 'YAXUNIT|1|active|hashY1', 'ЧужоеРасш|3|active|hashE3')
+            $r3 = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f $f3) -Fake @{ selfcheck = @(@{ ext = $ext3; fingerprint = 'fp2' }, @{ ext = $ext3; fingerprint = 'fp3' }) }
+            Check-Common $r3; Check-Verdict $r3 'GREEN' 0
+            $before3 = Get-Step $r3 'Самопроверка до загрузки'
+            $detail3 = $(if ($null -ne $before3) { [string]$before3.detail } else { '' })
+            Check ($detail3 -match 'Адаптация' -and -not $detail3.Contains('ТестыРасш') -and -not $detail3.Contains('ЧужоеРасш')) ("в причине переснятия «до» неверный состав расширений: {0}" -f $detail3)
+        }
     }
+    # ** Хлебников С.Ю. 20261202 конец
 )
