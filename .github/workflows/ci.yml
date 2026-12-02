@@ -10,8 +10,8 @@ permissions:
   contents: read
 
 jobs:
-  gate:
-    name: Скрипты, тесты без 1С, сборка
+  build:
+    name: Сборка, Go и проверка скриптов
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -49,6 +49,16 @@ jobs:
         working-directory: src/merge1c
         run: go build -o ../../gate/test/merge1c.exe .
 
+      - name: Передать бинарники шардам тестов
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-bins
+          path: |
+            gate/test/fake1c.exe
+            gate/test/merge1c.exe
+          retention-days: 1
+          if-no-files-found: error
+
       - name: Сборка
         shell: pwsh
         run: |
@@ -67,25 +77,56 @@ jobs:
           if ($bundle.Count -ne 1) { throw 'Expected exactly one gate ZIP' }
           & ./gate/test/portable-python-ci.ps1 -Bundle $bundle[0].FullName
 
-      - name: Тесты гейта без 1С (Windows PowerShell 5.1)
-        shell: powershell
-        run: |
-          & ./gate/test/tests.ps1 -TimeoutSec 600
-          exit $LASTEXITCODE
-
-      - name: Отчёт тестов
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: tests-last-run
-          path: gate/test/last-run.txt
-          if-no-files-found: ignore
-
       - uses: actions/upload-artifact@v4
         with:
           name: dist
           path: dist/*.zip
           if-no-files-found: error
+
+  tests:
+    name: Тесты гейта (${{ matrix.shard }}/8)
+    needs: [build]
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Скачать fake1c и merge1c
+        uses: actions/download-artifact@v4
+        with:
+          name: test-bins
+          path: gate/test
+
+      - name: Тесты гейта без 1С — шард ${{ matrix.shard }}/8 (Windows PowerShell 5.1)
+        shell: powershell
+        run: |
+          & ./gate/test/tests.ps1 -ShardIndex ${{ matrix.shard }} -ShardCount 8 -TimeoutSec 600
+          exit $LASTEXITCODE
+
+      - name: Отчёт тестов шарда ${{ matrix.shard }}
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tests-last-run-shard-${{ matrix.shard }}
+          path: gate/test/last-run.txt
+          if-no-files-found: ignore
+
+  gate:
+    name: Скрипты, тесты без 1С, сборка
+    needs: [build, tests]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Итог сборки и 8 шардов тестов
+        run: |
+          if [ "${{ needs.build.result }}" != "success" ] || [ "${{ needs.tests.result }}" != "success" ]; then
+            echo "Сборка (${{ needs.build.result }}) или шарды тестов (${{ needs.tests.result }}) не прошли."
+            exit 1
+          fi
+          echo "Сборка, проверки Go/PowerShell и все 8 шардов tests.ps1 пройдены."
 
   bsl:
     name: BSL Language Server
