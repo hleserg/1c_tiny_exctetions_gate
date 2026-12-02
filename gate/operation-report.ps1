@@ -239,6 +239,14 @@ function Start-GatePendingReports {
     } catch { Write-Warning 'Не удалось запустить досылку отчётов. Повторите publish.ps1 -Pending с профилем операции.' }
 }
 
+function Get-GateRunFilesRoute {
+    param([hashtable]$Settings)
+    $repo = [string]$Settings['RunFilesRepo']
+    if (-not $repo) { return 'disabled' }
+    $branch = [string](Get-PublishSetting $Settings 'RunFilesBranch' 'gate-runs')
+    return $repo.ToLowerInvariant() + '|' + $branch
+}
+
 function Add-GateRunReportRequest {
     param([string]$Directory, [ValidateSet('verdict','final','crash')][string]$Stage, [string]$Reason, [string]$Config, [hashtable]$Settings)
     $outbox = Join-Path $Directory 'dispatch'
@@ -247,7 +255,7 @@ function Add-GateRunReportRequest {
     if ($Stage -eq 'verdict') { $file = 'verdict.pending' }
     $safe = ''
     if ($Reason) { $safe = Protect-GateReportText $Reason (Get-PublishSecrets -Settings $Settings -Token '') }
-    Save-GateReportJson (Join-Path $outbox $file) @{kind=$Stage; reason=$safe; repo=$Settings['RunReportRepo']}
+    Save-GateReportJson (Join-Path $outbox $file) @{kind=$Stage; reason=$safe; repo=$Settings['RunReportRepo']; filesRoute=(Get-GateRunFilesRoute $Settings)}
     Start-GateReportProcess $Config DrainRun $Directory
 }
 
@@ -270,6 +278,7 @@ function Start-GateOperationReport {
         [IO.File]::WriteAllText((Join-Path $dir 'pid.txt'), $pidStamp)
         $secrets = Get-PublishSecrets -Settings $settings -Token ''
         $Launch['repo'] = $repo
+        $Launch['filesRoute'] = Get-GateRunFilesRoute $settings
         Save-GateReportJson (Join-Path $dir 'operation.json') $Launch
         $publisher = $null
         $sources = $null

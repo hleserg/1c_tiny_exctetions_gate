@@ -363,7 +363,8 @@ function Invoke-RunPublish {
         }
         if ($Stage -eq 'crash' -and $UiStopState.Stopping) {
             # После q отправка файлов не задерживает выход. Штатный -Pending дочитает эту запись.
-            Save-GateReportJson (Join-Path $script:PublishRunDir 'end.pending') @{ kind = 'crash'; reason = $Message }
+            $masked = Protect-GateReportText $Message (Get-PublishSecrets $cfg '')
+            Save-GateReportJson (Join-Path $script:PublishRunDir 'end.pending') @{kind='crash'; reason=$masked; repo=$cfg['RunReportRepo']; filesRoute=(Get-GateRunFilesRoute $cfg)}
             return
         }
         & $publishScript -RunDir $script:PublishRunDir -Stage $Stage -Message $Message -Config $configPath
@@ -5443,6 +5444,7 @@ if (-not ($Tests -or $SelfCheckGroup)) {
                 if ($null -ne $script:ResumeRequest) { $operation = 'resume' }
                 $launch = New-GateLaunchMetadata -Operation $operation
                 $launch['repo'] = [string]$cfg.RunReportRepo
+                $launch['filesRoute'] = Get-GateRunFilesRoute $cfg
                 Save-GateReportJson -Path (Join-Path $RunDir 'run-launch.json') -Value $launch
             }
             # pid.txt появляется последним: до этого оборванное продолжение досылается как отдельная операция.

@@ -94,12 +94,12 @@ function Get-PublishState {
     # Что хотели отправить (wanted) и что ушло (sent): verdict, final, crash, broken; message - причина остановки.
     # filesWanted, filesSent, filesError - то же для файлов прогона в git (RunFilesRepo).
     param([string]$Dir)
-    $state = [ordered]@{ wanted = ''; sent = ''; message = ''; error = ''; time = ''; filesWanted = ''; filesSent = ''; filesError = ''; sentPart = 0 }
+    $state = [ordered]@{ wanted = ''; sent = ''; message = ''; error = ''; time = ''; filesWanted = ''; filesSent = ''; filesError = ''; filesRoute = ''; sentPart = 0 }
     $text = Read-TextFile (Join-Path $Dir 'publish.json')
     if ($text) {
         try {
             $read = $text | ConvertFrom-Json
-            foreach ($name in @('wanted', 'sent', 'message', 'error', 'time', 'filesWanted', 'filesSent', 'filesError', 'sentPart')) {
+            foreach ($name in @('wanted', 'sent', 'message', 'error', 'time', 'filesWanted', 'filesSent', 'filesError', 'filesRoute', 'sentPart')) {
                 if ($null -ne $read.PSObject.Properties[$name]) { $state[$name] = [string]$read.$name }
             }
         }
@@ -319,6 +319,36 @@ function Get-JsonText {
     return [string]$Object.$Name
 }
 
+function Get-RunFilesBinding {
+    # Старые отчёты без назначения файлов по-прежнему доходят до issue.
+    # Имя ветки в Git чувствительно к регистру. Все доступные метки должны совпадать.
+    param([string]$Dir, [hashtable]$Settings, [string]$ReceiptRoute = '', [string]$RequestRoute = '')
+    $expected = Get-GateRunFilesRoute $Settings
+    $bound = $false
+    $launchPath = Join-Path $Dir 'run-launch.json'
+    if ([IO.File]::Exists($launchPath)) {
+        $launch = (Read-TextFile $launchPath) | ConvertFrom-Json
+        $repo = Get-JsonText $launch 'repo'
+        if ($repo -and $repo -ne $Settings['RunReportRepo']) { return 'other' }
+        if ($launch.PSObject.Properties['filesRoute']) {
+            if ($launch.filesRoute -cne $expected) { return 'other' }
+            $bound = $true
+        }
+    }
+    $marker = Join-Path $Dir 'operation-route.txt'
+    if ([IO.File]::Exists($marker)) {
+        if ((Read-TextFile $marker).Trim() -cne $expected) { return 'other' }
+        $bound = $true
+    }
+    foreach ($route in $ReceiptRoute,$RequestRoute) {
+        if (-not $route) { continue }
+        if ($route -cne $expected) { return 'other' }
+        $bound = $true
+    }
+    if ($bound) { return 'bound' }
+    return 'unknown'
+}
+
 function Read-RunFileText {
     # Текст файла для поиска секретов: кодировка по BOM (UTF-8, UTF-16), без BOM - UTF-8.
     param([byte[]]$Bytes)
@@ -346,7 +376,7 @@ function Get-RunFileList {
         $relative = $parts -join '/'
         if ((Protect-GateReportText $relative $Secrets) -cne $relative) { $skipped.Add('Имя файла содержит секрет'); continue }
         # README.md папки в git пишет сам гейт (New-RunFilesReadme).
-        if ($relative -in @('README.md', 'publish.json', 'run-launch.json')) { continue }
+        if ($relative -in @('README.md', 'publish.json', 'run-launch.json', 'operation-route.txt')) { continue }
         if ($parts.Count -gt 1 -and $RunFilesSkipDirs -contains $parts[0]) { $other++; continue }
         if ($RunFilesExtensions -notcontains $file.Extension.ToLowerInvariant()) { $other++; continue }
         if ($file.Length -gt $RunFilesMaxFileBytes) {
@@ -433,7 +463,12 @@ function Publish-RunFiles {
     # новой головы. Возвращает Url, Changed (сколько файлов в коммите), Skipped, Secrets.
     param([string]$Dir, [string]$Kind, [string]$Repo, [string]$Branch, [string]$Token, [hashtable]$Settings)
     $id = Split-Path -Leaf $Dir
+    if (-not $Branch -or $Branch -in @('main','master','prod')) { throw 'Для файлов прогона нужна отдельная ветка.' }
     $gh = New-GhContext -Repo $Repo -Token $Token
+    if (-not $gh.FakeDir) {
+        $info = (Invoke-GhApi -Gh $gh -Method GET -Path ('/repos/' + $Repo)).Text | ConvertFrom-Json
+        if (-not $info.private -or $info.default_branch -ceq $Branch) { throw 'Для файлов прогона нужна отдельная ветка закрытого репозитория.' }
+    }
     $secrets = Get-PublishSecrets -Settings $Settings -Token $Token
     $list = Get-RunFileList -Dir $Dir -Id $id -Secrets $secrets
     $readme = [pscustomobject]@{ Path = ('runs/{0}/README.md' -f $id); Bytes = (New-RunFilesReadme -Dir $Dir -Id $id -Kind $Kind -List $list -Secrets $secrets) }
@@ -518,6 +553,7 @@ function Publish-PendingRunFiles {
     # Итог прогона ушёл, а файлы - нет (не было связи с git): дослать только файлы. Возвращает $true, если ушли.
     param([string]$Dir, [string]$TokenFile, [hashtable]$Settings)
     $state = Get-PublishState $Dir
+    if ((Get-RunFilesBinding $Dir $Settings $state['filesRoute']) -ne 'bound') { return $true }
     $token = ''
     try { $token = Get-PublishToken $TokenFile }
     catch {
@@ -768,31 +804,34 @@ function Publish-Operation {
 function Publish-Run {
     # sent - доставлено, deferred - проблема этой папки, unavailable - недоступен общий сервис или токен.
     # Файлы прогона (RunFilesRepo) уходят до события: ссылка на них - в тексте итога; их сбой событию не мешает.
-    param([string]$Dir, [string]$Kind, [string]$Reason, [string]$Repo, [string]$TokenFile, [hashtable]$Settings = @{}, [switch]$Retry)
+    param([string]$Dir, [string]$Kind, [string]$Reason, [string]$Repo, [string]$TokenFile, [hashtable]$Settings = @{}, [switch]$Retry, [string]$RequestRoute = '')
     try { $lease = [IO.File]::Open((Join-Path $Dir 'publish.lock'), 'OpenOrCreate', 'ReadWrite', 'None') }
     catch [IO.IOException] {
         if (-not $Retry -and $Kind -in @('final', 'crash')) {
             # Другая отправка успела занять папку. Даже если процесс сейчас закончится,
             # досылка должна знать реальный исход, а не объявлять завершённый прогон оборванным.
             $masked = Protect-GateReportText $Reason (Get-PublishSecrets -Settings $Settings -Token '')
-            Save-GateReportJson (Join-Path $Dir 'end.pending') @{ kind = $Kind; reason = $masked }
+            Save-GateReportJson (Join-Path $Dir 'end.pending') @{kind=$Kind; reason=$masked; repo=$Repo; filesRoute=(Get-GateRunFilesRoute $Settings)}
         }
         return 'deferred'
     }
     try {
         $state = Get-PublishState $Dir
+        $binding = Get-RunFilesBinding $Dir $Settings $state['filesRoute'] $RequestRoute
+        if ($binding -eq 'other') { return 'deferred' }
         if ($Retry -and $state['wanted'] -eq $Kind -and $state['sent'] -eq $Kind) { return 'sent' }
         if ($state['wanted'] -ne $Kind -or $state['sent'] -eq $Kind) { $state['sentPart'] = 0 }
         $secrets = Get-PublishSecrets -Settings $Settings -Token ''
         $Reason = Protect-GateReportText $Reason $secrets
         $state['wanted'] = $Kind
         $state['message'] = $Reason
+        if ($binding -eq 'bound') { $state['filesRoute'] = Get-GateRunFilesRoute $Settings }
         Save-PublishState $Dir $state
         $token = ''
         try {
             $token = Get-PublishToken $TokenFile
             $filesLine = ''
-            if ([string](Get-PublishSetting $Settings 'RunFilesRepo' '')) {
+            if ($binding -eq 'bound' -and [string](Get-PublishSetting $Settings 'RunFilesRepo' '')) {
                 $filesLine = Invoke-RunFilesUpload -Dir $Dir -Kind $Kind -State $state -Settings $Settings -Token $token
                 Save-PublishState $Dir $state
             }
@@ -845,7 +884,8 @@ function Send-QueuedRunReport {
                 throw 'Повреждён запрос очереди отчётов.'
             }
             if ($request.repo -ne $Repo) { return 'deferred' }
-            $delivery = Publish-Run $Dir $request.kind $request.reason $Repo $TokenFile $Settings -Retry
+            if ($request.PSObject.Properties['filesRoute'] -and $request.filesRoute -cne (Get-GateRunFilesRoute $Settings)) { return 'deferred' }
+            $delivery = Publish-Run $Dir $request.kind $request.reason $Repo $TokenFile $Settings -Retry -RequestRoute (Get-JsonText $request 'filesRoute')
             if ($delivery -ne 'sent') { return $delivery }
             [IO.File]::Delete($path)
         }
@@ -881,6 +921,7 @@ function Watch-RunProgress {
     $branch = [string](Get-PublishSetting $Settings 'RunFilesBranch' 'gate-runs')
     $id = Split-Path -Leaf $Dir
     if (-not $repo -or -not $branch -or $branch -in @('main', 'master', 'prod') -or $id -notmatch '^\d{8}-\d{6}$') { return }
+    if ((Get-RunFilesBinding $Dir $Settings) -ne 'bound') { return }
     $previous = $null
     $gh = $null
     $failed = $false
@@ -986,9 +1027,14 @@ if ($Pending) {
             $state = Get-PublishState $candidate.FullName
             $wanted = $state['wanted']
             $reason = $state['message']
+            $requestRoute = ''
             $deferred = Read-TextFile (Join-Path $candidate.FullName 'end.pending')
             if ($deferred) {
                 $saved = $deferred | ConvertFrom-Json
+                $requestRepo = Get-JsonText $saved 'repo'
+                if ($requestRepo -and $requestRepo -ne $repoName) { continue }
+                $requestRoute = Get-JsonText $saved 'filesRoute'
+                if ($saved.PSObject.Properties['filesRoute'] -and $requestRoute -cne (Get-GateRunFilesRoute $cfg)) { continue }
                 $wanted = $saved.kind
                 $reason = $saved.reason
             }
@@ -1004,7 +1050,7 @@ if ($Pending) {
             }
             $kind = 'broken'
             if ($finished) { $kind = $wanted }
-            $sent = Publish-Run -Dir $candidate.FullName -Kind $kind -Reason $reason -Repo $repoName -TokenFile $tokenFile -Settings $cfg -Retry
+            $sent = Publish-Run -Dir $candidate.FullName -Kind $kind -Reason $reason -Repo $repoName -TokenFile $tokenFile -Settings $cfg -Retry -RequestRoute $requestRoute
             if ($sent -eq 'unavailable') { break }
         } catch { Write-Warning ("Досылка прогона {0} отложена. Проверьте его локальные файлы состояния." -f $candidate.Name) }
     }

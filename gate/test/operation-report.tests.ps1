@@ -3,6 +3,66 @@
 
 @(
     @{
+        Name = 'operation-report-files-route'
+        Text = 'общие RunsDir и issue: архив получает только исходный репозиторий и ветка; прежний отчёт без назначения доставляется в issue'
+        Run = {
+            param($Name)
+            $settings = @{RunReportRepo='owner/reports'; RunFilesRepo='owner/files'; RunFilesBranch='gate-runs'; GitHubTokenPassFile='token.dat'}
+            $sb = New-Sandbox $Name -Config $settings
+            . (Join-Path $sb 'operation-report.ps1')
+            . (Join-Path $sb 'github.ps1')
+            $config = Join-Path $sb 'config.psd1'
+            $publisher = Join-Path $sb 'publish.ps1'
+            $profile = [IO.File]::ReadAllText($config)
+            $otherRepo = Join-Path $sb 'other-repo.psd1'
+            $otherBranch = Join-Path $sb 'other-branch.psd1'
+            [IO.File]::WriteAllText($otherRepo,$profile.Replace('owner/files','owner/other'),$utf8Bom)
+            [IO.File]::WriteAllText($otherBranch,$profile.Replace('gate-runs','Gate-Runs'),$utf8Bom)
+            [IO.File]::WriteAllText((Join-Path $sb 'token.dat'), (ConvertTo-SecureString 'fixture-key' -AsPlainText -Force | ConvertFrom-SecureString))
+            $oldHttp = $env:CI_FAKE_HTTP
+            $oldGit = $env:CI_FAKE_GITHUB
+            try {
+                $env:CI_FAKE_HTTP = (New-Item -ItemType Directory -Path (Join-Path $sb 'http')).FullName
+                $wrongGit = (New-Item -ItemType Directory -Path (Join-Path $sb 'other-git')).FullName
+                $rightGit = (New-Item -ItemType Directory -Path (Join-Path $sb 'right-git')).FullName
+                $expected = Get-GateRunFilesRoute $settings
+                foreach ($n in 1..5) {
+                    $dir = (New-Item -ItemType Directory -Force -Path (Join-Path $sb ('runs/20200101-00000{0}' -f $n))).FullName
+                    [IO.File]::WriteAllText((Join-Path $dir 'pid.txt'),'0')
+                    $launch = New-GateLaunchMetadata 'run'
+                    $launch.repo = 'owner/reports'
+                    if ($n -in @(1,4)) { $launch.filesRoute = $expected }
+                    Save-GateReportJson (Join-Path $dir 'run-launch.json') $launch
+                    if ($n -eq 2) { [IO.File]::WriteAllText((Join-Path $dir 'operation-route.txt'),$expected) }
+                    if ($n -eq 1 -or $n -eq 5) {
+                        # Очередь формируется штатной функцией. Отправитель запускается ниже под каждым профилем.
+                        & { function Start-GateReportProcess {} ; Add-GateRunReportRequest $dir crash 'Тест' $config $settings }
+                        $request = (Read-GateReportText (Join-Path $dir 'dispatch/end.pending')) | ConvertFrom-Json
+                        Check ($request.filesRoute -ceq $expected) 'запрос не сохранил назначение архива'
+                    }
+                    if ($n -eq 4) { Save-GateReportJson (Join-Path $dir 'publish.json') @{wanted='final';sent='final';filesWanted='final';filesSent=''} }
+                }
+                $env:CI_FAKE_GITHUB = $wrongGit
+                foreach ($wrong in $otherRepo,$otherBranch) {
+                    & $publisher -Pending -ReportsOnly -Config $wrong
+                    & $publisher -DrainRun -RunDir (Join-Path $sb 'runs/20200101-000005') -Config $wrong
+                }
+                Check (@(Get-ChildItem -LiteralPath $wrongGit -Force).Count -eq 0) 'отправитель обратился к Git с чужим назначением файлов'
+                $events = @(Get-ChildItem $env:CI_FAKE_HTTP -Filter 'dispatch-*.json')
+                Check ($events.Count -eq 1 -and ((Read-GateReportText $events[0].FullName) | ConvertFrom-Json).client_payload.run -eq '20200101-000003') 'старый отчёт без назначения не дошёл отдельно в свой issue'
+                $env:CI_FAKE_GITHUB = $rightGit
+                $gh = New-GhContext -Repo 'owner/files' -Token ''
+                $seed = New-GhCommit $gh '' @([pscustomobject]@{Path='README.md';Bytes=$utf8.GetBytes('fixture')}) 'Начальный коммит'
+                Set-GhBranch -Gh $gh -Branch 'main' -Sha $seed -Create
+                & $publisher -Pending -ReportsOnly -Config $config
+                $head = (Get-GhHead $gh 'gate-runs').Sha
+                $tree = Get-GhFiles $gh $head
+                foreach ($n in 1,2,4,5) { Check ($tree.ContainsKey(('runs/20200101-00000{0}/README.md' -f $n))) ('не доставлен архив прогона ' + $n) }
+                Check (-not $tree.ContainsKey('runs/20200101-000003/README.md')) 'опубликован архив без подтверждения назначения'
+            } finally { $env:CI_FAKE_HTTP = $oldHttp; $env:CI_FAKE_GITHUB = $oldGit }
+        }
+    }
+    @{
         Name = 'operation-report-state-sharing'
         Text = 'временная блокировка чтения и замена отчёта при открытом снимке'
         Run = {

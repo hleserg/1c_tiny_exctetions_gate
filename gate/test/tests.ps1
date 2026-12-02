@@ -4872,6 +4872,7 @@ function Original-Save-ProcessWindows {
             $liveId = '20200101-010203'
             $liveDir = Join-Path $sb ('runs\' + $liveId)
             New-Item -ItemType Directory -Path $liveDir -Force | Out-Null
+            [IO.File]::WriteAllText((Join-Path $liveDir 'operation-route.txt'), 'owner/ext|gate-runs', $utf8Bom)
             [IO.File]::WriteAllText((Join-Path $liveDir 'pid.txt'), ('{0}|{1}' -f $PID, (Get-Process -Id $PID).StartTime.ToString('o')), $utf8Bom)
             [IO.File]::WriteAllLines((Join-Path $liveDir 'run.log'), @('12:00:00 Началась проверка', "12:00:01 значение $secret"), $utf8Bom)
             $worker = Start-Job -ArgumentList $sb, $liveDir -ScriptBlock {
