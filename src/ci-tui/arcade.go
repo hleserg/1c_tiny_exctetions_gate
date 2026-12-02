@@ -253,11 +253,12 @@ type arcadeGame struct {
 	lastClick       time.Time
 
 	// Размеры арены и кеш кнопок для мыши.
-	arenaW  int
-	arenaH  int
-	boxW    int
-	boxH    int
-	buttons []arcadeButton
+	arenaW   int
+	arenaH   int
+	tooSmall bool
+	boxW     int
+	boxH     int
+	buttons  []arcadeButton
 
 	// Игровое состояние.
 	rng          *rand.Rand
@@ -317,6 +318,14 @@ func (g *arcadeGame) scheduleTick() tea.Cmd {
 }
 
 func (g *arcadeGame) resize(termW, termH int) {
+	g.tooSmall = termW < arcadeMinWidth || termH < arcadeMinHeight
+	if g.tooSmall {
+		if g.phase == arcadePlaying && !g.paused {
+			g.paused = true
+			g.tickGen++
+		}
+		return
+	}
 	aw := clampInt(termW-8, 48, 66)
 	ah := clampInt(termH-11, 13, 20)
 	if aw == g.arenaW && ah == g.arenaH {
@@ -401,7 +410,7 @@ func (g *arcadeGame) fitEntitiesToArena(oldW, oldH int) {
 }
 
 func (g *arcadeGame) needsTick() bool {
-	return g.open && g.phase == arcadePlaying && !g.paused
+	return g.open && !g.tooSmall && g.phase == arcadePlaying && !g.paused
 }
 
 func (g *arcadeGame) openOverlay(termW, termH int) tea.Cmd {
@@ -1276,6 +1285,9 @@ func (g *arcadeGame) handleKey(msg tea.KeyMsg) tea.Cmd {
 	switch k {
 	case "esc", "q", "f9":
 		g.closeOverlay()
+		return nil
+	}
+	if g.tooSmall {
 		return nil
 	}
 

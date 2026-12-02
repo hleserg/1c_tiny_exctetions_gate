@@ -466,6 +466,40 @@ func TestArcadeShrinkWindowKeepsEnemiesInBounds(t *testing.T) {
 	assertFitsWindow(t, "shrunk-playing", m)
 }
 
+func TestArcadeTooSmallWindowAutoPauses(t *testing.T) {
+	m := arcadeTestModel(t, 100, 32)
+	m, _ = sendKey(m, tea.KeyMsg{Type: tea.KeyF9})
+	m, _ = sendKey(m, tea.KeyMsg{Type: tea.KeySpace})
+	oldGen := m.arcade.tickGen
+	livesBefore := m.arcade.lives
+
+	// Уменьшаем окно ниже минимума 58×20 прямо во время игры.
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 49, Height: 16})
+	m = next.(model)
+	if !m.arcade.tooSmall || !m.arcade.paused || m.arcade.needsTick() || m.arcade.tickGen == oldGen {
+		t.Fatalf("маленькое окно должно поставить игру на паузу и отменить тик: tooSmall=%v paused=%v needsTick=%v",
+			m.arcade.tooSmall, m.arcade.paused, m.arcade.needsTick())
+	}
+	// Прежний тик и клавиша снятия паузы не должны двигать игру, пока окно слишком мало.
+	tickBefore := m.arcade.tick
+	next, cmd := m.Update(arcadeTickMsg{gen: oldGen})
+	m = next.(model)
+	m, _ = sendKey(m, runeKey('p'))
+	if m.arcade.tick != tickBefore || cmd != nil || !m.arcade.paused || m.arcade.lives != livesBefore {
+		t.Fatal("игра не должна идти, пока окно меньше минимального размера")
+	}
+	// После восстановления размера игрок может снять паузу и продолжить.
+	next, _ = m.Update(tea.WindowSizeMsg{Width: 101, Height: 32})
+	m = next.(model)
+	if m.arcade.tooSmall {
+		t.Fatal("после восстановления размера флаг tooSmall должен сняться")
+	}
+	m, resumeCmd := sendKey(m, runeKey('p'))
+	if m.arcade.paused || resumeCmd == nil {
+		t.Fatal("после восстановления размера P должен возобновлять игру")
+	}
+}
+
 func TestArcadeVisualPreviewSnapshot(t *testing.T) {
 	m := arcadeTestModel(t, 96, 30)
 	m.prog = &progressState{title: "Самопроверка", done: 189, total: 450, at: time.Now()}
