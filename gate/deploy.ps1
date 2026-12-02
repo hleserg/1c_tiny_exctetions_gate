@@ -4951,7 +4951,11 @@ function Get-GitCardComparison {
         }
     }
     $excluded = @(Get-Setting $cfg 'ExcludedProcessings' @())
-    return @{ Before=$before; Head=$head; Actual=$actual; Excluded=$excluded; HasManifest=$BaseFiles.ContainsKey($path); Proven=$proven; Loaded=$State['loadedProcessings'] }
+    $legacyVersions = @{}
+    foreach ($entry in (Get-Setting $cfg 'GitProcessingLegacyVersions' @())) {
+        if ($entry.Repo -ceq $Setup.Repo) { $legacyVersions[$entry.Ref] = $entry }
+    }
+    return @{ Before=$before; Head=$head; Actual=$actual; Excluded=$excluded; LegacyVersions=$legacyVersions; HasManifest=$BaseFiles.ContainsKey($path); Proven=$proven; Loaded=$State['loadedProcessings'] }
 }
 
 function Get-GitCardValue {
@@ -4974,7 +4978,8 @@ function Select-GitCardChanges {
     $result = [ordered]@{}
     $changed = $false
     foreach ($ref in $Cards.Before.Keys) {
-        if ($Cards.Actual.Contains($ref) -or -not $Cards.Head.Contains($ref) -or $Cards.Before[$ref].objectName -in $Cards.Excluded) { $result[$ref] = $Cards.Before[$ref] }
+        if ($Cards.Actual.Contains($ref) -or -not $Cards.Head.Contains($ref) -or
+            ($Cards.Before[$ref].PSObject.Properties['objectName'] -and $Cards.Before[$ref].objectName -in $Cards.Excluded)) { $result[$ref] = $Cards.Before[$ref] }
         else { $changed = $true }
     }
     foreach ($ref in $Cards.Actual.Keys) {
@@ -4995,18 +5000,23 @@ function Select-GitCardChanges {
             }
             continue
         }
-        $fields = @('objectName','title','kind','use','safeMode','deleted','targets','folder','file')
+        $fields = @('objectName','title','kind','use','safeMode','deleted','targets','folder','file','fileHash','version')
         $written = $null
         $atRegistration = $null
         if ($row.folder) {
             $record = $Cards.Loaded[[string]$row.folder]
             if ($null -ne $record -and $record['ref'] -eq $ref) {
-                if ($record['cardJson']) {
-                    $written = ConvertFrom-Json -InputObject $record['cardJson']
-                    if ($record['gitCardJson']) { $atRegistration = ConvertFrom-Json -InputObject $record['gitCardJson'] }
-                    $fields += 'version'
+                if ($record['cardJson']) { $written = ConvertFrom-Json -InputObject $record['cardJson'] }
+                if ($record['gitCardJson']) { $atRegistration = ConvertFrom-Json -InputObject $record['gitCardJson'] }
+                if (('sha256:' + $record['sha256']) -ceq $row.fileHash) {
+                    if ($null -eq $atRegistration -or (Get-GitCardValue $atRegistration 'fileHash') -ceq (Get-GitCardValue $old 'fileHash')) { $fields = @($fields -ne 'fileHash') }
+                    $legacy = $Cards.LegacyVersions[$ref]
+                    $baseVersion = if ($old.PSObject.Properties['version']) { [string]$old.version } else { '' }
+                    if (($record['version'] -and $record['version'] -ceq $row.version -and $record['gitVersion'] -ceq $baseVersion) -or
+                        ($null -ne $legacy -and $legacy.Sha256 -ceq $record['sha256'] -and $legacy.Version -ceq $row.version -and $legacy.GitVersion -ceq $baseVersion)) {
+                        $fields = @($fields -ne 'version')
+                    }
                 }
-                if (('sha256:' + $record['sha256']) -cne $row.fileHash) { $fields += 'fileHash' }
             }
         }
         foreach ($field in $fields) {
@@ -6224,17 +6234,22 @@ function Save-GitLoadedObjects {
         $sourcePrint = Get-GitFolderPrint $HeadFiles $prefix
         if (-not $sourcePrint -and -not $HeadFiles.ContainsKey(('binaries/' + $folder + '/' + [string](Get-UiField $proc 'fileName' '')))) { continue }
         $record = [ordered]@{ commit = $Commit; ref = $ref; sha256 = $sha; sourcePrint = $sourcePrint }
+        $record['version'] = [string](Get-UiField $proc 'newVersion' '')
         $cardJson = [string](Get-UiField $proc 'registeredCard' '')
         if ($cardJson) {
             $row = ConvertFrom-Json -InputObject $cardJson
             if ($row.ref -eq $ref -and $row.fileHash -ceq ('sha256:' + $sha)) {
                 $row.folder = $folder
+                $record['version'] = [string]$row.version
                 $record['card'] = Get-GitCardFingerprint $row
                 $record['cardJson'] = ConvertTo-Json -InputObject $row -Compress -Depth 5
-                if ($HeadFiles.ContainsKey('processings/manifest.json')) {
-                    if ($null -eq $gitCards) { $gitCards = Read-GitCardRows (Get-GhBlob $Setup.Gh $HeadFiles['processings/manifest.json']) }
-                    if ($gitCards.Contains($ref)) { $record['gitCardJson'] = ConvertTo-Json -InputObject $gitCards[$ref] -Compress -Depth 5 }
-                }
+            }
+        }
+        if (($record['cardJson'] -or $record['version']) -and $HeadFiles.ContainsKey('processings/manifest.json')) {
+            if ($null -eq $gitCards) { $gitCards = Read-GitCardRows (Get-GhBlob $Setup.Gh $HeadFiles['processings/manifest.json']) }
+            if ($gitCards.Contains($ref)) {
+                $record['gitCardJson'] = ConvertTo-Json -InputObject $gitCards[$ref] -Compress -Depth 5
+                $record['gitVersion'] = [string](Get-UiField $gitCards[$ref] 'version' '')
             }
         }
         $State['loadedProcessings'][$folder] = $record

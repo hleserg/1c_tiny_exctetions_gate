@@ -5192,8 +5192,12 @@ function Original-Save-ProcessWindows {
             $same = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{dumps=$dumps} -Com $com
             Check ($same.ExitCode -eq 0 -and ($same.Output -match 'выгружать нечего')) 'пустые даты или форматирование JSON вызвали новый PR'
             $com.bases.erp_temp_test.processings[0].version = '2'
-            $rebuilt = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{dumps=$dumps} -Com $com
-            Check ($rebuilt.ExitCode -eq 0 -and ($rebuilt.Output -match 'выгружать нечего')) 'версия сборки без изменения исходников предложила PR'
+            $versionOnly = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{dumps=$dumps} -Com $com -Answers @(
+                @{Kind='confirm'; Header='снимок карточек'; Yes=$true})
+            $versionHead = (Read-GitStateFile $sb).pendingCommit
+            $versionFiles = Get-GhFiles $gh $versionHead
+            $versionRows = $utf8.GetString((Get-GhBlob $gh $versionFiles[$manifest])) | ConvertFrom-Json
+            Check ($versionOnly.ExitCode -eq 0 -and $versionHead -ne $base -and $versionRows[0].version -ceq '2') 'версия карточки без подтверждения записи гейтом исчезла из PR'
             $com.bases.erp_temp_test.processings[0].title = 'Другое название'
             $save = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{dumps=$dumps} -Com $com -Answers @(
                 @{Kind='confirm'; Header='снимок карточек'; Yes=$true})
@@ -5203,6 +5207,7 @@ function Original-Save-ProcessWindows {
             $same = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
             Check ($same.ExitCode -eq 0 -and ($same.Output -match 'ещё не в main')) 'импорт не дождался решения по переименованию карточки'
             $com.bases.erp_temp_test.processings[0].title = $row.title
+            $com.bases.erp_temp_test.processings[0].version = $row.version
             $module = 'extensions/Доработки/CommonModules/Д/Ext/Module.bsl'
             $changes = @(
                 [pscustomobject]@{Path=$module; Bytes=$utf8.GetBytes('Изменённый модуль')},
@@ -5609,7 +5614,7 @@ $resume = @{
     phases = @{ load = @{ state = 'done'; from = (Split-Path -Leaf $dir) } }
     kit = @{
         items = @(@{ name = 'Адаптация'; loaded = $true; touched = $true })
-        processings = @(@{ name = 'Печать'; folder = 'Печать'; ref = '__REF__'; loaded = $true; touched = $true; loadedSha256 = '__SHA__' })
+        processings = @(@{ name = 'Печать'; folder = 'Печать'; ref = '__REF__'; newVersion = '2'; loaded = $true; touched = $true; loadedSha256 = '__SHA__' })
     }
 }
 [IO.File]::WriteAllText((Join-Path $dir 'resume.json'), (ConvertTo-Json -InputObject $resume -Depth 8), (New-Object System.Text.UTF8Encoding($true)))
