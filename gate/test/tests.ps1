@@ -2018,9 +2018,51 @@ function Original-Save-ProcessWindows {
                 Check (@($r1 | Where-Object { $_ -match 'Кассы_ИзСтруктуры' -and $_ -match 'определено по имени' }).Count -eq 1) 'нет R1 для &После по имени правила'
                 Check (@($lines | Where-Object { $_ -match 'R1 ' -and $_ -match 'Доработки_ДобавитьПКО_Справочник_Склады \(' }).Count -eq 0) 'замечание на правило с объектом-источником'
                 Check (@($lines | Where-Object { $_ -match '«Старое»' }).Count -eq 0) 'замечание на ПКС из #Удаление'
-                $r4 = @($lines | Where-Object { $_.StartsWith('[ВНИМАНИЕ] R4 ') })
-                Check ($r4.Count -gt 0) 'нет замечаний R4 по расширению подрядчика'
+                $r4 = @($lines | Where-Object { $_.StartsWith('[ИНФО] R4 ') })
+                Check ($r4.Count -gt 0) 'нет записей ИНФО R4 по расширению подрядчика'
+                Check (@($r4 | Where-Object { $_ -match 'в чужой код гейт не пишет' }).Count -eq 0) 'в R4 осталась лишняя приписка про чужой код'
                 Check (@($r4 | Where-Object { $_ -match 'Доработки_ДобавитьПКО_Справочник_Кассы_ИзСтруктуры' -and $_ -match 'перехват' }).Count -eq 0) 'R4 на перехват с пометкой автора'
+                $step = Get-Step $r 'Правила обмена'
+                Check ($null -ne $step -and [string]$step.detail -match 'R1: ошибок 2, снято исключением 0;') ("R4 исказил счётчик снятых исключением R1: {0}" -f $step.detail)
+            }
+        }
+    },
+    @{
+        Name = 'gate-exchange-rules-r4-info'
+        Text = 'R4 по расширению подрядчика пишется как ИНФО без приписки про чужой код и не желтит гейт даже при новой непомеченной вставке'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name -Config @{ ContractorExtensions = @('Доработки') }
+            $docModule = "&ИзменениеИКонтроль(`"СформироватьДанные`")`nПроцедура Доработки_СформироватьДанные()`n`t#Вставка`n`tА = 1;`n`t#КонецВставки`nКонецПроцедуры"
+            $fake = @{ selfcheck = @(@{ tasks = (New-ExchangeResultTasks 'ok') }); dumps = @{ 'Доработки' = @{ 'Documents/Реализация/Ext/ManagerModule.bsl' = $docModule } } }
+            $first = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep' -Fake $fake
+            Check-Common $first; Check-Verdict $first 'GREEN' 0
+            Check-Step $first 'Правила обмена' 'OK'
+            $step = Get-Step $first 'Правила обмена'
+            Check ($null -ne $step -and [string]$step.detail -match 'R1: ошибок 0, снято исключением 0;') ("неверный счётчик R1 в шаге: {0}" -f $step.detail)
+            Check ($null -ne $step -and [string]$step.detail -match 'R2 и R1 по выражению: замечаний 0, новых 0;') ("R4 попал в предупреждения R2/R1: {0}" -f $step.detail)
+            if ($first.RunDir) {
+                $lines = @([System.IO.File]::ReadAllLines((Join-Path $first.RunDir 'exchange-rules.txt'), $utf8) | Where-Object { $_ })
+                $r4 = @($lines | Where-Object { $_.StartsWith('[ИНФО] R4 ') })
+                Check ($r4.Count -eq 2) ("записей ИНФО R4 {0}, ждали 2 (перехват и #Вставка): {1}" -f $r4.Count, ($lines -join ' | '))
+                Check (@($r4 | Where-Object { $_ -match 'в чужой код гейт не пишет' }).Count -eq 0) 'в тексте R4 осталась приписка про чужой код'
+                $newLines = @([System.IO.File]::ReadAllLines((Join-Path $first.RunDir 'exchange-rules.new.txt'), $utf8) | Where-Object { $_ })
+                Check ($newLines.Count -eq 0) ("R4 попал в exchange-rules.new.txt: {0}" -f ($newLines -join ' | '))
+                $findingKeys = @([System.IO.File]::ReadAllLines((Join-Path $first.RunDir 'exchange-rules.findings.txt'), $utf8) | Where-Object { $_ })
+                Check (@($findingKeys | Where-Object { $_.StartsWith('R4|') }).Count -eq 0) ("R4 попал в эталон предупреждений: {0}" -f ($findingKeys -join ' | '))
+            }
+            Start-Sleep -Seconds 2
+            Remove-Item -LiteralPath (Join-Path $sb 'fake\fake1c-state.json') -Force -ErrorAction SilentlyContinue
+            # Добавляем ещё одну непомеченную #Вставка — шаг и вердикт остаются зелёными.
+            $docModule2 = $docModule.Replace('КонецПроцедуры', "`t#Вставка`n`tБ = 2;`n`t#КонецВставки`nКонецПроцедуры")
+            $fake.dumps['Доработки'] = @{ 'Documents/Реализация/Ext/ManagerModule.bsl' = $docModule2 }
+            $second = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep' -Fake $fake
+            Check-Common $second; Check-Verdict $second 'GREEN' 0
+            Check-Step $second 'Правила обмена' 'OK'
+            if ($second.RunDir) {
+                $lines2 = @([System.IO.File]::ReadAllLines((Join-Path $second.RunDir 'exchange-rules.txt'), $utf8) | Where-Object { $_ })
+                $r4Second = @($lines2 | Where-Object { $_.StartsWith('[ИНФО] R4 ') })
+                Check ($r4Second.Count -eq 3) ("после второй вставки записей ИНФО R4 {0}, ждали 3: {1}" -f $r4Second.Count, ($lines2 -join ' | '))
             }
         }
     },
@@ -2169,7 +2211,7 @@ function Original-Save-ProcessWindows {
             Check-Common $r
             if ($r.RunDir) {
                 $lines = @([System.IO.File]::ReadAllLines((Join-Path $r.RunDir 'exchange-rules.txt'), $utf8))
-                Check (@($lines | Where-Object { $_.StartsWith('[ВНИМАНИЕ] R4 ') }).Count -gt 0) 'R4 не сработал: ContractorExtensions из config.site.psd1 не подхватился'
+                Check (@($lines | Where-Object { $_.StartsWith('[ИНФО] R4 ') }).Count -gt 0) 'R4 не сработал: ContractorExtensions из config.site.psd1 не подхватился'
                 Check ([System.IO.File]::ReadAllText((Join-Path $r.RunDir 'run.log'), $utf8) -match 'config\.site\.psd1: ContractorExtensions') 'в run.log нет строки о настройках площадки'
             }
         }
