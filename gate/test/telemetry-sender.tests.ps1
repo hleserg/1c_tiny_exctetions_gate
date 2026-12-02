@@ -122,3 +122,42 @@
         Check ($tree.ContainsKey($prefix+'00001-finish.json') -and [IO.File]::Exists((Join-Path $op.Dir 'finished.sent'))) 'после восстановления связи потерялся итог'
     }
 }
+
+@{
+    Name = 'telemetry-sender-routes'
+    Text = 'Профили с общей DeployDir разбирают свои очереди и историю, старая очередь привязана к основному профилю'
+    Run = {
+        param($Name)
+        $sb = New-GitSandbox $Name -Extra @{PublishOperations=$true;RunFilesRepo='owner/ext'}
+        $profileFile = Join-Path $sb 'config.psd1'
+        $first = Import-PowerShellDataFile $profileFile
+        $other = $first.Clone()
+        $other.RunFilesRepo = 'owner/other'
+        . (Join-Path $sb 'publish.ps1') -Config (Join-Path $sb 'unused')
+        . (Join-Path $sb 'operations.ps1')
+        $spool = Get-OperationRoot $first
+        [void][IO.Directory]::CreateDirectory($spool)
+        $firstRoute = Get-OperationRoute $first
+        $otherRoute = Get-OperationRoute $other
+        Check (-not (Test-OperationLegacyRoute $spool $otherRoute)) 'чужой профиль перехватил необозначенную очередь'
+        Check (Test-OperationLegacyRoute $spool $firstRoute) 'основной профиль утратил доступ к очереди старых версий'
+        $oldRun = '20010101-010203'
+        $newRun = '20020101-010203'
+        foreach ($run in $oldRun,$newRun) {
+            $dir = Join-Path (Split-Path -Parent $spool) $run
+            [void][IO.Directory]::CreateDirectory($dir)
+            [IO.File]::WriteAllText((Join-Path $dir 'deploy.json'), '{"outcome":"updated","mode":"prepared","time":"2001-01-01T01:02:03Z"}')
+            if ($run -eq $newRun) { Set-OperationHistoryRoute $dir $other }
+        }
+        Get-OperationHistory $spool $otherRoute $false
+        Get-OperationHistory $spool $firstRoute $true
+        $a = Read-OperationQueue $spool $firstRoute @() $true $true $false
+        $b = Read-OperationQueue $spool $otherRoute @() $true $false $false
+        Check ($a.Files.Count -eq 1 -and $a.Files[0].Contains($oldRun)) 'в основной репозиторий попадёт чужая история'
+        Check ($b.Files.Count -eq 1 -and $b.Files[0].Contains($newRun)) 'дополнительный профиль присвоил старую историю или потерял свой выпуск'
+        $op = Start-GateOperation $first $profileFile 'run' -LocalOnly
+        Write-OperationEvent $op 'step' @{run=$oldRun}
+        $a = Read-OperationQueue $spool $firstRoute @() $true $true $false
+        Check (-not @($a.Changes | Where-Object Path -like 'live/*').Count) 'при RunProgressToGit=false отправляется текстовое зеркало'
+    }
+}

@@ -37,6 +37,50 @@ function Get-OperationRoute {
     return ([string]$Settings['RunFilesRepo']).ToLowerInvariant() + '|' + $branch
 }
 
+function Get-OperationSenderStem {
+    param([string]$Route)
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try { return 'sender-' + [BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($Route))).Replace('-','') }
+    finally { $hash.Dispose() }
+}
+
+function Set-OperationRouteFile {
+    param([string]$Path, [string]$Route)
+    if ([IO.File]::Exists($Path)) { return }
+    $tmp = $Path + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+    try {
+        [IO.File]::WriteAllText($tmp,$Route)
+        try { [IO.File]::Move($tmp,$Path) } catch [IO.IOException] { if (-not [IO.File]::Exists($Path)) { throw } }
+    } finally { if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) } }
+}
+
+function Set-OperationHistoryRoute {
+    param([string]$Directory, [hashtable]$Settings)
+    try {
+        $route = 'disabled'
+        if ($Settings['PublishOperations'] -and $Settings['RunFilesRepo']) { $route = Get-OperationRoute $Settings }
+        Set-OperationRouteFile (Join-Path $Directory 'operation-route.txt') $route
+    } catch { Write-Warning 'Не удалось записать назначение истории выпуска. Проверьте права на папку выпуска.' }
+}
+
+function Test-OperationLegacyRoute {
+    # В старых очередях не было назначения. Их может принять только исходный основной профиль.
+    # Закрепляем назначение: смена профиля не отправляет исторические записи в другой репозиторий.
+    param([string]$Spool, [string]$Route)
+    $marker = Join-Path $Spool 'legacy-route.txt'
+    if (-not [IO.File]::Exists($marker)) {
+        $dir = $PSScriptRoot
+        $rootSetting = Get-Variable GateReportSettingsRoot -Scope Script -ErrorAction SilentlyContinue
+        if ($rootSetting -and $rootSetting.Value) { $dir = $rootSetting.Value }
+        $profile = Join-Path $dir 'config.psd1'
+        if (-not [IO.File]::Exists($profile)) { return $false }
+        $default = Read-PublishConfig $profile
+        if (-not $default['PublishOperations'] -or -not $default['RunFilesRepo'] -or (Get-OperationRoot $default) -ne $Spool) { return $false }
+        Set-OperationRouteFile $marker (Get-OperationRoute $default)
+    }
+    return [IO.File]::ReadAllText($marker) -ceq $Route
+}
+
 function Get-OperationPublicFields {
     # Тексты интерфейса передаются как безопасные метки в точке выбора. Свободные
     # ответы, диагностические сообщения, имена пользователей, баз и серверов не копируем.
@@ -147,9 +191,12 @@ function Get-OperationActionDetail {
 
 function Get-OperationHistory {
     # Формируется и для выпуска, который прошёл на предыдущей версии гейта.
-    param([string]$Spool)
+    param([string]$Spool,[string]$Route,[bool]$LegacyRoute)
     $root = Split-Path -Parent $Spool
     foreach ($dir in @(Get-ChildItem -LiteralPath $root -Directory | Where-Object Name -match '^\d{8}-\d{6}$')) {
+        $routing = Join-Path $dir.FullName 'operation-route.txt'
+        if ([IO.File]::Exists($routing)) { if ([IO.File]::ReadAllText($routing) -cne $Route) { continue } }
+        elseif (-not $LegacyRoute) { continue }
         $source = Join-Path $dir.FullName 'deploy.json'
         $out = Join-Path $Spool ('history-' + $dir.Name)
         $file = Join-Path $out '00000-release.json'
@@ -175,6 +222,7 @@ function Get-OperationHistory {
                 # ** Хлебников С.Ю. 20261124 В т.ч. для выпуска, уже отправленного прежней версией.
                 if ($needDetail -and $record.PSObject.Properties['actions'] -and $record.actions -and $record.actions.PSObject.Properties['ids']) {
                     $null = [IO.Directory]::CreateDirectory($out)
+                    Set-OperationRouteFile (Join-Path $out 'route.txt') $Route
                     $detail = Get-OperationActionDetail $record $dir.FullName
                     $detail.operation = 'deploy'
                     $detail.event = 'result'
@@ -195,6 +243,7 @@ function Get-OperationHistory {
                 }
             }
             $null = [IO.Directory]::CreateDirectory($out)
+            Set-OperationRouteFile (Join-Path $out 'route.txt') $Route
             $temporary = Join-Path $out ([guid]::NewGuid().ToString('N') + '.tmp')
             [IO.File]::WriteAllText($temporary, (ConvertTo-Json $content -Depth 5), [Text.UTF8Encoding]::new($false))
             [IO.File]::Move($temporary, $file)
@@ -206,10 +255,14 @@ function Get-OperationSnapshot {
     param($Directory)
     $checkpoint = Join-Path $Directory.FullName 'status.checkpoint'
     if ([IO.File]::Exists($checkpoint)) {
-        $saved = [IO.File]::ReadAllText($checkpoint) | ConvertFrom-Json
-        $state = @{}
-        foreach ($p in $saved.PSObject.Properties) { $state[$p.Name] = $p.Value }
-        return $state
+        try {
+            $saved = [IO.File]::ReadAllText($checkpoint) | ConvertFrom-Json -ErrorAction Stop
+            if ($saved.operationId -eq $Directory.Name -and $saved.lastSeq -ge 0) {
+                $state = @{}
+                foreach ($p in $saved.PSObject.Properties) { $state[$p.Name] = $p.Value }
+                return $state
+            }
+        } catch { } # Курсор восстанавливается из неизменяемых .sent.
     }
     return @{ schemaVersion=1; operationId=$Directory.Name; lastSeq=-1; operation='gate'; status='running'
         startedAt=$Directory.CreationTimeUtc.ToString('o'); heartbeatAt=$null; elapsedSeconds=0; tail=@(); wait=$null }
@@ -359,26 +412,25 @@ function New-OperationChange {
 function Read-OperationQueue {
     # Один обход, максимум 100 записей на коммит. Курсор и текущее состояние
     # подтверждаются на диске лишь после обновления ссылки ветки.
-    param([string]$Spool, [string]$Route, $Secrets, [bool]$WithHistory)
+    param([string]$Spool, [string]$Route, $Secrets, [bool]$WithHistory, [bool]$LegacyRoute = $false, [bool]$MirrorRuns = $true)
     $changes = @{}
     $files = New-Object System.Collections.Generic.List[object]
     $checkpoints = @{}
     $mirrors = @{}
     $active = $false
     $now = [DateTimeOffset]::UtcNow
-    $dirs = @(Get-ChildItem -LiteralPath $Spool -Directory | Where-Object Name -match '^(?:\d{8}-\d{6}-[0-9a-f]{32}|history-\d{8}-\d{6})$' | Sort-Object @{Expression={$_.Name.StartsWith('history-')}}, @{Expression={$_.Name}; Descending=$true})
-    $contenders = @($dirs | Where-Object { -not $_.Name.StartsWith('history-') -and -not [IO.File]::Exists((Join-Path $_.FullName 'finished.sent')) })
+    $dirs = @(Get-ChildItem -LiteralPath $Spool -Directory | Where-Object {
+        if ($_.Name -notmatch '^(?:\d{8}-\d{6}-[0-9a-f]{32}|history-\d{8}-\d{6})$') { return $false }
+        if ($_.Name.StartsWith('history-') -and -not $WithHistory) { return $false }
+        if ([IO.File]::Exists((Join-Path $_.FullName 'finished.sent'))) { return $false }
+        $routing = Join-Path $_.FullName 'route.txt'
+        if ([IO.File]::Exists($routing)) { return [IO.File]::ReadAllText($routing) -ceq $Route }
+        return $LegacyRoute
+    } | Sort-Object @{Expression={$_.Name.StartsWith('history-')}}, @{Expression={$_.Name}; Descending=$true})
+    $contenders = @($dirs | Where-Object { -not $_.Name.StartsWith('history-') })
     $quota = [Math]::Max(1,[int][Math]::Floor(100.0 / [Math]::Max(1,$contenders.Count)))
     foreach ($dir in $dirs) {
         $history = $dir.Name.StartsWith('history-')
-        if ($history -and -not $WithHistory) { continue }
-        if (-not $history) {
-            $routing = Join-Path $dir.FullName 'route.txt'
-            if ([IO.File]::Exists($routing)) {
-                if ([IO.File]::ReadAllText($routing) -cne $Route) { continue }
-            } elseif (-not $WithHistory) { continue }
-            if ([IO.File]::Exists((Join-Path $dir.FullName 'finished.sent'))) { continue }
-        }
         $state = $null
         $alive = $false
         if (-not $history) {
@@ -386,7 +438,10 @@ function Read-OperationQueue {
             $finished = @(Get-ChildItem -LiteralPath $dir.FullName -Filter '*-finish.json*').Count -gt 0
             if ($state.lastSeq -eq -1) {
                 # Состояния прежних выпусков восстанавливаются из уже доставленных событий только при продолжении/обрыве.
-                if ($finished -and -not @(Get-ChildItem $dir.FullName -Filter '*.json').Count) { continue }
+                if ($finished -and -not @(Get-ChildItem $dir.FullName -Filter '*.json').Count) {
+                    [IO.File]::WriteAllText((Join-Path $dir.FullName 'finished.sent'), '')
+                    continue
+                }
                 foreach ($oldFile in @(Get-ChildItem -LiteralPath $dir.FullName -File -Filter '*.json.sent' | Where-Object Name -match '^\d{5,}-[a-z]+\.json\.sent$' | Sort-Object { [long]($_.Name.Split('-')[0]) })) {
                     Update-OperationSnapshot $state (Get-OperationWireRecord $oldFile $dir $Secrets)
                 }
@@ -440,7 +495,7 @@ function Read-OperationQueue {
             $human = Format-OperationSnapshot $state
             $changes[$prefix+'status.json'] = New-OperationChange ($prefix+'status.json') (ConvertTo-Json $state -Depth 6 -Compress)
             $changes[$prefix+'status.md'] = New-OperationChange ($prefix+'status.md') $human
-            if ($state.operation -in @('run','run-resume') -and $state['run']) {
+            if ($MirrorRuns -and $state.operation -in @('run','run-resume') -and $state['run']) {
                 $live = 'live/' + $state.run + '.txt'
                 if (-not $mirrors.ContainsKey($live) -or [DateTimeOffset]$state.startedAt -gt [DateTimeOffset]$mirrors[$live]) {
                     $ownerFile = Join-Path $Spool ('mirror-' + $state.run + '.txt')
@@ -489,6 +544,16 @@ function Send-OperationBatch {
     }
 }
 
+function Test-OperationQueueActive {
+    param([string]$SpoolPath,[string]$Route)
+    $running = @(Get-ChildItem -LiteralPath $SpoolPath -Directory | Where-Object {
+        $target = Join-Path $_.FullName 'route.txt'
+        [IO.File]::Exists($target) -and [IO.File]::ReadAllText($target) -ceq $Route -and
+            -not @(Get-ChildItem -LiteralPath $_.FullName -Filter '*-finish.json*').Count -and (Test-RunAlive $_.FullName)
+    } | Select-Object -First 1)
+    return $running.Count -gt 0
+}
+
 function Watch-GateOperations {
     param([hashtable]$Settings)
     $repo = [string]$Settings['RunFilesRepo']
@@ -497,12 +562,13 @@ function Watch-GateOperations {
     $spoolPath = Get-OperationRoot $Settings
     $null = [IO.Directory]::CreateDirectory($spoolPath)
     $route = Get-OperationRoute $Settings
-    $hash = [Security.Cryptography.SHA256]::Create()
-    try { $key = [BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($route))).Replace('-','') } finally { $hash.Dispose() }
-    $lockPath = Join-Path $spoolPath ("sender-$key.lock")
+    $legacyRoute = $false
+    if ($Settings['PublishOperations']) { $legacyRoute = Test-OperationLegacyRoute $spoolPath $route }
+    $stem = Get-OperationSenderStem $route
+    $lockPath = Join-Path $spoolPath ($stem + '.lock')
     # Если предыдущий отправитель уже завершает пустой обход, он проверит wake
     # после освобождения блокировки. Это исключает потерю запуска на границе двух процессов.
-    $wake = Join-Path $spoolPath ("sender-$key.wake")
+    $wake = Join-Path $spoolPath ($stem + '.wake')
     $signal = [IO.File]::Open($wake,'OpenOrCreate','Write','ReadWrite,Delete')
     $signal.Dispose()
     do {
@@ -516,7 +582,14 @@ function Watch-GateOperations {
                 try {
                     [IO.File]::Delete($wake)
                     if (-not $gh) {
-                        $token = Get-PublishToken ([string]$Settings['GitHubTokenPassFile'])
+                        try { $token = Get-PublishToken ([string]$Settings['GitHubTokenPassFile']) }
+                        catch {
+                            if (-not (Test-OperationQueueActive $spoolPath $route)) {
+                                Write-Warning 'Не удалось прочитать токен отправки. Очередь сохранена. После настройки токена запустите publish.ps1 -Pending.'
+                                break
+                            }
+                            throw
+                        }
                         $context = New-GhContext -Repo $repo -Token $token
                         if (-not $context.FakeDir) {
                             $info = (Invoke-GhApi -Gh $context -Method GET -Path ('/repos/' + $repo)).Text | ConvertFrom-Json
@@ -525,12 +598,12 @@ function Watch-GateOperations {
                         $secrets = Get-PublishSecrets -Settings $Settings -Token $token
                         $gh = $context
                     }
-                    $batch = Read-OperationQueue $spoolPath $route $secrets ([bool]$Settings['PublishOperations'])
+                    $batch = Read-OperationQueue $spoolPath $route $secrets ([bool]$Settings['PublishOperations']) $legacyRoute ([bool]$Settings['RunProgressToGit'])
                     if ($batch.Changes.Count) { Send-OperationBatch $gh $branch $batch }
                     $failures = 0
                     $delay = 2
                     if ($Settings['PublishOperations'] -and [DateTime]::UtcNow -ge $historyDue) {
-                        Get-OperationHistory $spoolPath
+                        Get-OperationHistory $spoolPath $route $legacyRoute
                         $historyDue = [DateTime]::UtcNow.AddSeconds(60)
                         continue
                     }
@@ -550,12 +623,7 @@ function Watch-GateOperations {
                     if ($failures -eq 1) { Write-Warning 'Отправка телеметрии отложена. События остаются на диске. Для досылки запустите publish.ps1 -Pending с профилем операции.' }
                     if ($failures -ge 6) {
                         # При живой операции продолжаем проверять связь даже после длительного отключения.
-                        $running = @(Get-ChildItem -LiteralPath $spoolPath -Directory | Where-Object {
-                            $target = Join-Path $_.FullName 'route.txt'
-                            [IO.File]::Exists($target) -and [IO.File]::ReadAllText($target) -ceq $route -and
-                                -not @(Get-ChildItem -LiteralPath $_.FullName -Filter '*-finish.json*').Count -and (Test-RunAlive $_.FullName)
-                        } | Select-Object -First 1)
-                        if (-not $running.Count) { break }
+                        if (-not (Test-OperationQueueActive $spoolPath $route)) { break }
                     }
                     Start-Sleep -Seconds $pause
                     $delay = [Math]::Min(120,2*$delay)

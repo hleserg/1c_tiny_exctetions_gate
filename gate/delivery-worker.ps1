@@ -36,6 +36,27 @@ function Complete-WorkerJournal($Operation, [string]$Status) {
     }
 }
 
+function Resume-WorkerJournalSender {
+    # Один общий отправитель; после аварии он досылает и уже начатую операцию без новых строк.
+    try {
+        $root = Get-OperationRoot $settings
+        if (-not [IO.Directory]::Exists($root)) { return }
+        $route = Get-OperationRoute $settings
+        $lockFile = Join-Path $root ((Get-OperationSenderStem $route) + '.lock')
+        try { $probe = [IO.File]::Open($lockFile,'OpenOrCreate','ReadWrite','None') }
+        catch [IO.IOException] { return }
+        $probe.Dispose()
+        foreach ($dir in [IO.Directory]::EnumerateDirectories($root)) {
+            $routeFile = Join-Path $dir 'route.txt'
+            if (-not [IO.File]::Exists($routeFile) -or [IO.File]::ReadAllText($routeFile) -cne $route) { continue }
+            if (-not [IO.File]::Exists((Join-Path $dir 'finished.sent'))) {
+                Start-OperationSender $settings $Config
+                return
+            }
+        }
+    } catch { Write-Warning 'Проверка очереди журнала не удалась. Проверьте DeployDir и права учётной записи обмена.' }
+}
+
 function Read-WorkerSecret([string]$Path) {
     try { $secure = ConvertTo-SecureString ([IO.File]::ReadAllText($Path)) }
     catch { throw "Не удалось прочитать файл секрета $Path. Проверьте путь и сохраните секрет под учётной записью Windows, которая запускает исполнителя." }
@@ -178,10 +199,7 @@ try {
             # Work мог начать офлайн-задание после предыдущего прохода Sync.
             if ($journalEnabled -and -not $startupOperation -and [datetime]::UtcNow -ge $nextSenderCheck) {
                 $nextSenderCheck = [datetime]::UtcNow.AddSeconds(30)
-                $journalDir = Get-OperationRoot $settings
-                if ([IO.Directory]::Exists($journalDir) -and (Get-ChildItem -LiteralPath $journalDir -Filter '*.json' -File -Recurse -ErrorAction SilentlyContinue | Where-Object Name -match '^\d+-(?:start|step|fail|warn|finish|result|crash)\.json$' | Select-Object -First 1)) {
-                    Start-OperationSender $settings $Config
-                }
+                Resume-WorkerJournalSender
             }
             Sync-WorkerQueue $gh $startupOperation
         }

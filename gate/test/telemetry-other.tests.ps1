@@ -93,12 +93,25 @@ exit 7
             $data = @{Spool=(Join-Path $sb 'queue'); GateProfile=(Join-Path $sb 'config.psd1'); WorkRoot=(Join-Path $sb 'work'); Server='other-host'; Base='private_test'; RunFilesRepo='owner/private'; PublishOperations=$true}
             [IO.File]::WriteAllText((Join-Path $sb 'sync-test.psd1'), (ConvertTo-Psd1 $data), $utf8Bom)
             $thrown = $false
-            try { & (Join-Path $sb 'delivery-worker.ps1') -Mode Work -Config (Join-Path $sb 'sync-test.psd1') }
+            try { . (Join-Path $sb 'delivery-worker.ps1') -Mode Work -Config (Join-Path $sb 'sync-test.psd1') }
             catch { $thrown = $true }
             $events = @(Read-TestEntryEvents $sb 'delivery-work')
             Check ($thrown -and $events[0].event -eq 'start' -and $events[-2].event -eq 'fail' -and $events[-1].status -eq 'failed') 'исполнитель потерял исход проверки профиля'
             Check (-not (Test-Path (Join-Path $sb 'sender-spy.txt'))) 'учётка Work вызвала сетевой отправщик'
             Check ((ConvertTo-Json -InputObject $events -Depth 4) -notmatch 'private_test|other-host') 'в журнал скопированы реквизиты площадки'
+            # Проверку из цикла Sync вызываем отдельно: настоящего обмена в этом сценарии нет.
+            $settings['DeployDir'] = Join-Path $sb 'deploy'
+            $spoolPath = Get-OperationRoot $settings
+            $lockFile = Join-Path $spoolPath ((Get-OperationSenderStem (Get-OperationRoute $settings)) + '.lock')
+            $guard = [IO.File]::Open($lockFile,'OpenOrCreate','ReadWrite','None')
+            try { Resume-WorkerJournalSender } finally { $guard.Dispose() }
+            Check (-not (Test-Path (Join-Path $sb 'sender-spy.txt'))) 'при живом отправителе запущен лишний процесс'
+            Resume-WorkerJournalSender
+            Check (Test-Path (Join-Path $sb 'sender-spy.txt')) 'отложенную запись Work не заметил Sync'
+            $settings['DeployDir'] = [string][char]0
+            $continued = $true
+            try { Resume-WorkerJournalSender } catch { $continued = $false }
+            Check $continued 'ошибка каталога телеметрии остановила исполнителя'
         }
     }
     # Отдельно установленный test.cmd может быть скопирован без внешнего install.ps1.

@@ -253,6 +253,9 @@ exit $exitCode
 } finally {
     if ($nightOutcome -eq 'failed') { Write-OperationEvent $nightOperation 'fail' @{status='failed';exitCode=$exitCode} }
     $fields = @{status=$nightOutcome;exitCode=$exitCode}
-    if ($runId) { $fields['run'] = $runId; $fields['artifacts'] = @("live/$runId.txt") }
+    if ($runId) {
+        $fields['run'] = $runId
+        if ($cfg['RunProgressToGit']) { $fields['artifacts'] = @("live/$runId.txt") }
+    }
     Write-OperationEvent $nightOperation 'finish' $fields
 }

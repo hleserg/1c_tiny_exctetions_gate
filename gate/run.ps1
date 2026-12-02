@@ -275,7 +275,8 @@ function Complete-RunTelemetry {
     $fields = @{status=$Status;exitCode=$Code}
     if ($script:PublishRunDir) {
         $id = [IO.Path]::GetFileName($script:PublishRunDir)
-        $fields.artifacts = @("live/$id.txt")
+        $fields.artifacts = @()
+        if ($cfg['RunProgressToGit']) { $fields.artifacts += "live/$id.txt" }
         $readme = "runs/$id/README.md"
         $delivered = $false
         $receipt = Join-Path $script:PublishRunDir 'publish.json'
@@ -4946,6 +4947,7 @@ function Show-UtMenu {
 #endregion
 
 # Итоги прежних прогонов, которые не ушли в GitHub (прогон оборвался, не было связи), - до всего остального.
+if ($showMainMenu -and (Test-OperationEnabled $cfg)) { Start-OperationSender $cfg $configPath }
 if (-not ($Tests -or $SelfCheckGroup)) { Invoke-RunPublish -Pending } # ** Хлебников С.Ю. 20261120 служебные запуски не публикуются
 
 function Invoke-MenuUpdate {
@@ -5419,7 +5421,9 @@ if (-not ($Tests -or $SelfCheckGroup)) {
         try { [IO.File]::WriteAllText((Join-Path $RunDir 'parent-operation.id'), $ParentOperationId) }
         catch { Write-Warning 'Не удалось записать связь прогона с вызывающей операцией.' }
     }
-    Write-OperationEvent $script:RunTelemetry 'step' @{run=$runId;stage='prepare';title='Подготовка прогона';artifacts=@("live/$runId.txt")}
+    $runFields = @{run=$runId;stage='prepare';title='Подготовка прогона'}
+    if ($cfg['RunProgressToGit']) { $runFields.artifacts = @("live/$runId.txt") }
+    Write-OperationEvent $script:RunTelemetry 'step' $runFields
     $script:StepsLogPath = Join-Path $RunDir 'steps.jsonl'
     $script:RunState = [ordered]@{
         version = 1; runId = $runId; baseKey = $baseKey; gateVersion = $script:GateVersion

@@ -24,6 +24,7 @@ if ($PSVersionTable.PSVersion.Major -lt 6 -and $env:PSModulePath) {
 }
 
 $script:GateReportSettingsRoot = $PSScriptRoot
+$script:GatePendingReportWorkers = @{}
 
 function Read-PublishConfig {
     # config.psd1 и config.site.psd1 - как в run.ps1: ключа нет в config.psd1 или он там пустой - из config.site.psd1.
@@ -162,7 +163,7 @@ function Test-GateBackgroundReport {
 
 function Start-GateReportProcess {
     # В командной строке только режим, пути скрипта, профиля и очереди. Причина аварии остаётся в очереди.
-    param([string]$Config, [ValidateSet('Pending','DrainRun','OperationDir')][string]$Mode, [string]$Directory, $Sources)
+    param([string]$Config, [ValidateSet('Pending','DrainRun','OperationDir')][string]$Mode, [string]$Directory, $Sources, [switch]$PassThru)
     $scriptFile = Join-Path $PSScriptRoot 'publish.ps1'
     $arguments = '-{0}' -f $Mode
     if ($Mode -eq 'Pending') { $arguments += ' -ReportsOnly' }
@@ -181,9 +182,9 @@ function Start-GateReportProcess {
     $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -Config "{1}" {2}' -f $scriptFile, $configFile, $arguments
     if ([Environment]::OSVersion.Platform -eq [PlatformID]::Unix) {
         # Start-Process требует разные назначения двух потоков. Оба устройства отбрасывают вывод.
-        Start-Process -FilePath (Join-Path $PSHOME 'pwsh') -ArgumentList $arguments -RedirectStandardOutput '/dev/null' -RedirectStandardError '/dev/zero' -ErrorAction Stop
+        Start-Process -FilePath (Join-Path $PSHOME 'pwsh') -ArgumentList $arguments -RedirectStandardOutput '/dev/null' -RedirectStandardError '/dev/zero' -PassThru:$PassThru -ErrorAction Stop
     } else {
-        Start-Process -FilePath 'powershell.exe' -ArgumentList $arguments -WindowStyle Hidden -ErrorAction Stop
+        Start-Process -FilePath 'powershell.exe' -ArgumentList $arguments -WindowStyle Hidden -PassThru:$PassThru -ErrorAction Stop
     }
 }
 
@@ -194,7 +195,13 @@ function Start-GatePendingReports {
         if ($null -eq $Settings) { $Settings = Read-PublishConfig $Config }
         if (-not $Settings['RunReportRepo']) { return }
         # У текущей операции уже есть отправитель ветки. Здесь досылаем только прежние issue.
-        if (Test-GateBackgroundReport $Settings) { Start-GateReportProcess $Config Pending }
+        if (Test-GateBackgroundReport $Settings) {
+            $path = (Resolve-Path -LiteralPath $Config).ProviderPath
+            $worker = $script:GatePendingReportWorkers[$path]
+            if ($worker -and -not $worker.HasExited) { return }
+            if ($worker) { $script:GatePendingReportWorkers.Remove($path); $worker.Dispose() }
+            $script:GatePendingReportWorkers[$path] = Start-GateReportProcess $path Pending -PassThru
+        }
         else { & (Join-Path $PSScriptRoot 'publish.ps1') -Pending -Config $Config }
     } catch { Write-Warning 'Не удалось запустить досылку отчётов. Повторите publish.ps1 -Pending с профилем операции.' }
 }

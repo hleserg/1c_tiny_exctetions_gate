@@ -54,7 +54,12 @@
                 Complete-GateOperation $op updated 'Обновление завершено'
                 $limit = [datetime]::UtcNow.AddSeconds(30)
                 $last = Join-Path $env:CI_FAKE_HTTP 'dispatch-03.json'
-                do { Start-Sleep -Milliseconds 100 } while (-not [IO.File]::Exists($last) -and [datetime]::UtcNow -lt $limit)
+                $statePath = Join-Path $op.Dir 'publish.json'
+                do {
+                    Start-Sleep -Milliseconds 100
+                    $state = $null
+                    if ([IO.File]::Exists($statePath)) { $state = [IO.File]::ReadAllText($statePath) | ConvertFrom-Json }
+                } until (($state -and $state.sent -eq 'final') -or [datetime]::UtcNow -ge $limit)
                 $event = ([IO.File]::ReadAllText($last) | ConvertFrom-Json).client_payload
                 Check ($event.operation -eq 'update-gate' -and $event.outcome -eq 'updated') 'замена скриптов при откате сорвала отправку'
             } finally { $env:CI_FAKE_HTTP = $previousHttp; $env:CI_FAKE_GITHUB = $previousGit }

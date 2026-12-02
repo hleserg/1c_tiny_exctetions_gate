@@ -1295,7 +1295,7 @@ else {
     }
 }
 if ($script:UiChannelDir) { Send-UiEvent @{ kind = 'run-log'; text = $script:RunLogPath } }
-if (-not $viewOnly -and (Test-OperationEnabled $cfg)) { Set-OperationHistoryRoute $script:RunDir $cfg }
+if (-not $viewOnly) { Set-OperationHistoryRoute $script:RunDir $cfg }
 if ($script:GateOperation -and -not $viewOnly) { Write-OperationEvent $script:GateOperation 'step' @{run=$runId;stage='prepare'} }
 $runsRoot = Resolve-RootPath ([string](Get-Setting $cfg 'RunsDir' 'runs'))
 
@@ -5482,7 +5482,9 @@ function Invoke-GitImport {
         if ($owned.Count -eq 1) {
             $fresh = $owned
             $childId = $owned[0].Name
-            Write-OperationEvent $script:GateOperation 'step' @{run=$childId;stage='run';artifacts=@("live/$childId.txt")}
+            $childFields = @{run=$childId;stage='run'}
+            if ($cfg['RunProgressToGit']) { $childFields.artifacts = @("live/$childId.txt") }
+            Write-OperationEvent $script:GateOperation 'step' $childFields
         }
         elseif ($candidates.Count -eq 1) { $fresh = $candidates }
         elseif ($candidates.Count -gt 1) {
