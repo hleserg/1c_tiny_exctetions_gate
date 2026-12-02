@@ -5913,6 +5913,12 @@ exit 1
             Check ($blocked.ExitCode -eq 0 -and (Read-GitStateFile $sb).pendingCommit -eq $pending) 'снимок подтверждён откатившимся прогоном'
             $verdict.kitDecision = ''
             [IO.File]::WriteAllText($file,(ConvertTo-Json $verdict -Depth 5),$utf8Bom)
+            $menu = Invoke-Script -Sandbox $sb -Fake $git.Fake -Com $com -Answers @(
+                @{Kind='one'; Header='Гейт расширений'; Item='^Загрузить из git'},
+                @{Kind='one'; Header='Посмотрел'; Item='Вернуться в меню'},
+                @{Kind='one'; Header='Гейт расширений'; Item='^Выход'})
+            Check-DeployCommon $menu -LocksExpected $false
+            Check ($menu.ExitCode -eq 0 -and $menu.Output -match 'загружать нечего' -and -not (Read-GitStateFile $sb).pendingCommit) 'пункт меню остановился на служебной версии из старого прогона'
             foreach ($mode in @('-GitImport -GitUnattended','-GitExport','-GitImport -GitUnattended')) {
                 $repeat = Invoke-Script @git -Arguments $mode
                 Check ($repeat.ExitCode -eq 0 -and -not (Read-GitStateFile $sb).pendingCommit) ('версия из прошлого прогона вызывает конфликт при ' + $mode)
