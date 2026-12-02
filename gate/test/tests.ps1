@@ -5860,6 +5860,67 @@ exit 1
         }
     },
     @{
+        Name = 'git-import-retired-processing'
+        Text = 'Действие архивирует удалённую из Git обработку. Повтор загрузки и выгрузка пусты, ручные изменения сохраняются.'
+        Run = {
+            param($Name)
+            $sb = New-GitSandbox $Name
+            $gh = Get-FakeGh $sb
+            $card = New-PrintProcessing '1' $printOld
+            $card.ref = 'aabbaabb-0000-0000-0000-000000000001'
+            $card.use = 'Используется'
+            $card.deleted = $false
+            $other = New-PrintProcessing '2' 'Другой модуль'
+            $other.objName = 'Сверка'
+            $other.ref = 'ddccddcc-0000-0000-0000-000000000002'
+            $com = New-ComState -TempProcessings @($card,$other)
+            $git = @{ Sandbox=$sb; Script='deploy.ps1'; Fake=@{dumps=(New-GitDumps)} }
+            $boot = Invoke-Script @git -Arguments '-GitExport' -Com $com -Answers $gitBootstrapAnswers
+            Check-DeployCommon $boot -LocksExpected $false
+            $base = (Read-GitStateFile $sb).commit
+            Set-GhBranch $gh main $base
+            $files = Get-GhFiles $gh $base
+            $manifest = 'processings/manifest.json'
+            $rows = $utf8.GetString((Get-GhBlob $gh $files[$manifest])) | ConvertFrom-Json
+            $remaining = @($rows | Where-Object { $_.ref -ne $card.ref })
+            $changes = @($files.Keys | Where-Object { $_ -like 'processings/Печать/*' } | ForEach-Object { [pscustomobject]@{Path=$_; Bytes=$null} })
+            $changes += [pscustomobject]@{Path=$manifest; Bytes=$utf8.GetBytes((ConvertTo-Json -InputObject $remaining -Depth 5))}
+            $changes += [pscustomobject]@{Path='actions/01-Архив.bsl'; Bytes=$utf8.GetBytes('// @Действие Архивировать карточку')}
+            $head = New-GhCommit $gh $base $changes 'Снять обработку и архивировать её карточку'
+            Set-GhBranch $gh main $head
+            $archive = @'
+$com = [IO.File]::ReadAllText($env:CI_FAKE_COM) | ConvertFrom-Json
+$card = $com.bases.erp_temp_test.processings[0]
+$card.deleted = $true
+$card.use = 'Отключена'
+[IO.File]::WriteAllText($env:CI_FAKE_COM, (ConvertTo-Json $com -Depth 10), (New-Object Text.UTF8Encoding($false)))
+'@
+            [IO.File]::WriteAllText((Join-Path $sb 'run.ps1'), $gitRunStub.Replace('exit 0', ($archive + [Environment]::NewLine + 'exit 0')), $utf8Bom)
+            $load = Invoke-Script @git -Arguments '-GitImport' -Answers @(@{Kind='confirm'; Header='Загрузить в erp_temp_test из main'; Yes=$true})
+            Check-DeployCommon $load -LocksExpected $false
+            Check ((Read-GitStateFile $sb).actionsDone -contains '01-Архив') 'импорт не выполнил действие'
+            foreach ($mode in '-GitImport -GitUnattended','-GitExport','-GitImport -GitUnattended') {
+                $same = Invoke-Script @git -Arguments $mode
+                Check ($same.ExitCode -eq 0 -and ($same.Output -match '(загружать|выгружать) нечего') -and -not (Read-GitStateFile $sb).pendingCommit) ("архивная карточка повторно попала в PR при " + $mode)
+            }
+            $card.deleted = $true
+            $card.use = 'Отключена'
+            $other.title = 'Ручная настройка'
+            $manual = Invoke-Script @git -Arguments '-GitImport -GitUnattended' -Com $com
+            $pending = (Read-GitStateFile $sb).pendingCommit
+            Check ($manual.ExitCode -eq 0 -and $pending) 'ручное название карточки не сохранено'
+            if ($pending) {
+                $saved = Get-GhFiles $gh $pending
+                $json = $utf8.GetString((Get-GhBlob $gh $saved[$manifest]))
+                Check ($json.Contains('Ручная настройка') -and -not $json.Contains($card.ref) -and -not @($saved.Keys -like 'processings/Печать*').Count) 'мусор попал в PR с настоящей правкой'
+            }
+            $card.content = $printNew
+            $changed = Invoke-Script @git -Arguments '-GitImport -GitUnattended' -Com $com
+            $saved = Get-GhFiles $gh (Read-GitStateFile $sb).pendingCommit
+            Check ($changed.ExitCode -eq 0 -and @($saved.Keys -like 'processings/Печать~aabbaabb/*').Count -gt 0) 'ручная замена файла архивной карточки потерялась'
+        }
+    },
+    @{
         Name = 'git-processings-all'
         Text = 'обработки в git - все элементы справочника: два элемента с одним именем объекта - основной в <имя>/, помеченный на удаление в <имя>~<ссылка>/, элемент без файла - только в manifest.json (вид, публикация, безопасный режим, пометка, ссылка, хеш, назначение); повторная выгрузка - без конфигуратора; загрузка: правка в <имя>~<ссылка> не грузится, другой manifest в temp - не правка temp'
         Run = {
