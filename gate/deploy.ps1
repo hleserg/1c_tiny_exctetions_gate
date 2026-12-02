@@ -158,10 +158,12 @@ trap {
     if (Get-Variable MaskValues -Scope Script -ErrorAction SilentlyContinue) { $deployError = Get-MaskedLine $deployError }
     $errorOutcome = 'failed'
     if ($_.Exception -is [OperationCanceledException]) { $errorOutcome = 'cancelled' }
-    Write-Host ''
-    Write-Host ("Остановлено: {0}" -f $deployError) -ForegroundColor Red
+    $hasUiTrap = ($null -ne (Get-Command -Name 'Write-UiStyled' -CommandType Function -ErrorAction SilentlyContinue))
+    if ($hasUiTrap) { Write-UiStyled -Text ("Остановлено: {0}" -f $deployError) -Color 'Red' -Style 'bad-bold' }
+    else { Write-Host ''; Write-Host ("Остановлено: {0}" -f $deployError) -ForegroundColor Red }
     if ([string]$_.FullyQualifiedErrorId -ne [string]$_.Exception.Message -and $null -ne $_.InvocationInfo) {
-        Write-Host ("  {0}" -f ($_.InvocationInfo.PositionMessage -split "`r?`n")[0]) -ForegroundColor DarkGray
+        $posLine = "  {0}" -f ($_.InvocationInfo.PositionMessage -split "`r?`n")[0]
+        if ($hasUiTrap) { Write-UiStyled -Text $posLine -Color 'DarkGray' } else { Write-Host $posLine -ForegroundColor DarkGray }
     }
     if ((Get-Variable -Name GateOperation -Scope Script -ErrorAction SilentlyContinue) -and $script:GateOperation) {
         # ** Хлебников С.Ю. 20261124 Фиксируем место сбоя без текста с путями, паролями и ответами оператора.
@@ -705,8 +707,7 @@ function Wait-ProdWarnLock {
     $script:WarnDeadline = $lockAt.AddSeconds($graceSec)
     $script:WarnLink = Connect-ClusterAgent
     $script:WarnShown = ''
-    Write-Host ''
-    Write-Host 'Закрытие рабочей базы:'
+    Write-UiSection 'Закрытие рабочей базы:' 'warn'
     $header = "Пользователи {0} предупреждены: в {1} база закрывается, в {2} оставшиеся сеансы deploy завершит сам; все выйдут раньше - продолжит сразу. Или:" -f `
         $script:ProdBase, $lockAt.ToString('HH:mm'), $script:WarnDeadline.ToString('HH:mm:ss')
     $answer = Read-UiChoice -Header $header -Dock -Keys @('1', '2') -CancelKey '2' -Labels @(
@@ -3307,7 +3308,8 @@ function Update-SelfCheckEpf {
     if (Test-Path -LiteralPath $selfCheckEpf) { Copy-Item -LiteralPath $selfCheckEpf -Destination ($selfCheckEpf + '.old') -Force }
     Move-Item -LiteralPath $newFile -Destination $selfCheckEpf -Force
     [System.IO.File]::WriteAllText($marker, $hash, (New-Object System.Text.UTF8Encoding($false)))
-    Write-Line ("  обработка самопроверки собрана из поставки: {0} (прежняя - {0}.old)" -f $selfCheckEpf) 'Green'
+    Write-RunLog ("Обработка самопроверки собрана из поставки: {0} (прежняя - {0}.old)" -f $selfCheckEpf)
+    Write-Line '  √ Обработка самопроверки собрана из поставки' 'Green'
 }
 
 # ** Хлебников С.Ю. 20261202 Снимок расширений и обработок за одно COM-соединение; SHA-256 файлов - в памяти 1С через DataHashing (с откатом на запись во временный файл).
@@ -5160,7 +5162,8 @@ function Invoke-GitImport {
     if (-not $known) { $knownName = ('{0} ({1})' -f $Setup.Branch, (Get-GitShort $head.Sha)) }
     $tracked = Get-GitFolders $knownFiles
     $withProcessings = $tracked.HasProcessings -or (Get-GitFolders $headFiles).HasProcessings
-    Write-Line ("Проверяю, не правили ли {0} после прошлой загрузки: выгружаю и сравниваю с коммитом {1}" -f $script:TempBase, $knownName) 'Cyan'
+    Write-UiSection ("ЗАГРУЗКА ИЗ GIT: {0} → {1}" -f $Setup.Branch, $script:TempBase)
+    Write-Line ("Проверяю, не правили ли {0} после прошлой загрузки: выгружаю и сравниваю с коммитом {1}" -f $script:TempBase, $knownName) 'DarkGray'
     Initialize-GitBinaryShas -Setup $Setup -FileSets @($knownFiles, $headFiles)
     $snapshot = Get-TempSnapshot -Setup $Setup -Extensions $tracked.Extensions -WithProcessings:$withProcessings
     $skippedPaths = Get-GitSkippedPaths $snapshot $knownFiles
@@ -5336,7 +5339,7 @@ function Invoke-GitImport {
         }
     }
     foreach ($id in $newActions) { $incoming.Add([pscustomobject]@{ Path = ('actions/{0}.bsl' -f $id); Kind = 'add' }) }
-    Write-Line ("Загрузка изменит в {0} ({1}, коммит {2}, против того, что в базе сейчас):" -f $script:TempBase, $Setup.Branch, (Get-GitShort $head.Sha)) 'Cyan'
+    Write-UiSection ("Загрузка изменит в {0} ({1}, {2})" -f $script:TempBase, $Setup.Branch, (Get-GitShort $head.Sha))
     $allIncomingFiles = @(Get-GitFileLines $incoming -Limit ([int]::MaxValue))
     if ($null -ne $script:DeployReport) { Add-GateOperationLine -Context $script:DeployReport -Text ($allIncomingFiles -join "`n") }
     foreach ($line in (Get-GitChangeLines $incoming)) { Write-Line ('  ' + $line) }

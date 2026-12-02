@@ -476,11 +476,14 @@ function Invoke-RunFilesUpload {
         $result = Publish-RunFiles -Dir $Dir -Kind $Kind -Repo $repo -Branch $branch -Token $Token -Settings $Settings
         $State['filesSent'] = $Kind
         $State['filesError'] = ''
+        $hasUi = ($null -ne (Get-Command -Name 'Write-UiStyled' -CommandType Function -ErrorAction SilentlyContinue))
         foreach ($hit in $result.Secrets) {
-            Write-Host ("В файле прогона нашёлся секрет, файл в git не выложен: {0}. Проверь, как он туда попал." -f $hit) -ForegroundColor Yellow
+            $secMsg = "В файле прогона нашёлся секрет, файл в git не выложен: {0}. Проверь, как он туда попал." -f $hit
+            if ($hasUi) { Write-UiStyled -Text $secMsg -Color 'Yellow' } else { Write-Host $secMsg -ForegroundColor Yellow }
             Write-PublishLog $Dir ("Файл прогона с секретом в git не выложен: {0}" -f $hit)
         }
-        Write-Host ("Файлы прогона {0} в git: {1}" -f $id, $url) -ForegroundColor DarkGray
+        $filesMsg = "Файлы прогона {0} в git: {1}" -f $id, $url
+        if ($hasUi) { Write-UiStyled -Text $filesMsg -Color 'DarkGray' } else { Write-Host $filesMsg -ForegroundColor DarkGray }
         Write-PublishLog $Dir ("Файлы прогона ушли в git ({0}, ветка {1}, {2}): изменено файлов {3}, не выложено {4}" -f $repo, $branch, $Kind, $result.Changed, $result.Skipped)
         $note = ''
         if ($result.Skipped -gt 0) { $note = (' (не выложено: {0}, список - в README.md папки)' -f $result.Skipped) }
@@ -489,7 +492,8 @@ function Invoke-RunFilesUpload {
     catch {
         $reason = Protect-GateReportText $_.Exception.Message (Get-PublishSecrets -Settings $Settings -Token $Token)
         $State['filesError'] = $reason
-        Write-Host ("Не удалось выложить файлы прогона {0} в {1}, ветка {2}. {3}. После исправления запустите publish.ps1 -Pending с тем же профилем." -f $id, $repo, $branch, $reason) -ForegroundColor Yellow
+        $errMsg = "Не удалось выложить файлы прогона {0} в {1}, ветка {2}. {3}. После исправления запустите publish.ps1 -Pending с тем же профилем." -f $id, $repo, $branch, $reason
+        if ($null -ne (Get-Command -Name 'Write-UiStyled' -CommandType Function -ErrorAction SilentlyContinue)) { Write-UiStyled -Text $errMsg -Color 'Yellow' } else { Write-Host $errMsg -ForegroundColor Yellow }
         Write-PublishLog $Dir ("Файлы прогона в git не ушли ({0}): {1}" -f $Kind, $reason)
         return ('**Файлы прогона в git не ушли:** {0}. При следующем запуске гейт повторит отправку в {1}.' -f $reason, $url)
     }
@@ -502,7 +506,8 @@ function Publish-PendingRunFiles {
     $token = ''
     try { $token = Get-PublishToken $TokenFile }
     catch {
-        Write-Host ("Файлы прогона {0} в git не ушли: {1}" -f (Split-Path -Leaf $Dir), $_.Exception.Message) -ForegroundColor Yellow
+        $tokMsg = "Файлы прогона {0} в git не ушли: {1}" -f (Split-Path -Leaf $Dir), $_.Exception.Message
+        if ($null -ne (Get-Command -Name 'Write-UiStyled' -CommandType Function -ErrorAction SilentlyContinue)) { Write-UiStyled -Text $tokMsg -Color 'Yellow' } else { Write-Host $tokMsg -ForegroundColor Yellow }
         return $false
     }
     $null = Invoke-RunFilesUpload -Dir $Dir -Kind $state['filesWanted'] -State $state -Settings $Settings -Token $token
@@ -764,14 +769,16 @@ function Publish-Run {
             $state['sent'] = $Kind
             $state['error'] = ''
             Save-PublishState $Dir $state
-            Write-Host ("Итог прогона {0} ушёл в GitHub ({1})." -f (Split-Path -Leaf $Dir), $Repo) -ForegroundColor DarkGray
+            $sentMsg = "Итог прогона {0} ушёл в GitHub ({1})." -f (Split-Path -Leaf $Dir), $Repo
+            if ($null -ne (Get-Command -Name 'Write-UiStyled' -CommandType Function -ErrorAction SilentlyContinue)) { Write-UiStyled -Text $sentMsg -Color 'DarkGray' } else { Write-Host $sentMsg -ForegroundColor DarkGray }
             Write-PublishLog $Dir ("Итог прогона ушёл в GitHub ({0}): {1}" -f $Repo, $Kind)
             return $true
         }
         catch {
             $state['error'] = Protect-GateReportText $_.Exception.Message $secrets -LiteralValues @($token)
             Save-PublishState $Dir $state
-            Write-Host ("Итог прогона {0} в GitHub не ушёл: {1}. После исправления запустите publish.ps1 -Pending с тем же профилем. Гейт также повторит отправку при следующем запуске." -f (Split-Path -Leaf $Dir), $state['error']) -ForegroundColor Yellow
+            $failMsg = "Итог прогона {0} в GitHub не ушёл: {1}. После исправления запустите publish.ps1 -Pending с тем же профилем. Гейт также повторит отправку при следующем запуске." -f (Split-Path -Leaf $Dir), $state['error']
+            if ($null -ne (Get-Command -Name 'Write-UiStyled' -CommandType Function -ErrorAction SilentlyContinue)) { Write-UiStyled -Text $failMsg -Color 'Yellow' } else { Write-Host $failMsg -ForegroundColor Yellow }
             Write-PublishLog $Dir ("Итог прогона в GitHub не ушёл ({0}): {1}" -f $Kind, $state['error'])
             return $false
         }

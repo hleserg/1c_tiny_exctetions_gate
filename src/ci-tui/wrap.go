@@ -10,9 +10,11 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
-var hangPrefix = regexp.MustCompile(`^(\[[^\]]{1,8}\]\s+|›\s+|-\s+|\.\.\.\s+)`)
+var hangPrefix = regexp.MustCompile(`^(\[[^\]]{1,8}\]\s+|›\s+|-\s+|\.\.\.\s+|•\s+|~\s+|\+\s+|=\s+|!\s+|√\s+)`)
 
-// wrapIndent - перенос простой (без ANSI) строки журнала.
+// wrapIndent - перенос простой (без ANSI) строки журнала за один проход.
+// Строки с маркером переносятся под текст после маркера, уже сдвинутые строки - ровно по своему отступу
+// (без «лесенки» из лишних пробелов на каждой второй строке).
 func wrapIndent(line string, width int) []string {
 	if width < 10 {
 		width = 10
@@ -22,21 +24,23 @@ func wrapIndent(line string, width int) []string {
 	}
 	body := strings.TrimLeft(line, " ")
 	indent := len(line) - len(body)
-	hanging := indent + 2
+	hanging := indent
 	if m := hangPrefix.FindString(body); m != "" {
 		hanging = indent + lipgloss.Width(m)
+	} else if indent == 0 {
+		hanging = 2
 	}
 	if hanging > width/2 {
 		hanging = indent
 	}
-	first := wrapWords(body, width-indent)
-	out := []string{strings.Repeat(" ", indent) + first[0]}
-	if len(first) == 1 {
-		return out
-	}
-	rest := strings.Join(first[1:], " ")
-	for _, l := range wrapWords(rest, width-hanging) {
-		out = append(out, strings.Repeat(" ", hanging)+l)
+	parts := wrapWordsWidths(body, max(4, width-indent), max(4, width-hanging))
+	out := make([]string, len(parts))
+	for i, p := range parts {
+		if i == 0 {
+			out[i] = strings.Repeat(" ", indent) + p
+		} else {
+			out[i] = strings.Repeat(" ", hanging) + p
+		}
 	}
 	return out
 }

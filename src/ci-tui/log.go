@@ -39,10 +39,13 @@ type pendingNext struct {
 // isProgressNoiseLine - промежуточный служебный шум (старт/финиш долгого шага),
 // который в ci.exe дублирует живую панель прогресса и левую колонку шагов.
 func isProgressNoiseLine(s string) bool {
-	if strings.HasPrefix(s, "  ...  ") && strings.Contains(s, ": начато в ") {
+	if strings.HasPrefix(s, "  ...  ") {
 		return true
 	}
 	if strings.HasPrefix(s, "       готово за ") {
+		return true
+	}
+	if strings.HasPrefix(s, "Снимок temp для обновления рабочей (") {
 		return true
 	}
 	return false
@@ -127,14 +130,6 @@ func isAllCapsHeader(trimmed string) bool {
 		}
 	}
 	return letters >= 5 && upper == letters
-}
-
-type twoToneSpec struct {
-	prefix     string
-	prefixSt   lipgloss.Style
-	bodySt     lipgloss.Style
-	wholeBody  bool
-	matchExact bool
 }
 
 // splitTwoTone - выделяет ведущий бейдж/маркер для двухцветной раскраски (контрастный маркер + читаемый текст).
@@ -254,7 +249,11 @@ func renderWrappedTwoTone(indent, badge, rest string, badgeSt, bodySt lipgloss.S
 			} else {
 				out[i] = lead + styleMuted.Render(p)
 			}
-			pos += len(p) + 1
+			if idx := strings.Index(rest[pos:], p); idx >= 0 {
+				pos += idx + len(p)
+			} else {
+				pos += len(p)
+			}
 		}
 		return out
 	}
@@ -281,8 +280,15 @@ func renderLogLine(text, explicitStyle string, width int) []string {
 	if text == "" {
 		return []string{""}
 	}
+	if width < 10 {
+		width = 10
+	}
+	textWidth := max(10, width-1)
 	if indent, badge, rest, bst, rst, ok := splitTwoTone(text, explicitStyle); ok {
-		return renderWrappedTwoTone(indent, badge, rest, bst, rst, width)
+		if indent == "" && strings.HasPrefix(badge, "[") {
+			indent = " "
+		}
+		return renderWrappedTwoTone(indent, badge, rest, bst, rst, textWidth)
 	}
 	var st lipgloss.Style
 	hasStyle := false
@@ -299,7 +305,10 @@ func renderLogLine(text, explicitStyle string, width int) []string {
 			st, hasStyle = lineStyle(text)
 		}
 	}
-	pieces := wrapIndent(text, width)
+	if strings.HasPrefix(text, "       ") && !strings.HasPrefix(text, "        ") {
+		text = " " + text
+	}
+	pieces := wrapIndent(text, textWidth)
 	if !hasStyle {
 		return pieces
 	}

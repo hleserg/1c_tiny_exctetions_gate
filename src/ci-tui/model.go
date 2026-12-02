@@ -1285,8 +1285,14 @@ func lineStyle(l string) (lipgloss.Style, bool) {
 		return styleWarn, true
 	case strings.HasPrefix(t, "["):
 		return styleDim, true
-	case strings.HasPrefix(t, "..."), strings.HasPrefix(t, "› "):
+	case strings.HasPrefix(t, "..."), strings.HasPrefix(t, "› "),
+		strings.HasPrefix(t, "Папка запуска:"), strings.HasPrefix(t, "Итог и логи:"),
+		strings.HasPrefix(t, "Разбор целиком:"), strings.HasPrefix(t, "Отчёт:"):
 		return styleDim, true
+	case strings.HasPrefix(t, "не вышло за "):
+		return styleBad, true
+	case strings.HasPrefix(t, "кончилось за "):
+		return styleWarn, true
 	case strings.HasPrefix(t, "можно:"):
 		return styleOk, true
 	}

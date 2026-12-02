@@ -495,7 +495,7 @@ while ($true) {
         Edit-Setting -Key $row[1] -Type $row[2] -Description $row[3] -Current $current
     }
 }
-if ($script:SettingsBackupDone) { Write-Host ("Настройки сохранены в {0}, прежний файл - config.psd1.bak." -f $configPath) }
-else { Write-Host 'Настройки не менялись.' }
+if ($script:SettingsBackupDone) { Write-UiStyled -Text ("Настройки сохранены в {0}, прежний файл - config.psd1.bak." -f $configPath) -Color 'Green' }
+else { Write-UiStyled -Text 'Настройки не менялись.' -Color 'DarkGray' }
 } while ($false)
 if ($UiStopState.Stopping) { throw [OperationCanceledException]::new('остановлено из интерфейса ci.exe') }

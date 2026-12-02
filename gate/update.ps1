@@ -212,7 +212,7 @@ function Install-GateRelease {
     if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
     New-Item -ItemType Directory -Path $dir -Force | Out-Null
     $zip = Join-Path $dir $Release.AssetName
-    Write-Host ("Скачиваю {0} ({1:N1} МБ)..." -f $Release.AssetName, ($Release.Size / 1MB))
+    Write-UiStyled -Text ("Скачиваю {0} ({1:N1} МБ)..." -f $Release.AssetName, ($Release.Size / 1MB)) -Color 'DarkGray'
     try { $null = Invoke-UpdateHttp -Url $Release.AssetUrl -Accept 'application/octet-stream' -Token $Token -OutFile $zip }
     catch { throw ("Скачивание {0} прервано. Проверьте доступ к файлу релиза и право записи в {1}, затем повторите обновление. {2}" -f $Release.AssetName, $dir, $_.Exception.Message) }
     if ($Release.Digest -match '^sha256:([0-9a-fA-F]{64})$') {
@@ -242,7 +242,7 @@ function Install-GateRelease {
         catch { throw ("Не удалось переименовать {0} в {1} перед установкой. Проверьте право изменения файлов в папке гейта и повторите обновление. {2}" -f $exe, $old, $_.Exception.Message) }
     }
     # Установщик - в этом же процессе: вывод идёт в ci.exe той же кодировкой (дочерний powershell писал бы в OEM).
-    Write-Host ("Ставлю {0} в {1}..." -f $Release.Tag, $Root)
+    Write-UiStyled -Text ("Ставлю {0} в {1}..." -f $Release.Tag, $Root) -Color 'DarkGray'
     try { & $installer -Target $Root -Unattended }
     catch { throw ("Установщик {0} прервал обновление в {1}. Проверьте причину ниже и повторите установку из того же комплекта. {2}" -f $installer, $Root, $_.Exception.Message) }
     $record = "{0}`t{1:yyyy-MM-dd HH:mm:ss}`t{2}`r`n" -f $Release.Tag, (Get-Date), $env:USERNAME
@@ -280,7 +280,8 @@ try {
     catch { throw ("Не удалось получить список релизов {0}. Проверьте доступ к API GitHub и значения UpdateRepo и UpdateApi. Причина: {1}" -f $repo, $_.Exception.Message) }
     if ($releases.Count -eq 0) { throw ("В {0} нет подходящего релиза с тегом {1}* и файлом ci-gate_*.zip. Сверьте UpdateRepo и UpdateTagPrefix с опубликованным комплектом." -f $repo, $prefix) }
     $newest = $releases[0]
-    Write-Host ("Гейт: установлен {0}, последний в {1} - {2}" -f $installedText, $repo, $newest.Version)
+    if (-not $Startup) { Write-UiSection 'ОБНОВЛЕНИЕ ГЕЙТА' }
+    Write-UiStyled -Text ("Гейт: установлен {0}, последний в {1} - {2}" -f $installedText, $repo, $newest.Version) -Color $(if ($installed -and $newest.Version -gt $installed) { 'Yellow' } else { 'Green' })
 
     if ($Startup) {
         if ($installed -and $newest.Version -gt $installed) {
@@ -292,8 +293,9 @@ try {
     elseif ($List) {
         foreach ($release in $releases) {
             $mark = ''
-            if ($release.Version -eq $installed) { $mark = ' [установлен]' }
-            Write-Host ('  {0}  {1}{2}' -f $release.Version, $release.Date, $mark)
+            $relColor = 'Gray'
+            if ($release.Version -eq $installed) { $mark = ' [установлен]'; $relColor = 'Green' }
+            Write-UiStyled -Text ('  {0}  {1}{2}' -f $release.Version, $release.Date, $mark) -Color $relColor
         }
     }
     elseif ($Tag) {
@@ -304,7 +306,7 @@ try {
         if ($installed -and $newest.Version -le $installed) {
             $updateOutcome = 'unchanged'
             $updateResult = 'Обновлять нечего: стоит {0}, последний релиз {1}.' -f $installed, $newest.Version
-            Write-Host $updateResult -ForegroundColor Green
+            Write-UiStyled -Text $updateResult -Color 'Green'
         }
         else { $chosen = $newest }
     }
