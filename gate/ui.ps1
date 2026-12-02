@@ -370,6 +370,100 @@ function Show-UiTitle {
     foreach ($line in $More) { if ($line) { Write-Host ('  ' + $line) } }
 }
 
+function ConvertTo-UiStyleName {
+    param([string]$Color = 'Gray')
+    switch ($Color) {
+        'Green'      { return 'ok' }
+        'DarkGreen'  { return 'ok' }
+        'Yellow'     { return 'warn' }
+        'DarkYellow' { return 'warn' }
+        'Red'        { return 'bad' }
+        'DarkRed'    { return 'bad' }
+        'Cyan'       { return 'accent' }
+        'DarkCyan'   { return 'accent' }
+        'DarkGray'   { return 'dim' }
+        'White'      { return 'bold' }
+        default      { return '' }
+    }
+}
+
+function Get-UiChannelDir {
+    # Работает и при вызове из дочернего скрипта (& report.ps1), где свой $script:UiChannelDir не задан.
+    $var = Get-Variable -Name 'UiChannelDir' -ErrorAction SilentlyContinue
+    if ($null -eq $var -or $null -eq $var.Value) { return '' }
+    return [string]$var.Value
+}
+
+function Write-UiSection {
+    # Заголовок раздела журнала: в ci.exe рисуется с линией «── Заголовок ────», в консоли - цветом.
+    # Текст остаётся обычной строкой stdout (совместимо с тестами и перенаправлением).
+    param([string]$Title, [string]$Style = 'accent')
+    if (-not $Title) { return }
+    if (Get-UiChannelDir) {
+        Send-UiEvent @{ kind = 'next'; as = 'section'; style = $Style }
+        Write-Host $Title
+        return
+    }
+    $hostColor = switch ($Style) {
+        'ok'   { 'Green' }
+        'warn' { 'Yellow' }
+        'bad'  { 'Red' }
+        'dim'  { 'DarkGray' }
+        default { 'Cyan' }
+    }
+    Write-Host ''
+    Write-Host $Title -ForegroundColor $hostColor
+}
+
+function Write-UiStyled {
+    # Строка журнала с цветом, сохраняющимся в ci.exe (в Windows PowerShell Write-Host теряет цвета в pipe).
+    param([string]$Text, [string]$Color = 'Gray', [string]$Style = '')
+    if (Get-UiChannelDir) {
+        $resolved = $Style
+        if (-not $resolved) { $resolved = ConvertTo-UiStyleName $Color }
+        if ($resolved) { Send-UiEvent @{ kind = 'next'; as = 'line'; style = $resolved } }
+        Write-Host $Text
+        return
+    }
+    Write-Host $Text -ForegroundColor $Color
+}
+
+function Write-UiFold {
+    # Сворачиваемый блок деталей (кат): в ci.exe по умолчанию свёрнут в одну кликабельную строку «► Заголовок · сводка»,
+    # раскрывается кликом мыши или клавишей d. В обычной консоли выводит заголовок и первые ConsoleLimit строк.
+    param(
+        [string]$Title,
+        [string]$Summary = '',
+        [string[]]$Lines = @(),
+        [string]$Style = 'dim',
+        [switch]$Expanded,
+        [int]$ConsoleLimit = 5
+    )
+    $items = @($Lines | Where-Object { $null -ne $_ })
+    if ($items.Count -eq 0) { return }
+    if (Get-UiChannelDir) {
+        Send-UiEvent @{ kind = 'fold'; text = $Title; summary = $Summary; style = $Style; lines = $items; expanded = [bool]$Expanded }
+        return
+    }
+    $head = "  $Title"
+    if ($Summary) { $head += " · $Summary" }
+    $hostColor = switch ($Style) {
+        'ok'     { 'Green' }
+        'warn'   { 'Yellow' }
+        'bad'    { 'Red' }
+        'accent' { 'Cyan' }
+        default  { 'DarkGray' }
+    }
+    Write-Host $head -ForegroundColor $hostColor
+    $shown = if ($Expanded -or $ConsoleLimit -le 0) { $items.Count } else { [Math]::Min($ConsoleLimit, $items.Count) }
+    for ($i = 0; $i -lt $shown; $i++) {
+        Write-Host ('    ' + $items[$i]) -ForegroundColor DarkGray
+    }
+    if ($items.Count -gt $shown) {
+        Write-Host ("    ... и ещё {0}" -f ($items.Count - $shown)) -ForegroundColor DarkGray
+    }
+}
+
 function Get-UiKeyIndex {
     # Номер пункта по нажатой клавише (1-9, потом a-z); -1 - не клавиша пункта. В русской раскладке
     # буква берётся по самой клавише (ф - это a), как в ci.exe.
