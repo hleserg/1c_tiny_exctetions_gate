@@ -426,10 +426,10 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tick()
 
 	case arcadeTickMsg:
-		if m.arcade != nil && m.arcade.needsTick() {
+		if m.arcade != nil && m.arcade.needsTick() && msg.gen == m.arcade.tickGen {
 			m.arcade.step()
 			if m.arcade.needsTick() {
-				return m, arcadeTick()
+				return m, arcadeTick(m.arcade.tickGen)
 			}
 		}
 		return m, nil

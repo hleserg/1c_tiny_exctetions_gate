@@ -27,10 +27,12 @@ const (
 	easterClickWindow  = 2500 * time.Millisecond
 )
 
-type arcadeTickMsg time.Time
+type arcadeTickMsg struct {
+	gen int
+}
 
-func arcadeTick() tea.Cmd {
-	return tea.Tick(arcadeTickInterval, func(t time.Time) tea.Msg { return arcadeTickMsg(t) })
+func arcadeTick(gen int) tea.Cmd {
+	return tea.Tick(arcadeTickInterval, func(time.Time) tea.Msg { return arcadeTickMsg{gen: gen} })
 }
 
 type arcadePhase int
@@ -260,6 +262,7 @@ type arcadeGame struct {
 	// Игровое состояние.
 	rng          *rand.Rand
 	tick         int
+	tickGen      int
 	paused       bool
 	score        int
 	bestScore    int
@@ -308,13 +311,18 @@ func (g *arcadeGame) ensureRNG() {
 	}
 }
 
+func (g *arcadeGame) scheduleTick() tea.Cmd {
+	g.tickGen++
+	return arcadeTick(g.tickGen)
+}
+
 func (g *arcadeGame) resize(termW, termH int) {
 	aw := clampInt(termW-8, 48, 66)
 	ah := clampInt(termH-11, 13, 20)
 	if aw == g.arenaW && ah == g.arenaH {
 		return
 	}
-	oldW := g.arenaW
+	oldW, oldH := g.arenaW, g.arenaH
 	g.arenaW = aw
 	g.arenaH = ah
 	if oldW > 0 && g.shipX > 0 {
@@ -322,7 +330,74 @@ func (g *arcadeGame) resize(termW, termH int) {
 	} else {
 		g.shipX = aw / 2
 	}
+	g.fitEntitiesToArena(oldW, oldH)
 	g.initStars()
+}
+
+// fitEntitiesToArena - нормализует координаты строя, босса, щитов и снарядов после сужения окна,
+// чтобы ни один противник не оказался за границей и не спровоцировал лавинное падение строя.
+func (g *arcadeGame) fitEntitiesToArena(oldW, oldH int) {
+	if len(g.enemies) > 0 && oldW > 0 {
+		minX, maxRight := g.arenaW, 0
+		for _, e := range g.enemies {
+			if !e.alive {
+				continue
+			}
+			if e.x < minX {
+				minX = e.x
+			}
+			if r := e.x + e.width(); r > maxRight {
+				maxRight = r
+			}
+		}
+		avail := g.arenaW - 2 // допустимый диапазон [1 .. arenaW-2]
+		span := maxRight - minX
+		for i := range g.enemies {
+			e := &g.enemies[i]
+			if !e.alive {
+				continue
+			}
+			maxX := max(1, g.arenaW-1-e.width())
+			if span > avail && span > 0 {
+				// Пропорционально сжимаем строй в новую ширину.
+				usable := max(1, avail-e.width())
+				e.x = 1 + ((e.x-minX)*usable)/max(1, span-e.width())
+			} else if maxRight >= g.arenaW {
+				e.x -= maxRight - (g.arenaW - 1)
+			} else if minX < 1 {
+				e.x += 1 - minX
+			}
+			e.x = clampInt(e.x, 1, maxX)
+			e.y = clampInt(e.y, 1, max(1, g.arenaH-3))
+		}
+	}
+	if g.boss != nil {
+		g.boss.x = clampInt(g.boss.x, 1, max(1, g.arenaW-1-bossWidth))
+		g.boss.y = clampInt(g.boss.y, 2, max(2, g.arenaH-5))
+	}
+	if len(g.bunkers) > 0 && oldW > 0 && oldH > 0 {
+		dy := (g.arenaH - 4) - (oldH - 4)
+		kept := g.bunkers[:0]
+		for _, b := range g.bunkers {
+			b.x = clampInt(b.x*g.arenaW/oldW, 1, g.arenaW-2)
+			b.y += dy
+			if b.hp > 0 && b.y >= 1 && b.y < g.arenaH-1 {
+				kept = append(kept, b)
+			}
+		}
+		g.bunkers = kept
+	}
+	keptB := g.bullets[:0]
+	for _, b := range g.bullets {
+		if b.x >= 0 && b.x < g.arenaW && b.y >= 0 && b.y < g.arenaH {
+			keptB = append(keptB, b)
+		}
+	}
+	g.bullets = keptB
+	for i := range g.powerups {
+		g.powerups[i].x = clampInt(g.powerups[i].x, 1, max(1, g.arenaW-5))
+		g.powerups[i].y = clampInt(g.powerups[i].y, 0, max(0, g.arenaH-2))
+	}
 }
 
 func (g *arcadeGame) needsTick() bool {
@@ -351,6 +426,7 @@ func (g *arcadeGame) closeOverlay() {
 	g.open = false
 	if g.phase == arcadePlaying {
 		g.paused = true
+		g.tickGen++
 	}
 }
 
@@ -361,6 +437,7 @@ func (g *arcadeGame) yieldToGate() {
 	}
 	if g.phase == arcadePlaying {
 		g.paused = true
+		g.tickGen++
 	}
 	g.open = false
 }
@@ -377,6 +454,7 @@ func (g *arcadeGame) onGateVerdict(verdict string) {
 	g.gateAlert = "ГЕЙТ: " + short + " — нажми Esc, чтобы перейти к журналу"
 	if g.phase == arcadePlaying {
 		g.paused = true
+		g.tickGen++
 	}
 }
 
@@ -561,7 +639,7 @@ func (g *arcadeGame) startNewGame() tea.Cmd {
 	g.initBunkers()
 	g.spawnWave(1)
 	g.setToast("ВОЛНА 1: СНИМИ ЗАВИСШИЕ СЕАНСЫ!", 45)
-	return arcadeTick()
+	return g.scheduleTick()
 }
 
 func (g *arcadeGame) initStars() {
@@ -1222,8 +1300,9 @@ func (g *arcadeGame) handleKey(msg tea.KeyMsg) tea.Cmd {
 			g.paused = !g.paused
 			if !g.paused {
 				g.gateAlert = ""
-				return arcadeTick()
+				return g.scheduleTick()
 			}
+			g.tickGen++ // отменяем уже запланированный тик, чтобы при быстром снятии паузы не было дубля
 			return nil
 		case "r":
 			if g.paused {
@@ -1234,7 +1313,7 @@ func (g *arcadeGame) handleKey(msg tea.KeyMsg) tea.Cmd {
 			if k == "space" || k == "enter" {
 				g.paused = false
 				g.gateAlert = ""
-				return arcadeTick()
+				return g.scheduleTick()
 			}
 			return nil
 		}
@@ -1267,7 +1346,7 @@ func (g *arcadeGame) handleMouse(msg tea.MouseMsg, termW, termH int) tea.Cmd {
 			case "resume":
 				g.paused = false
 				g.gateAlert = ""
-				return arcadeTick()
+				return g.scheduleTick()
 			case "close":
 				g.closeOverlay()
 				return nil

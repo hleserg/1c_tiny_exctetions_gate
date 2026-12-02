@@ -408,6 +408,64 @@ func TestArcadeResponsiveLayoutAndMouseButtons(t *testing.T) {
 	}
 }
 
+func TestArcadePauseResumeIgnoresStaleTick(t *testing.T) {
+	m := arcadeTestModel(t, 100, 32)
+	m, _ = sendKey(m, tea.KeyMsg{Type: tea.KeyF9})
+	m, _ = sendKey(m, tea.KeyMsg{Type: tea.KeySpace})
+	oldGen := m.arcade.tickGen
+
+	// Быстрая пауза и снятие паузы до доставки старого arcadeTickMsg.
+	m, _ = sendKey(m, runeKey('p'))
+	m, cmd := sendKey(m, runeKey('p'))
+	if cmd == nil || m.arcade.tickGen == oldGen {
+		t.Fatal("после снятия паузы должно увеличиться поколение таймера")
+	}
+	tickBefore := m.arcade.tick
+	// Доставляется устаревший тик из прежней цепочки: должен полностью игнорироваться.
+	next, staleCmd := m.Update(arcadeTickMsg{gen: oldGen})
+	m = next.(model)
+	if m.arcade.tick != tickBefore || staleCmd != nil {
+		t.Fatalf("устаревший тик oldGen=%d не был отброшен (tick %d->%d, cmd=%v)", oldGen, tickBefore, m.arcade.tick, staleCmd != nil)
+	}
+	// Актуальный тик обрабатывается штатно и планирует ровно один следующий.
+	next, freshCmd := m.Update(arcadeTickMsg{gen: m.arcade.tickGen})
+	m = next.(model)
+	if m.arcade.tick != tickBefore+1 || freshCmd == nil {
+		t.Fatalf("актуальный тик не продвинул игру (tick %d->%d)", tickBefore, m.arcade.tick)
+	}
+}
+
+func TestArcadeShrinkWindowKeepsEnemiesInBounds(t *testing.T) {
+	m := arcadeTestModel(t, 100, 32)
+	m, _ = sendKey(m, tea.KeyMsg{Type: tea.KeyF9})
+	m, _ = sendKey(m, tea.KeyMsg{Type: tea.KeySpace})
+
+	// Сужаем окно с 100×32 (arenaW=66) до 58×20 (arenaW=50) во время волны 1.
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 59, Height: 20})
+	m = next.(model)
+	g := m.arcade
+	minYBefore := g.arenaH
+	for _, e := range g.enemies {
+		if !e.alive {
+			continue
+		}
+		if e.x < 1 || e.x+e.width() >= g.arenaW {
+			t.Fatalf("после сужения враг вышел за границы арены %d: x=%d w=%d", g.arenaW, e.x, e.width())
+		}
+		if e.y < minYBefore {
+			minYBefore = e.y
+		}
+	}
+	// Прогоняем 3 шага марша: строй не должен мгновенно обвалиться до Game Over.
+	for i := 0; i < 35; i++ {
+		g.step()
+	}
+	if g.phase != arcadePlaying {
+		t.Fatalf("после сужения окна строй не должен обваливаться в GameOver (phase=%v, cause=%q)", g.phase, g.cause)
+	}
+	assertFitsWindow(t, "shrunk-playing", m)
+}
+
 func TestArcadeVisualPreviewSnapshot(t *testing.T) {
 	m := arcadeTestModel(t, 96, 30)
 	m.prog = &progressState{title: "Самопроверка", done: 189, total: 450, at: time.Now()}
