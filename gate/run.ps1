@@ -2021,9 +2021,9 @@ function Get-ExchangeRuleFindings {
             if (-not $counter.ContainsKey($counterKey)) { $counter[$counterKey] = 0 }
             $counter[$counterKey]++
             $findings.Add([pscustomobject]@{
-                    Rule = 'R4'; Level = 'ВНИМАНИЕ'
+                    Rule = 'R4'; Level = 'ИНФО'
                     Key = ('R4|{0}|{1}|{2}|{3}|{4}' -f $module.Extension, $module.Object, $methodName, $kind, $counter[$counterKey])
-                    Text = ('R4 {0}, {1}, {2}, строка {3}: {4} без пометки автора с датой рядом (регламент: «// ** Фамилия И.О. ГГГГММДД что и зачем»). Только сообщение, в чужой код гейт не пишет.' -f $module.Extension, $module.Object, $methodName, ($i + 1), $kind)
+                    Text = ('R4 {0}, {1}, {2}, строка {3}: {4} без пометки автора с датой рядом (регламент: «// ** Фамилия И.О. ГГГГММДД что и зачем»).' -f $module.Extension, $module.Object, $methodName, ($i + 1), $kind)
                 })
         }
     }
@@ -2045,8 +2045,9 @@ function Read-ExchangeRuleState {
 
 function Invoke-ExchangeRulesStep {
     # Шаг «Правила обмена»: R1 (ОШИБКА, эталоном не снимается; снимает только исключение площадки с живым
-    # перехватом-гарантией), R2 и R4 (ВНИМАНИЕ: жёлтое только новое против эталона), R3 (без цвета: что изменилось
-    # в перехватах правил обмена против эталона - в отчёт и в шаг «Обмены: до и после»).
+    # перехватом-гарантией), R2 и R1 по выражению (ВНИМАНИЕ: жёлтое только новое против эталона), R3 (без цвета:
+    # что изменилось в перехватах правил обмена против эталона - в отчёт и в шаг «Обмены: до и после»),
+    # R4 (ИНФО: справочно в exchange-rules.txt, статус шага и вердикт не меняет).
     param($Dumps)
     $stepName = 'Правила обмена'
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
@@ -2073,13 +2074,14 @@ function Invoke-ExchangeRulesStep {
     [System.IO.File]::WriteAllLines($stateFile, [string[]]@($result.State.Keys | Sort-Object | ForEach-Object { '{0}{1}{2}{1}{3}' -f $_, "`t", $result.State[$_].Hash, $result.State[$_].Text }), $Utf8Bom)
     [System.IO.File]::WriteAllLines((Join-Path $RunDir 'exchange-rules.changes.txt'), $changes.ToArray(), $Utf8Bom)
 
-    # Замечания: все - в exchange-rules.txt, ключи - в exchange-rules.findings.txt (эталон R2/R4).
+    # Замечания: все - в exchange-rules.txt, ключи предупреждений - в exchange-rules.findings.txt (эталон R2 и R1 по выражению).
     $known = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
     $hasFindingsReference = Test-Path -LiteralPath $exchangeRulesFindingsFile
     if ($hasFindingsReference) { foreach ($line in [System.IO.File]::ReadAllLines($exchangeRulesFindingsFile, [System.Text.Encoding]::UTF8)) { [void]$known.Add($line.TrimStart([char]0xFEFF)) } }
     $errors = @($result.Findings | Where-Object { $_.Level -eq 'ОШИБКА' })
     $warnings = @($result.Findings | Where-Object { $_.Level -eq 'ВНИМАНИЕ' })
-    $infos = @($result.Findings | Where-Object { $_.Level -eq 'ИНФО' })
+    $r1Excluded = @($result.Findings | Where-Object { $_.Rule -eq 'R1' -and $_.Level -eq 'ИНФО' })
+    $r4Infos = @($result.Findings | Where-Object { $_.Rule -eq 'R4' })
     $newWarnings = @($warnings | Where-Object { -not $known.Contains($_.Key) })
     $logFile = Join-Path $RunDir 'exchange-rules.txt'
     [System.IO.File]::WriteAllLines($logFile, [string[]]@($result.Findings | ForEach-Object { '[{0}] {1}' -f $_.Level, $_.Text }), $Utf8Bom)
@@ -2089,11 +2091,12 @@ function Invoke-ExchangeRulesStep {
 
     $parts = New-Object System.Collections.Generic.List[string]
     $parts.Add(("перехватов правил обмена {0}, модулей разобрано {1}" -f $result.State.Count, $result.Modules))
-    $parts.Add(("R1: ошибок {0}, снято исключением {1}" -f $errors.Count, $infos.Count))
-    $parts.Add(("R2/R4 и R1 по выражению: замечаний {0}, новых {1}" -f $warnings.Count, $newWarnings.Count))
+    $parts.Add(("R1: ошибок {0}, снято исключением {1}" -f $errors.Count, $r1Excluded.Count))
+    $parts.Add(("R2 и R1 по выражению: замечаний {0}, новых {1}" -f $warnings.Count, $newWarnings.Count))
     if ($null -eq $reference) { $parts.Add('эталона перехватов ещё нет, этот прогон станет им') }
     else { $parts.Add(("R3: изменений в перехватах правил обмена {0}" -f $changes.Count)) }
     if (@($contractorExtensions).Count -eq 0) { $parts.Add('R4 не проверялось: ContractorExtensions пустой') }
+    elseif ($r4Infos.Count -gt 0) { $parts.Add(("R4 (справка): записей {0}" -f $r4Infos.Count)) }
     if (@($Dumps.Problems).Count -gt 0) { $parts.Add((@($Dumps.Problems) -join ' | ')) }
     $sample = @((@($errors) + @($newWarnings)) | Select-Object -First 2 | ForEach-Object { if ($_.Text.Length -gt 260) { $_.Text.Substring(0, 260) + '...' } else { $_.Text } })
     $detail = ($parts -join '; ') + '; всё - в exchange-rules.txt'
@@ -2397,7 +2400,7 @@ function Set-AcceptedBaseline {
             Write-AcceptResult $Report 'Принято как известное: итоги выгрузки шага «Обмены»'
         }
     }
-    # Проверка правил обмена того прогона: перехваты и замечания R2/R4 становятся известными (R1 эталоном не снимается).
+    # Проверка правил обмена того прогона: перехваты и замечания R2 и R1 по выражению становятся известными (R1-ошибка эталоном не снимается).
     foreach ($acceptPair in @(@('exchange-rules.state.txt', 'exchange-rules.state.txt'), @('exchange-rules.findings.txt', 'exchange-rules.findings.txt'))) {
         $acceptFile = Join-Path $acceptDir $acceptPair[0]
         if (Test-Path -LiteralPath $acceptFile) {
