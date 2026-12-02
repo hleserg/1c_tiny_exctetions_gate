@@ -89,5 +89,17 @@ print(json.dumps({"ok": bool(sys.flags.isolated), "exe": sys.executable, "arg": 
 } finally {
     $env:Path = $oldPath
     [Environment]::SetEnvironmentVariable('Path', $oldUserPath, 'User')
-    if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force }
+    # Отправитель повторной установки может ещё завершать запись в собственной песочнице.
+    # В Windows открытая sender-*.lock запрещает удаление до выхода процесса.
+    $deadline = [DateTime]::UtcNow.AddSeconds(90)
+    while (Test-Path -LiteralPath $work) {
+        try {
+            Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction Stop
+            break
+        } catch [IO.IOException] {
+            $code = $_.Exception.GetBaseException().HResult -band 65535
+            if ($code -notin @(32,33,145) -or [DateTime]::UtcNow -ge $deadline) { throw }
+            Start-Sleep -Milliseconds 250
+        }
+    }
 }
