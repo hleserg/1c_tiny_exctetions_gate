@@ -200,3 +200,79 @@
         Check ($final.status -eq 'warning' -and $final.exitCode -eq 2 -and -not $final.Contains('stepEtaSeconds') -and -not $final.Contains('etaSeconds') -and -not $final.Contains('etaUnknown')) 'итог с предупреждением сохранил ETA или был принят за ошибку'
     }
 }
+
+@{
+    Name = 'telemetry-sender-local-recovery'
+    Text = 'Повреждённые времена восстанавливаются из отправленных событий, неисправная очередь не мешает соседним'
+    Run = {
+        param($Name)
+        $sb = New-GitSandbox $Name -Extra @{RunProgressToGit=$true;RunFilesRepo='owner/ext'}
+        $profileFile = Join-Path $sb 'config.psd1'
+        $settings = Import-PowerShellDataFile $profileFile
+        $gh = Get-FakeGh $sb
+        . (Join-Path $sb 'publish.ps1') -Config (Join-Path $sb 'unused')
+        . (Join-Path $sb 'operations.ps1')
+        $spool = Get-OperationRoot $settings
+        $route = Get-OperationRoute $settings
+        $run = '20000101-010203'
+        foreach ($kind in 'run','run-resume') {
+            $op = Start-GateOperation $settings $profileFile $kind -LocalOnly
+            $startFile = Join-Path $op.Dir '00000-start.json'
+            $start = [IO.File]::ReadAllText($startFile) | ConvertFrom-Json
+            $start.time = if ($kind -eq 'run') { '2000-01-01T01:02:03.0000000Z' } else { '2000-01-01T02:02:03.0000000Z' }
+            Save-GateReportJson $startFile $start
+            Write-OperationEvent $op 'step' @{title='Загрузка';run=$run;step=1;total=3}
+            if ($kind -eq 'run') { $older = $op }
+            else { $newer = $op; Write-OperationEvent $op 'finish' @{status='completed'} }
+            Send-OperationBatch $gh 'gate-runs' (Read-OperationQueue $spool $route @() $false)
+        }
+        $live = 'live/' + $run + '.txt'
+        $previous = (Get-GhFiles $gh (Get-GhHead $gh 'gate-runs').Sha)[$live]
+        $watermark = Join-Path $spool ('mirror-' + $run + '.txt')
+        [IO.File]::WriteAllText($watermark, 'повреждено')
+        $checkpoint = Join-Path $older.Dir 'status.checkpoint'
+        $saved = [IO.File]::ReadAllText($checkpoint) | ConvertFrom-Json
+        $saved.startedAt = 'ошибка'
+        $saved.heartbeatAt = 'ошибка'
+        Save-GateReportJson $checkpoint $saved
+        Write-OperationEvent $older 'log' @{message='Проверка'}
+        $healthy = Start-GateOperation $settings $profileFile 'Prepare' -LocalOnly
+        Write-OperationEvent $healthy 'finish' @{status='completed'}
+        $blocked = Start-GateOperation $settings $profileFile 'Prepare' -LocalOnly
+        Write-OperationEvent $blocked 'step' @{title='Проверка'}
+        $lock = [IO.File]::Open((Join-Path $blocked.Dir '00001-step.json'),'Open','ReadWrite','None')
+        try { $batch = Read-OperationQueue $spool $route @() $false }
+        finally { $lock.Dispose() }
+        Send-OperationBatch $gh 'gate-runs' $batch
+        $tree = Get-GhFiles $gh (Get-GhHead $gh 'gate-runs').Sha
+        $healthyPath = 'operations/' + (Split-Path -Leaf $healthy.Dir) + '/00001-finish.json'
+        $state = Get-OperationSnapshot (Get-Item $older.Dir)
+        Check ($tree.ContainsKey($healthyPath) -and $state.lastSeq -eq 2 -and $state.step -eq 1 -and $state.total -eq 3 -and
+            [DateTimeOffset]$state.startedAt -eq [DateTimeOffset]'2000-01-01T01:02:03Z') 'затронут здоровый сосед или не восстановлены события старого прогона'
+        Check ($tree[$live] -eq $previous -and [DateTimeOffset][IO.File]::ReadAllText($watermark) -eq [DateTimeOffset]'2000-01-01T02:02:03Z') 'старый владелец подменил зеркало завершённого продолжения'
+        Check ([IO.File]::Exists((Join-Path $blocked.Dir '00000-start.json')) -and -not $tree.ContainsKey(('operations/' + (Split-Path -Leaf $blocked.Dir) + '/00000-start.json'))) 'непрочитанная операция была частично подтверждена'
+        Send-OperationBatch $gh 'gate-runs' (Read-OperationQueue $spool $route @() $false)
+        Check ([IO.File]::Exists((Join-Path $blocked.Dir '00001-step.json.sent'))) 'исправная очередь не дослана после освобождения файла'
+
+        # На этой копии машины осталась только удалённая история после очистки локального архива.
+        foreach ($past in $older,$newer) {
+            [IO.Directory]::Move($past.Dir,(Join-Path $sb ('archive-' + (Split-Path -Leaf $past.Dir))))
+        }
+        [IO.File]::WriteAllText($watermark,'повреждено')
+        $late = Start-GateOperation $settings $profileFile 'run' -LocalOnly
+        $startFile = Join-Path $late.Dir '00000-start.json'
+        $start = [IO.File]::ReadAllText($startFile) | ConvertFrom-Json
+        $start.time = '2000-01-01T01:32:03.0000000Z'
+        Save-GateReportJson $startFile $start
+        Write-OperationEvent $late 'step' @{run=$run}
+        Send-OperationBatch $gh 'gate-runs' (Read-OperationQueue $spool $route @() $false)
+        $tree = Get-GhFiles $gh (Get-GhHead $gh 'gate-runs').Sha
+        Check ($tree[$live] -eq $previous -and [DateTimeOffset][IO.File]::ReadAllText($watermark) -eq [DateTimeOffset]'2000-01-01T02:02:03Z') 'после очистки архива утрачен последний владелец зеркала в ветке'
+        $freshRun = '20000102-010203'
+        [IO.File]::WriteAllText((Join-Path $spool ('mirror-'+$freshRun+'.txt')),'повреждено')
+        Write-OperationEvent $late 'step' @{run=$freshRun}
+        Send-OperationBatch $gh 'gate-runs' (Read-OperationQueue $spool $route @() $false)
+        $tree = Get-GhFiles $gh (Get-GhHead $gh 'gate-runs').Sha
+        Check ($tree.ContainsKey(('live/'+$freshRun+'.txt'))) 'новое зеркало не восстановилось при отсутствии прежнего владельца'
+    }
+}

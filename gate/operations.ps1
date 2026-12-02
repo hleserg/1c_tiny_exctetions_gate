@@ -257,7 +257,13 @@ function Get-OperationSnapshot {
     if ([IO.File]::Exists($checkpoint)) {
         try {
             $saved = [IO.File]::ReadAllText($checkpoint) | ConvertFrom-Json -ErrorAction Stop
-            if ($saved.operationId -eq $Directory.Name -and $saved.lastSeq -ge 0) {
+            # ConvertFrom-Json может разобрать структуру даже с испорченной строкой времени.
+            # Все три значения нужны при следующем heartbeat, завершении и выборе live-зеркала.
+            foreach ($field in 'startedAt','heartbeatAt','lastEventAt') {
+                if (-not $saved.$field) { throw 'Отсутствует время в снимке.' }
+                $null = [DateTimeOffset]$saved.$field
+            }
+            if ($saved.operationId -eq $Directory.Name -and [long]$saved.lastSeq -ge 0) {
                 $state = @{}
                 foreach ($p in $saved.PSObject.Properties) { $state[$p.Name] = $p.Value }
                 return $state
@@ -422,6 +428,41 @@ function New-OperationChange {
     return [pscustomobject]@{Path=$Path; Bytes=[Text.UTF8Encoding]::new($false).GetBytes($Text)}
 }
 
+function Get-OperationMirrorTime {
+    param([string]$Spool, [string]$Run, [string]$Route, [bool]$LegacyRoute, $Secrets, [ref]$CheckHead)
+    $path = Join-Path $Spool ('mirror-' + $Run + '.txt')
+    if (-not [IO.File]::Exists($path)) { return [DateTimeOffset]::MinValue }
+    $stamp = [IO.File]::ReadAllText($path)
+    $time = [DateTimeOffset]::MinValue
+    if ([DateTimeOffset]::TryParseExact($stamp,'o',[Globalization.CultureInfo]::InvariantCulture,
+            [Globalization.DateTimeStyles]::None,[ref]$time)) { return $time }
+    # После обрыва более поздний run-resume может быть уже закрыт. Учитываем и
+    # завершённые каталоги, чтобы старый прогон не затёр его опубликованный live.
+    $latest = $null
+    foreach ($dir in @(Get-ChildItem -LiteralPath $Spool -Directory | Where-Object Name -match '^\d{8}-\d{6}-[0-9a-f]{32}$')) {
+        $routing = Join-Path $dir.FullName 'route.txt'
+        if ([IO.File]::Exists($routing)) { if ([IO.File]::ReadAllText($routing) -cne $Route) { continue } }
+        elseif (-not $LegacyRoute) { continue }
+        $start = Join-Path $dir.FullName '00000-start.json.sent'
+        if (-not [IO.File]::Exists($start)) { continue }
+        $initial = Get-OperationWireRecord (Get-Item -LiteralPath $start) $dir $Secrets
+        if ($initial.operation -notin @('run','run-resume')) { continue }
+        $started = [DateTimeOffset]$initial.time
+        if ($latest -and $started -le $latest) { continue }
+        foreach ($file in @(Get-ChildItem -LiteralPath $dir.FullName -File -Filter '*.json.sent' | Where-Object Name -match '^\d{5,}-[a-z]+\.json\.sent$')) {
+            $record = Get-OperationWireRecord $file $dir $Secrets
+            if ($record['run'] -eq $Run) { $latest = $started; break }
+        }
+    }
+    if ($null -eq $latest) {
+        # Локальный архив может быть очищен. Прежде чем записать первое зеркало,
+        # отправитель сверит фактического владельца в голове ветки.
+        $CheckHead.Value = $true
+        return [DateTimeOffset]::MinValue
+    }
+    return $latest
+}
+
 function Read-OperationQueue {
     # Один обход, максимум 100 записей на коммит. Курсор и текущее состояние
     # подтверждаются на диске лишь после обновления ссылки ветки.
@@ -430,6 +471,8 @@ function Read-OperationQueue {
     $files = New-Object System.Collections.Generic.List[object]
     $checkpoints = @{}
     $mirrors = @{}
+    $ownerTimes = @{}
+    $checkMirrorHead = @{}
     $active = $false
     $now = [DateTimeOffset]::UtcNow
     $dirs = @(Get-ChildItem -LiteralPath $Spool -Directory | Where-Object {
@@ -437,103 +480,138 @@ function Read-OperationQueue {
         if ($_.Name.StartsWith('history-') -and -not $WithHistory) { return $false }
         if ([IO.File]::Exists((Join-Path $_.FullName 'finished.sent'))) { return $false }
         $routing = Join-Path $_.FullName 'route.txt'
-        if ([IO.File]::Exists($routing)) { return [IO.File]::ReadAllText($routing) -ceq $Route }
+        if ([IO.File]::Exists($routing)) {
+            try { return [IO.File]::ReadAllText($routing) -ceq $Route } catch { return $false }
+        }
         return $LegacyRoute
     } | Sort-Object @{Expression={$_.Name.StartsWith('history-')}}, @{Expression={$_.Name}; Descending=$true})
     $contenders = @($dirs | Where-Object { -not $_.Name.StartsWith('history-') })
     $quota = [Math]::Max(1,[int][Math]::Floor(100.0 / [Math]::Max(1,$contenders.Count)))
     foreach ($dir in $dirs) {
-        $history = $dir.Name.StartsWith('history-')
-        $state = $null
-        $alive = $false
-        if (-not $history) {
-            $state = Get-OperationSnapshot $dir
-            $finished = @(Get-ChildItem -LiteralPath $dir.FullName -Filter '*-finish.json*').Count -gt 0
-            if ($state.lastSeq -eq -1) {
-                # Состояния прежних выпусков восстанавливаются из уже доставленных событий только при продолжении/обрыве.
-                if ($finished -and -not @(Get-ChildItem $dir.FullName -Filter '*.json').Count) {
-                    [IO.File]::WriteAllText((Join-Path $dir.FullName 'finished.sent'), '')
-                    continue
-                }
-                foreach ($oldFile in @(Get-ChildItem -LiteralPath $dir.FullName -File -Filter '*.json.sent' | Where-Object Name -match '^\d{5,}-[a-z]+\.json\.sent$' | Sort-Object { [long]($_.Name.Split('-')[0]) })) {
-                    Update-OperationSnapshot $state (Get-OperationWireRecord $oldFile $dir $Secrets)
-                }
-            }
-            if (-not $finished -and [IO.File]::Exists((Join-Path $dir.FullName 'pid.txt'))) {
-                $alive = Test-RunAlive $dir.FullName
-                if ($alive) { $active = $true }
-                elseif (-not @(Get-ChildItem -LiteralPath $dir.FullName -Filter '*-finish.json*').Count) {
-                    $start = Get-ChildItem -LiteralPath $dir.FullName -Filter '*-start.json*' | Select-Object -First 1
-                    if ($start) {
-                        $last = Get-ChildItem -LiteralPath $dir.FullName -File | Where-Object Name -match '^\d{5,}-[a-z]+\.json(?:\.sent)?$' |
-                            Sort-Object { [long]($_.Name.Split('-')[0]) } -Descending | Select-Object -First 1
-                        $initial = Get-OperationWireRecord $start $dir $Secrets
-                        $op = [pscustomobject]@{Dir=$dir.FullName; Name=$initial.operation; Next=1+[long]($last.Name.Split('-')[0])}
-                        if ($last.Name -notmatch '-crash\.json') { Write-OperationEvent $op 'crash' @{status='interrupted'} }
-                        Write-OperationEvent $op 'finish' @{status='interrupted'}
-                    }
-                }
-            }
-        }
         $before = $files.Count
-        foreach ($file in @(Get-ChildItem -LiteralPath $dir.FullName -File -Filter '*.json' | Where-Object Name -match '^\d{5,}-(start|step|log|warn|fail|crash|result|finish|release)\.json$' | Sort-Object { [long]($_.Name.Split('-')[0]) })) {
-            $record = Get-OperationWireRecord $file $dir $Secrets
-            $value = ConvertTo-Json -InputObject $record -Depth 6 -Compress
-            foreach ($secret in $Secrets) {
-                if (Test-GateReportSecretValue $value $secret) {
-                    $record = [ordered]@{schemaVersion=1; operationId=$dir.Name; seq=$record.seq; operation='gate'; event=$record.event; time=$record.time; redacted=$true}
-                    $value = ConvertTo-Json $record -Compress
-                    break
-                }
-            }
-            $path = 'operations/' + $dir.Name + '/' + $file.Name
-            $changes[$path] = New-OperationChange $path $value
-            $files.Add($file.FullName)
-            if ($state) { Update-OperationSnapshot $state $record }
-            if ($files.Count -ge 100 -or (-not $history -and ($files.Count - $before) -ge $quota)) { break }
-        }
-        if ($state -and $state.lastSeq -ge 0 -and ($files.Count -gt $before -or ($alive -and
-                ($null -eq $state.heartbeatAt -or ($now - [DateTimeOffset]$state.heartbeatAt).TotalSeconds -ge 60)))) {
-            $observed = $now
-            if ($state.lastEvent -eq 'finish') { $observed = [DateTimeOffset]$state.lastEventAt }
-            $state.heartbeatAt = $observed.UtcDateTime.ToString('o')
-            $state.elapsedSeconds = [Math]::Max(0,[long]($observed - [DateTimeOffset]$state.startedAt).TotalSeconds)
-            $prefix = 'operations/' + $dir.Name + '/'
-            if (-not [IO.File]::Exists((Join-Path $dir.FullName 'status.checkpoint'))) {
-                $day = ([DateTimeOffset]$state.startedAt).UtcDateTime.ToString('yyyy-MM-dd')
-                $index = 'operations/by-date/' + $day + '/' + $dir.Name + '.json'
-                $entry = @{schemaVersion=1; operationId=$dir.Name; operation=$state.operation; startedAt=$state.startedAt; statusPath=($prefix+'status.json')}
-                $changes[$index] = New-OperationChange $index (ConvertTo-Json $entry -Compress)
-            }
-            $human = Format-OperationSnapshot $state
-            $changes[$prefix+'status.json'] = New-OperationChange ($prefix+'status.json') (ConvertTo-Json $state -Depth 6 -Compress)
-            $changes[$prefix+'status.md'] = New-OperationChange ($prefix+'status.md') $human
-            if ($MirrorRuns -and $state.operation -in @('run','run-resume') -and $state['run']) {
-                $live = 'live/' + $state.run + '.txt'
-                if (-not $mirrors.ContainsKey($live) -or [DateTimeOffset]$state.startedAt -gt [DateTimeOffset]$mirrors[$live]) {
-                    $ownerFile = Join-Path $Spool ('mirror-' + $state.run + '.txt')
-                    $ownerTime = [DateTimeOffset]::MinValue
-                    if ([IO.File]::Exists($ownerFile)) {
-                        $ownerTime = [DateTimeOffset][IO.File]::ReadAllText($ownerFile)
+        $pendingChanges = @{}
+        try {
+            $history = $dir.Name.StartsWith('history-')
+            $state = $null
+            $alive = $false
+            if (-not $history) {
+                $state = Get-OperationSnapshot $dir
+                $finished = @(Get-ChildItem -LiteralPath $dir.FullName -Filter '*-finish.json*').Count -gt 0
+                if ($state.lastSeq -eq -1) {
+                    # Состояния прежних выпусков восстанавливаются из уже доставленных событий только при продолжении/обрыве.
+                    if ($finished -and -not @(Get-ChildItem $dir.FullName -Filter '*.json').Count) {
+                        [IO.File]::WriteAllText((Join-Path $dir.FullName 'finished.sent'), '')
+                        continue
                     }
-                    if ([DateTimeOffset]$state.startedAt -ge $ownerTime) {
-                        $changes[$live] = New-OperationChange $live ($human.Replace('(../../','(../'))
-                        $mirrors[$live] = $state.startedAt
+                    foreach ($oldFile in @(Get-ChildItem -LiteralPath $dir.FullName -File -Filter '*.json.sent' | Where-Object Name -match '^\d{5,}-[a-z]+\.json\.sent$' | Sort-Object { [long]($_.Name.Split('-')[0]) })) {
+                        Update-OperationSnapshot $state (Get-OperationWireRecord $oldFile $dir $Secrets)
+                    }
+                }
+                if (-not $finished -and [IO.File]::Exists((Join-Path $dir.FullName 'pid.txt'))) {
+                    $alive = Test-RunAlive $dir.FullName
+                    if ($alive) { $active = $true }
+                    elseif (-not @(Get-ChildItem -LiteralPath $dir.FullName -Filter '*-finish.json*').Count) {
+                        $start = Get-ChildItem -LiteralPath $dir.FullName -Filter '*-start.json*' | Select-Object -First 1
+                        if ($start) {
+                            $last = Get-ChildItem -LiteralPath $dir.FullName -File | Where-Object Name -match '^\d{5,}-[a-z]+\.json(?:\.sent)?$' |
+                                Sort-Object { [long]($_.Name.Split('-')[0]) } -Descending | Select-Object -First 1
+                            $initial = Get-OperationWireRecord $start $dir $Secrets
+                            $op = [pscustomobject]@{Dir=$dir.FullName; Name=$initial.operation; Next=1+[long]($last.Name.Split('-')[0])}
+                            if ($last.Name -notmatch '-crash\.json') { Write-OperationEvent $op 'crash' @{status='interrupted'} }
+                            Write-OperationEvent $op 'finish' @{status='interrupted'}
+                        }
                     }
                 }
             }
-            $checkpoints[$dir.FullName] = $state
+            foreach ($file in @(Get-ChildItem -LiteralPath $dir.FullName -File -Filter '*.json' | Where-Object Name -match '^\d{5,}-(start|step|log|warn|fail|crash|result|finish|release)\.json$' | Sort-Object { [long]($_.Name.Split('-')[0]) })) {
+                $record = Get-OperationWireRecord $file $dir $Secrets
+                $value = ConvertTo-Json -InputObject $record -Depth 6 -Compress
+                foreach ($secret in $Secrets) {
+                    if (Test-GateReportSecretValue $value $secret) {
+                        $record = [ordered]@{schemaVersion=1; operationId=$dir.Name; seq=$record.seq; operation='gate'; event=$record.event; time=$record.time; redacted=$true}
+                        $value = ConvertTo-Json $record -Compress
+                        break
+                    }
+                }
+                $path = 'operations/' + $dir.Name + '/' + $file.Name
+                $pendingChanges[$path] = New-OperationChange $path $value
+                $files.Add($file.FullName)
+                if ($state) { Update-OperationSnapshot $state $record }
+                if ($files.Count -ge 100 -or (-not $history -and ($files.Count - $before) -ge $quota)) { break }
+            }
+            if ($state -and $state.lastSeq -ge 0 -and ($files.Count -gt $before -or ($alive -and
+                    ($null -eq $state.heartbeatAt -or ($now - [DateTimeOffset]$state.heartbeatAt).TotalSeconds -ge 60)))) {
+                $observed = $now
+                if ($state.lastEvent -eq 'finish') { $observed = [DateTimeOffset]$state.lastEventAt }
+                $state.heartbeatAt = $observed.UtcDateTime.ToString('o')
+                $state.elapsedSeconds = [Math]::Max(0,[long]($observed - [DateTimeOffset]$state.startedAt).TotalSeconds)
+                $prefix = 'operations/' + $dir.Name + '/'
+                if (-not [IO.File]::Exists((Join-Path $dir.FullName 'status.checkpoint'))) {
+                    $day = ([DateTimeOffset]$state.startedAt).UtcDateTime.ToString('yyyy-MM-dd')
+                    $index = 'operations/by-date/' + $day + '/' + $dir.Name + '.json'
+                    $entry = @{schemaVersion=1; operationId=$dir.Name; operation=$state.operation; startedAt=$state.startedAt; statusPath=($prefix+'status.json')}
+                    $pendingChanges[$index] = New-OperationChange $index (ConvertTo-Json $entry -Compress)
+                }
+                $human = Format-OperationSnapshot $state
+                $pendingChanges[$prefix+'status.json'] = New-OperationChange ($prefix+'status.json') (ConvertTo-Json $state -Depth 6 -Compress)
+                $pendingChanges[$prefix+'status.md'] = New-OperationChange ($prefix+'status.md') $human
+                if ($MirrorRuns -and $state.operation -in @('run','run-resume') -and $state['run']) {
+                    $live = 'live/' + $state.run + '.txt'
+                    if (-not $mirrors.ContainsKey($live) -or [DateTimeOffset]$state.startedAt -gt [DateTimeOffset]$mirrors[$live]) {
+                        if (-not $ownerTimes.ContainsKey($live)) {
+                            $checkHead = $false
+                            try { $ownerTimes[$live] = Get-OperationMirrorTime $Spool $state.run $Route $LegacyRoute $Secrets ([ref]$checkHead) }
+                            catch { $ownerTimes[$live] = $null }
+                            if ($checkHead) { $checkMirrorHead[$live] = $true }
+                        }
+                        $ownerTime = $ownerTimes[$live]
+                        # Если владельца не удалось доказать, доставляем статус операции без подмены live.
+                        if ($null -ne $ownerTime) {
+                            if ([DateTimeOffset]$state.startedAt -ge $ownerTime) {
+                                $pendingChanges[$live] = New-OperationChange $live ($human.Replace('(../../','(../'))
+                                $mirrors[$live] = $state.startedAt
+                            } else { $mirrors[$live] = $ownerTime }
+                        }
+                    }
+                }
+                $checkpoints[$dir.FullName] = $state
+            }
+            foreach ($path in $pendingChanges.Keys) { $changes[$path] = $pendingChanges[$path] }
+        } catch {
+            # Пакет этой операции целиком остаётся на диске. Сеть используется только
+            # после обхода; отказ GitHub по-прежнему оставляет в очереди весь общий пакет.
+            $files.RemoveRange($before, $files.Count - $before)
+            Write-Warning ("Не удалось прочитать очередь операции {0}. Проверьте файлы и повторите publish.ps1 -Pending." -f $dir.Name)
         }
         if ($files.Count -ge 100) { break }
     }
-    return [pscustomobject]@{ Changes=@($changes.Values); Files=$files.ToArray(); Checkpoints=$checkpoints; Mirrors=$mirrors; Spool=$Spool; Active=$active }
+    return [pscustomobject]@{ Changes=@($changes.Values); Files=$files.ToArray(); Checkpoints=$checkpoints; Mirrors=$mirrors; CheckMirrorHead=$checkMirrorHead; Spool=$Spool; Active=$active }
 }
 
 function Send-OperationBatch {
     param($Gh, [string]$Branch, $Batch)
     $head = Get-GhHead -Gh $Gh -Branch $Branch
     if ($head.Empty) { throw 'В репозитории журнала ещё нет коммитов. Создайте начальный коммит в основной ветке и повторите отправку.' }
-    $commit = New-GhCommit -Gh $Gh -Parent $head.Sha -Changes $Batch.Changes -Message 'Журнал заводских операций'
+    $skip = @{}
+    foreach ($live in $Batch.CheckMirrorHead.Keys) {
+        if (-not $head.Sha) { continue }
+        $current = Get-GhFileAtRevision $Gh $head.Sha $live
+        if (-not $current) { continue }
+        $body = [Text.Encoding]::UTF8.GetString((Get-GhBlob $Gh $current))
+        $remote = $null
+        if ($body -match '(?m)^Операция: (\d{8}-\d{6}-[0-9a-f]{32})\s*$') {
+            $snapshot = Get-GhFileAtRevision $Gh $head.Sha ('operations/' + $Matches[1] + '/status.json')
+            if ($snapshot) {
+                $json = [Text.Encoding]::UTF8.GetString((Get-GhBlob $Gh $snapshot))
+                try { $remote = [DateTimeOffset](($json | ConvertFrom-Json -ErrorAction Stop).startedAt) } catch { }
+            }
+        }
+        if (-not $remote -or $remote -gt [DateTimeOffset]$Batch.Mirrors[$live]) {
+            $skip[$live] = $true
+            if ($remote) { $Batch.Mirrors[$live] = $remote } else { $Batch.Mirrors.Remove($live) }
+        }
+    }
+    $commit = New-GhCommit -Gh $Gh -Parent $head.Sha -Changes @($Batch.Changes | Where-Object { -not $skip.ContainsKey($_.Path) }) -Message 'Журнал заводских операций'
     if ($head.Sha) { Set-GhBranch -Gh $Gh -Branch $Branch -Sha $commit }
     else { Set-GhBranch -Gh $Gh -Branch $Branch -Sha $commit -Create }
     foreach ($live in $Batch.Mirrors.Keys) {
