@@ -4693,7 +4693,7 @@ if ($PSCmdlet.ParameterSetName -eq 'Run' -and $menuKeys.Count -eq 0 -and (Test-U
         $menu.Add((New-MenuItem 'runs' 'Результаты последних прогонов'))
         $siteMigrationMenu = Join-Path $Root 'site-migration\menu.ps1'
         if (Test-Path -LiteralPath $siteMigrationMenu -PathType Leaf) {
-            $menu.Add((New-MenuItem 'sitemigration' 'Перенос УТ и бухгалтерии' 'запуск и результаты переноса'))
+            $menu.Add((New-MenuItem 'sitemigration' 'Перенос УТ и бухгалтерии' 'запуск, настройки баз и результаты переноса'))
         }
         if ($unitTestExtensions.Count -gt 0) { $menu.Add((New-MenuItem 'tests' 'Модульные тесты' ('список, прогон, новый тест, забрать из {0}' -f $script:Base))) }
         $menu.Add((New-MenuItem 'stats' 'Статистика длительностей' 'план и факт'))
@@ -4806,7 +4806,7 @@ if ($PSCmdlet.ParameterSetName -eq 'Run' -and $menuKeys.Count -eq 0 -and (Test-U
         }
         $picked = Select-UiOne -Header ("Гейт расширений: {0} на {1}" -f $script:Base, $script:Server) -Items @($menuShown | ForEach-Object { $_.Label }) -Notes $notes -Sections $menuSections.ToArray() -Keys $menuKeys.ToArray() -Hints @($menuShown | ForEach-Object { [string]$_.Hint })
         if ($picked -lt 0) { $choice = 'exit' } else { $choice = $menuShown[$picked].Key }
-        if ($choice -eq 'exit') { Write-Host 'Выход.'; exit 0 }
+        if ($choice -eq 'exit') { Write-Host 'Выход.'; Send-UiClose; exit 0 }
         # Экран ci.exe - с чистого листа: шаги и вердикт прошлого действия не должны висеть над следующим.
         Send-UiReset
         # ** Хлебников С.Ю. 20261124 Прогоны уже публикует run.ps1, действия с базами и Git — deploy.ps1.

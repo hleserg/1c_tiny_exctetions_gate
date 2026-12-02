@@ -78,4 +78,76 @@
             Check (-not $reason.Contains($profile.Password)) 'пароль попал в сообщение Конфигуратора'
         }
     }
+    @{
+        Name = 'operator-support-pwsh-psmodulepath'
+        Text = 'Запуск из PowerShell 7 с чужим PSModulePath не ломает Import-PowerShellDataFile в Windows PowerShell 5.1.'
+        Run = {
+            param($Name)
+            $cmdFiles = @(Get-ChildItem -LiteralPath $ciRoot -Filter '*.cmd' -File)
+            Check ($cmdFiles.Count -gt 0) 'в папке gate нет .cmd-обёрток'
+            foreach ($cmdFile in $cmdFiles) {
+                $cmdText = [IO.File]::ReadAllText($cmdFile.FullName)
+                Check ($cmdText -match '(?m)^set "PSModulePath="\r?$') ("обёртка {0} не очищает PSModulePath перед запуском powershell.exe" -f $cmdFile.Name)
+            }
+            $pwshCmd = Get-Command pwsh.exe -CommandType Application -TotalCount 1 -ErrorAction SilentlyContinue
+            if ($pwshCmd) {
+                $pwshModulePath = (& $pwshCmd.Source -NoProfile -Command '$env:PSModulePath' 2>$null) -join ''
+            }
+            else {
+                $pwshModulePath = 'C:\Program Files\PowerShell\7\Modules;' + $env:PSModulePath
+            }
+            $savedModulePath = $env:PSModulePath
+            try {
+                $env:PSModulePath = $pwshModulePath
+                $checkOut = & cmd.exe /c ('"{0}"' -f (Join-Path $ciRoot 'check.cmd')) 2>&1
+                Check ($LASTEXITCODE -eq 0) ("check.cmd упал с PSModulePath из PowerShell 7 (код {0}): {1}" -f $LASTEXITCODE, (($checkOut | Select-Object -Last 5) -join ' | '))
+                $opReport = Join-Path $ciRoot 'operation-report.ps1'
+                $exampleCfg = Join-Path $ciRoot 'config.example.psd1'
+                $psCmd = ". '$opReport'; `$null = Import-PowerShellDataFile -LiteralPath '$exampleCfg'"
+                $directOut = & powershell.exe -NoProfile -ExecutionPolicy Bypass -Command $psCmd 2>&1
+                Check ($LASTEXITCODE -eq 0) ("Import-PowerShellDataFile упал после подключения operation-report.ps1 (код {0}): {1}" -f $LASTEXITCODE, (($directOut | Select-Object -Last 5) -join ' | '))
+            }
+            finally {
+                $env:PSModulePath = $savedModulePath
+            }
+        }
+    }
+    @{
+        Name = 'operator-support-menu-exit-closes-ci'
+        Text = 'Выбор «Выход» в главном меню отправляет ci.exe событие close для немедленного возврата в терминал.'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name
+            $r = Invoke-Script -Sandbox $sb -Answers @(@{ Kind = 'one'; Header = '^Гейт расширений:'; Item = '^Выход$' })
+            Check ($r.ExitCode -eq 0) ("код выхода {0}, ждали 0" -f $r.ExitCode)
+            $closeLine = @($r.Output | Where-Object { $_ -match '^@@ui:\{"kind":"close","restart":false\}$' -or $_ -match '^@@ui:\{"restart":false,"kind":"close"\}$' })
+            Check ($closeLine.Count -gt 0) 'при выходе из главного меню не отправлено событие close для ci.exe'
+        }
+    }
+    @{
+        Name = 'operator-support-settings-site-migration'
+        Text = 'При наличии site-migration\menu.ps1 в «Настройки» доступен переход в настройки баз переноса с -SettingsOnly.'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name
+            [IO.File]::WriteAllLines((Join-Path $sb 'config.site.psd1'), [string[]]@('@{', "    MigrationOpeningDate = '2025-01-01'", '}'), $utf8Bom)
+            $migDir = Join-Path $sb 'site-migration'
+            [void][IO.Directory]::CreateDirectory($migDir)
+            $marker = Join-Path $sb 'migration-settings-called.txt'
+            [IO.File]::WriteAllLines((Join-Path $migDir 'menu.ps1'), [string[]]@(
+                'param([string]$GateRoot, [System.Collections.IDictionary]$GateSettings, [switch]$SettingsOnly)',
+                ('[IO.File]::WriteAllText("{0}", ("settingsOnly={{0}}|date={{1}}|root={{2}}" -f [bool]$SettingsOnly, $GateSettings["MigrationOpeningDate"], $GateRoot))' -f ($marker -replace '\\', '\\'))
+            ), $utf8Bom)
+            $r = Invoke-Script -Sandbox $sb -Script 'settings.ps1' -Answers @(
+                @{ Kind = 'one'; Header = '^Настройки: '; Item = '^Перенос УТ и бухгалтерии' },
+                @{ Kind = 'one'; Header = '^Настройки: '; Item = '^Готово$' }
+            )
+            Check ($r.ExitCode -eq 0) ("код выхода {0}, ждали 0" -f $r.ExitCode)
+            Check (Test-Path -LiteralPath $marker) 'из «Настройки» не вызвался site-migration\menu.ps1'
+            if (Test-Path -LiteralPath $marker) {
+                $body = [IO.File]::ReadAllText($marker)
+                Check ($body -match 'settingsOnly=True' -and $body -match 'date=2025-01-01') ("неверные параметры вызова site-migration\\menu.ps1: {0}" -f $body)
+            }
+        }
+    }
 )
