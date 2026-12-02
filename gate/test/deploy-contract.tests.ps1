@@ -1399,5 +1399,165 @@ function New-ActionsKit {
             }
             Check ($plainText -notmatch '21000000-0000-0000-0000-000000000010') 'UUID пропущенной карточки просочился в обычный вывод вне ката'
         }
+    },
+    # ** Хлебников С.Ю. 20261202 Тесты второй волны ускорения гейта: -listFile, фоновая применимость, пакетная запись, режимы воркера.
+    @{
+        Name = 'gate-partial-ext-load-listfile'
+        Text = 'частичная загрузка XML через -listFile: 1-й прогон сохраняет dump-hash.txt, 2-й грузит 1 изменённый файл с -listFile -updateConfigDumpInfo, при ошибке откатывается на полную загрузку, при добавлении файла идёт полной загрузкой'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name
+            $ns = 'xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20"'
+            $extXml = Add-InboxFile $sb 'Адаптация_src\Configuration.xml' ('<MetaDataObject ' + $ns + '><Configuration><Properties><Name>Адаптация</Name></Properties></Configuration></MetaDataObject>')
+            $modPath = Add-InboxFile $sb 'Адаптация_src\CommonModules\Тест\Ext\Module.bsl' 'Процедура Проба() КонецПроцедуры'
+            $kitDir = Split-Path -Parent $extXml
+            $ext1 = @('Адаптация|1|active|hashA1', 'Доработки|1|active|hashB1')
+
+            # 1) Первый прогон: baseline-дампа ещё нет -> полная загрузка, после прогона пишется dump-hash.txt.
+            $r1 = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f $kitDir) -Fake @{ selfcheck = @(@{ ext = $ext1; fingerprint = 'p1' }, @{ ext = $ext1; fingerprint = 'p1' }) }
+            Check-Common $r1; Check-Verdict $r1 'GREEN' 0
+            $loads1 = Get-Calls $r1 @('/LoadConfigFromFiles')
+            Check ($loads1.Count -eq 1 -and -not $loads1[0].Line.Contains('-listFile')) 'первая загрузка без baseline-дампа должна быть полной'
+            $hashFile = Join-Path $sb 'baseline\erp_temp_test\dump\Адаптация\dump-hash.txt'
+            Check ((Test-Path -LiteralPath $hashFile) -and ([System.IO.File]::ReadAllText($hashFile, $utf8).Trim() -eq 'hashA1')) 'после XML-прогона не обновился dump-hash.txt для Адаптация'
+
+            # 2) Второй прогон: изменился только существующий Module.bsl -> частичная загрузка с -listFile и -updateConfigDumpInfo.
+            Start-Sleep -Seconds 2
+            Reset-FakeState $sb
+            $extXml2 = Add-InboxFile $sb 'Адаптация_src\Configuration.xml' ('<MetaDataObject ' + $ns + '><Configuration><Properties><Name>Адаптация</Name></Properties></Configuration></MetaDataObject>')
+            $null = Add-InboxFile $sb 'Адаптация_src\CommonModules\Тест\Ext\Module.bsl' 'Процедура Проба() Возврат; КонецПроцедуры'
+            $kitDir2 = Split-Path -Parent $extXml2
+            $ext2 = @('Адаптация|2|active|hashA2', 'Доработки|1|active|hashB1')
+            $r2 = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f $kitDir2) -Fake @{ selfcheck = @(@{ ext = $ext1; fingerprint = 'p1' }, @{ ext = $ext2; fingerprint = 'p2' }) }
+            Check-Common $r2; Check-Verdict $r2 'GREEN' 0
+            $loads2 = Get-Calls $r2 @('/LoadConfigFromFiles')
+            Check ($loads2.Count -eq 1 -and $loads2[0].Line.Contains('-listFile') -and $loads2[0].Line.Contains('-updateConfigDumpInfo')) ("ожидалась частичная загрузка с -listFile -updateConfigDumpInfo, вызовы: {0}" -f (($loads2 | ForEach-Object { $_.Line }) -join ' | '))
+            $listFile2 = Join-Path $r2.RunDir 'load_list_Адаптация.txt'
+            Check (Test-Path -LiteralPath $listFile2) 'не создан load_list_Адаптация.txt'
+            if (Test-Path -LiteralPath $listFile2) {
+                $listLines = @([System.IO.File]::ReadAllLines($listFile2, $utf8) | Where-Object { $_ })
+                Check ($listLines.Count -eq 1 -and $listLines[0] -eq 'CommonModules\Тест\Ext\Module.bsl') ("в -listFile неверный список: {0}" -f ($listLines -join '; '))
+            }
+            Check (([System.IO.File]::ReadAllText($hashFile, $utf8).Trim()) -eq 'hashA2') 'после частичной загрузки не обновился dump-hash.txt на hashA2'
+
+            # 3) Ошибка частичной загрузки -> автоматический откат на полную загрузку и зелёный прогон.
+            Start-Sleep -Seconds 2
+            Reset-FakeState $sb
+            $extXml3 = Add-InboxFile $sb 'Адаптация_src\Configuration.xml' ('<MetaDataObject ' + $ns + '><Configuration><Properties><Name>Адаптация</Name></Properties></Configuration></MetaDataObject>')
+            $null = Add-InboxFile $sb 'Адаптация_src\CommonModules\Тест\Ext\Module.bsl' 'Процедура Проба() А = 1; КонецПроцедуры'
+            $kitDir3 = Split-Path -Parent $extXml3
+            $ext3 = @('Адаптация|3|active|hashA3', 'Доработки|1|active|hashB1')
+            $r3 = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f $kitDir3) -Fake @{
+                designer = @(@{ match = @('/LoadConfigFromFiles', '-listFile'); exit = 1; log = 'Ошибка частичной загрузки'; times = 1 })
+                selfcheck = @(@{ ext = $ext2; fingerprint = 'p2' }, @{ ext = $ext3; fingerprint = 'p3' })
+            }
+            Check-Common $r3; Check-Verdict $r3 'GREEN' 0
+            $loads3 = Get-Calls $r3 @('/LoadConfigFromFiles')
+            Check ($loads3.Count -eq 2 -and $loads3[0].Line.Contains('-listFile') -and -not $loads3[1].Line.Contains('-listFile')) ("при отказе -listFile ожидался повтор полной загрузкой, вызовы: {0}" -f (($loads3 | ForEach-Object { $_.Line }) -join ' | '))
+
+            # 4) Добавлен новый файл в расширение -> сразу полная загрузка без -listFile.
+            Start-Sleep -Seconds 2
+            Reset-FakeState $sb
+            $extXml4 = Add-InboxFile $sb 'Адаптация_src\Configuration.xml' ('<MetaDataObject ' + $ns + '><Configuration><Properties><Name>Адаптация</Name></Properties></Configuration></MetaDataObject>')
+            $null = Add-InboxFile $sb 'Адаптация_src\CommonModules\Тест\Ext\Module.bsl' 'Процедура Проба() А = 1; КонецПроцедуры'
+            $null = Add-InboxFile $sb 'Адаптация_src\CommonModules\Новый\Ext\Module.bsl' 'Процедура Новая() КонецПроцедуры'
+            $kitDir4 = Split-Path -Parent $extXml4
+            $ext4 = @('Адаптация|4|active|hashA4', 'Доработки|1|active|hashB1')
+            $r4 = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f $kitDir4) -Fake @{ selfcheck = @(@{ ext = $ext3; fingerprint = 'p3' }, @{ ext = $ext4; fingerprint = 'p4' }) }
+            Check-Common $r4; Check-Verdict $r4 'GREEN' 0
+            $loads4 = Get-Calls $r4 @('/LoadConfigFromFiles')
+            Check ($loads4.Count -eq 1 -and -not $loads4[0].Line.Contains('-listFile')) 'при добавлении нового файла должна выполняться полная загрузка без -listFile'
+        }
+    },
+    @{
+        Name = 'gate-parallel-checkcanapply-queue'
+        Text = 'ParallelCheckCanApply ставит /CheckCanApplyConfigurationExtensions первой в фоновую очередь перед /CheckConfig; при ошибке применимости вердикт RED'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name -Config @{ ParallelCheckConfig = $true; ParallelCheckCanApply = $true; CheckOnly = @('Адаптация') }
+            $f1 = Add-InboxFile $sb $cfeName
+            $r1 = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f $f1)
+            Check-Common $r1; Check-Verdict $r1 'GREEN' 0
+            $calls = @($r1.Calls)
+            $canaryAt = -1; $canApplyAt = -1; $checkConfigAt = -1
+            for ($i = 0; $i -lt $calls.Count; $i++) {
+                $line = [string]$calls[$i].Line
+                if ($canaryAt -lt 0 -and $line.Contains('canary;')) { $canaryAt = $i }
+                if ($canApplyAt -lt 0 -and $line.Contains('/CheckCanApplyConfigurationExtensions')) { $canApplyAt = $i }
+                if ($checkConfigAt -lt 0 -and $line.Contains('/CheckConfig')) { $checkConfigAt = $i }
+            }
+            Check ($canApplyAt -ge 0 -and $checkConfigAt -ge 0) 'в фоновой очереди не выполнились Проверка применимости и Проверка конфигурации'
+            Check ($canaryAt -ge 0 -and $canApplyAt -gt $canaryAt) ("при ParallelCheckCanApply проверка применимости ({0}) должна стартовать после канарейки ({1})" -f $canApplyAt, $canaryAt)
+            Check ($canApplyAt -lt $checkConfigAt) ("проверка применимости ({0}) должна идти раньше /CheckConfig ({1})" -f $canApplyAt, $checkConfigAt)
+
+            # Ошибка применимости в фоне всё равно блокирует вердикт (RED).
+            Start-Sleep -Seconds 2
+            Reset-FakeState $sb
+            $f2 = Add-InboxFile $sb $cfeName
+            $r2 = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f $f2) -Fake @{
+                designer = @(@{ match = @('/CheckCanApplyConfigurationExtensions'); exit = 1; log = 'Адаптация: Не найден перехватываемый метод' })
+            }
+            Check-Common $r2; Check-Verdict $r2 'RED' 1
+            $step = Get-Step $r2 'Проверка применимости'
+            Check ($null -ne $step -and $step.status -eq 'FAIL') ("шаг Проверка применимости должен быть FAIL, получили: {0}" -f $(if ($null -ne $step) { $step.status } else { 'нет' }))
+        }
+    },
+    @{
+        Name = 'gate-batch-regepf-single-client'
+        Text = 'BatchProcessingRegister записывает несколько обработок комплекта за один сеанс тонкого клиента (regepfbatch), а при ошибке первой пропускает следующую'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name -Config @{ BatchProcessingRegister = $true }
+            $f1 = Add-InboxFile $sb 'Альфа.epf' 'epf-alpha'
+            $f2 = Add-InboxFile $sb 'Бета.epf' 'epf-beta'
+            $r1 = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f (Split-Path -Parent $f1)) -Fake @{
+                regepf = @(
+                    @{ status = 'done'; isnew = '0'; objversion = '1.1'; oldversion = '1.0' },
+                    @{ status = 'done'; isnew = '1'; objversion = '2.0' }
+                )
+            }
+            Check-Common $r1; Check-Verdict $r1 'GREEN' 0
+            $batchCalls = Get-Calls $r1 @('regepfbatch', 'manifest=')
+            $singleCalls = Get-Calls $r1 @('/Cregepf;')
+            Check ($batchCalls.Count -eq 1) ("ожидался один сеанс regepfbatch, было: {0}" -f $batchCalls.Count)
+            Check ($singleCalls.Count -eq 0) ("при BatchProcessingRegister не должно быть одиночных regepf;, было: {0}" -f $singleCalls.Count)
+            $stepA = Get-Step $r1 'Записать в справочник Альфа'
+            $stepB = Get-Step $r1 'Записать в справочник Бета'
+            Check ($null -ne $stepA -and $stepA.status -eq 'OK' -and $null -ne $stepB -and $stepB.status -eq 'OK') 'обе обработки в пакете должны записаться со статусом OK'
+
+            # Ошибка на первой обработке (даже с ref): вторая получает SKIP, вердикт RED.
+            Start-Sleep -Seconds 2
+            Reset-FakeState $sb
+            $f1b = Add-InboxFile $sb 'Альфа.epf' 'epf-alpha'
+            $null = Add-InboxFile $sb 'Бета.epf' 'epf-beta'
+            $r2 = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f (Split-Path -Parent $f1b)) -Fake @{
+                regepf = @(
+                    @{ status = 'failed'; message = 'Ошибка записи первой обработки'; ref = '11111111-2222-3333-4444-555555555555' },
+                    @{ status = 'done' }
+                )
+            }
+            Check-Common $r2; Check-Verdict $r2 'RED' 1
+            $stepA2 = Get-Step $r2 'Записать в справочник Альфа'
+            $stepB2 = Get-Step $r2 'Записать в справочник Бета'
+            Check ($null -ne $stepA2 -and $stepA2.status -eq 'FAIL') 'первая обработка должна быть FAIL'
+            Check ($null -ne $stepB2 -and $stepB2.status -eq 'SKIP') ("вторая обработка после остановки пакета должна быть SKIP, а не {0}" -f $(if ($null -ne $stepB2) { $stepB2.status } else { 'нет' }))
+        }
+    },
+    @{
+        Name = 'gate-selfcheck-worker-parallel-modes'
+        Text = 'самопроверка: РежимПараллельности «Чтение» и «Метаданные» поддерживаются в ядре и форме, ПрименимостьРасширений перенесена в режим «Метаданные», форма разбирает regepfbatch'
+        Run = {
+            param($Name)
+            $repoRoot = Split-Path -Parent $ciRoot
+            $objMod = [System.IO.File]::ReadAllText((Join-Path $repoRoot 'epf\ВыполнитьПослеОбновления\Ext\ObjectModule.bsl'), $utf8)
+            $frmMod = [System.IO.File]::ReadAllText((Join-Path $repoRoot 'epf\ВыполнитьПослеОбновления\Forms\Форма\Ext\Form\Module.bsl'), $utf8)
+            Check ($objMod -match 'Процедура ДобавитьШаг\(Шаги, ИмяШага, ПредставлениеШага, РежимПараллельности = ""\)') 'ДобавитьШаг не принимает РежимПараллельности'
+            Check ($objMod -match 'ДобавитьШаг\(Шаги, "ПрименимостьРасширений", "[^"]+", "Метаданные"\)') 'ПрименимостьРасширений не переведена в режим Метаданные'
+            Check ($objMod -match 'Задание\.Вставить\("РежимПараллельности", РежимПараллельности\)') 'ДобавитьЗадание не переносит РежимПараллельности в задание'
+            Check ($frmMod -match 'Если РежимПараллельности = "Метаданные" Тогда') 'КомпиляцияБезОбъектовДанных не учитывает режим Метаданные'
+            Check ($frmMod -match 'РежимПараллельности = "Чтение" Или РежимПараллельности = "Метаданные"') 'ЗаданиеМожноРазделить не учитывает Чтение и Метаданные'
+            Check ($frmMod -match 'ЧастьНРег = "regepfbatch"' -and $frmMod -match 'СтрНачинаетсяС\(ЧастьНРег, "manifest="\)') 'форма не разбирает regepfbatch / manifest='
+        }
     }
+    # ** Хлебников С.Ю. 20261202 конец
 )

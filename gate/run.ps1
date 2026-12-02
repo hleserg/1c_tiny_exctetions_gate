@@ -1533,6 +1533,93 @@ function Sync-ExtensionDumpFromSource {
     if (Test-Path -LiteralPath $hashMarker) { Remove-Item -LiteralPath $hashMarker -Force -ErrorAction SilentlyContinue }
 }
 
+function Get-PartialLoadListFile {
+    # ** Хлебников С.Ю. 20261202 Формирует -listFile для частичной загрузки /LoadConfigFromFiles, если изменились только
+    # существующие файлы (без добавления/удаления и без правки Configuration.xml). Иначе возвращает $null (полная загрузка).
+    param(
+        [string]$SourceDir,
+        [string]$DumpDir,
+        [string]$KnownHash = '',
+        [string]$OutListPath,
+        [int]$MaxFiles = 50,
+        [switch]$SkipHashCheck
+    )
+    if (-not $partialExtLoad) { return $null }
+    if (-not $SourceDir -or -not (Test-Path -LiteralPath (Join-Path $SourceDir 'Configuration.xml'))) { return $null }
+    if (-not $DumpDir -or -not (Test-Path -LiteralPath (Join-Path $DumpDir 'Configuration.xml'))) { return $null }
+    if (-not $SkipHashCheck) {
+        if (-not $KnownHash) { return $null }
+        $hashMarker = Join-Path $DumpDir 'dump-hash.txt'
+        if (-not (Test-Path -LiteralPath $hashMarker)) { return $null }
+        if (([System.IO.File]::ReadAllText($hashMarker)).Trim() -ne $KnownHash) { return $null }
+    }
+    $srcRoot = [System.IO.Path]::GetFullPath($SourceDir).TrimEnd('\', '/')
+    $dstRoot = [System.IO.Path]::GetFullPath($DumpDir).TrimEnd('\', '/')
+    $srcFiles = @{}
+    foreach ($f in @(Get-ChildItem -LiteralPath $srcRoot -Recurse -File)) {
+        $rel = $f.FullName.Substring($srcRoot.Length + 1).Replace('/', '\')
+        if ($rel -ieq 'dump-hash.txt' -or $rel -ieq 'ConfigDumpInfo.xml') { continue }
+        $srcFiles[$rel.ToLowerInvariant()] = [pscustomobject]@{ Rel = $rel; Full = $f.FullName }
+    }
+    $dstFiles = @{}
+    foreach ($f in @(Get-ChildItem -LiteralPath $dstRoot -Recurse -File)) {
+        $rel = $f.FullName.Substring($dstRoot.Length + 1).Replace('/', '\')
+        if ($rel -ieq 'dump-hash.txt' -or $rel -ieq 'ConfigDumpInfo.xml') { continue }
+        $dstFiles[$rel.ToLowerInvariant()] = [pscustomobject]@{ Rel = $rel; Full = $f.FullName }
+    }
+    if ($srcFiles.Count -eq 0 -or $srcFiles.Count -ne $dstFiles.Count) { return $null }
+    $changed = New-Object System.Collections.Generic.List[string]
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        foreach ($key in @($srcFiles.Keys)) {
+            if (-not $dstFiles.ContainsKey($key)) { return $null }
+            $srcItem = $srcFiles[$key]
+            $dstItem = $dstFiles[$key]
+            $h1 = [BitConverter]::ToString($sha.ComputeHash([System.IO.File]::ReadAllBytes($srcItem.Full)))
+            $h2 = [BitConverter]::ToString($sha.ComputeHash([System.IO.File]::ReadAllBytes($dstItem.Full)))
+            if ($h1 -ne $h2) {
+                if ($key -eq 'configuration.xml') { return $null }
+                $changed.Add($srcItem.Rel)
+                if ($changed.Count -gt $MaxFiles) { return $null }
+            }
+        }
+    }
+    finally { $sha.Dispose() }
+    if ($changed.Count -eq 0) { return $null }
+    [System.IO.File]::WriteAllLines($OutListPath, [string[]]@($changed.ToArray() | Sort-Object), $Utf8Bom)
+    return [pscustomobject]@{ ListFile = $OutListPath; Count = $changed.Count }
+}
+
+function Update-ExtensionDumpHashes {
+    # ** Хлебников С.Ю. 20261202 Обновляет baseline-дамп и dump-hash.txt после успешной самопроверки «после», чтобы на
+    # следующем прогоне XML-загрузка могла использовать частичный /LoadConfigFromFiles -listFile даже при выключенных Coverage/ExchangeRules.
+    param([string[]]$Parts)
+    if ($null -eq $Parts -or @($Parts).Count -eq 0) { return }
+    $hashes = @{}
+    foreach ($line in @($Parts)) {
+        if ($null -eq $line -or -not ([string]$line).StartsWith('ext=')) { continue }
+        $cols = ([string]$line).Substring(4).Split('|')
+        if ($cols.Count -ge 4 -and $cols[0] -and $cols[3]) { $hashes[$cols[0]] = $cols[3] }
+    }
+    if ($hashes.Count -eq 0) { return }
+    $dumpRoot = Join-Path $baselineDir 'dump'
+    foreach ($kitItem in @($kitItems)) {
+        if ($kitItem.Kind -eq 'files' -and $kitItem.Loaded -and $hashes.ContainsKey([string]$kitItem.Name)) {
+            $extName = [string]$kitItem.Name
+            $dir = Join-Path $dumpRoot $extName
+            $alreadySynced = ($null -ne $script:ExtensionDumps -and $null -ne $script:ExtensionDumps.Dirs -and $script:ExtensionDumps.Dirs.Contains($extName))
+            if (-not $alreadySynced -and $kitItem.Path -and (Test-Path -LiteralPath (Join-Path $kitItem.Path 'Configuration.xml'))) {
+                Sync-ExtensionDumpFromSource -Source $kitItem.Path -Target $dir
+                $alreadySynced = $true
+            }
+            if ($alreadySynced -and (Test-Path -LiteralPath (Join-Path $dir 'Configuration.xml'))) {
+                [System.IO.File]::WriteAllText((Join-Path $dir 'dump-hash.txt'), [string]$hashes[$extName], [System.Text.Encoding]::ASCII)
+            }
+        }
+    }
+}
+# ** Хлебников С.Ю. 20261202 конец
+
 function Invoke-ExtensionDumps {
     # Расширения из Extensions выгружаются в файлы: постоянная папка baseline\<база>\dump, повторно - только изменения
     # (-update). Выгрузку берут карта покрытия и проверка правил обмена. Итог: Dirs - расширение -> папка
@@ -4055,8 +4142,22 @@ function Invoke-UtLoad {
     # Шаг «Тесты: загрузить <имя>» - жёлтый, если не вышло: на сам комплект это не влияет.
     param([string]$Extension, [string]$Source, [string]$SourceHash)
     $stepName = 'Тесты: загрузить {0}' -f $Extension
-    $result = Invoke-Designer -Command @('/LoadConfigFromFiles', ('"{0}"' -f $Source), '-Extension', $Extension) -LogName ("ut_load_{0}.log" -f $Extension) `
-        -TimeoutSec $timeoutLoadSec -Title ("Загрузить {0} из файлов" -f $Extension)
+    $utDumpDir = Get-UtTempDir $Extension
+    $partial = Get-PartialLoadListFile -SourceDir $Source -DumpDir $utDumpDir -OutListPath (Join-Path $RunDir ("ut_load_list_{0}.txt" -f $Extension)) -SkipHashCheck
+    $result = $null
+    if ($null -ne $partial) {
+        Write-RunLog ("Тесты {0}: частичная загрузка ({1} ф.) через -listFile" -f $Extension, $partial.Count)
+        $result = Invoke-Designer -Command @('/LoadConfigFromFiles', ('"{0}"' -f $Source), '-Extension', $Extension, '-listFile', ('"{0}"' -f $partial.ListFile), '-updateConfigDumpInfo') `
+            -LogName ("ut_load_{0}_partial.log" -f $Extension) -TimeoutSec $timeoutLoadSec -Title ("Загрузить {0} из файлов" -f $Extension)
+        if ($result.ExitCode -ne 0 -and -not $result.TimedOut) {
+            Write-RunLog ("Тесты {0}: частичная загрузка не удалась, повторяю полную" -f $Extension)
+            $result = $null
+        }
+    }
+    if ($null -eq $result) {
+        $result = Invoke-Designer -Command @('/LoadConfigFromFiles', ('"{0}"' -f $Source), '-Extension', $Extension) -LogName ("ut_load_{0}.log" -f $Extension) `
+            -TimeoutSec $timeoutLoadSec -Title ("Загрузить {0} из файлов" -f $Extension)
+    }
     if ($result.ExitCode -ne 0) {
         $why = 'таймаут, процесс снят'
         if (-not $result.TimedOut) { $why = 'код {0}: {1}' -f $result.ExitCode, (Get-LogTail $result.Lines) }
@@ -5173,6 +5274,9 @@ $checkOnly = @(Get-Setting $cfg 'CheckOnly' @() | Where-Object { $_ })
 if ($FullCheckConfig) { $checkOnly = @() }
 $fastEpfBuild = [bool](Get-Setting $cfg 'FastEpfBuild' $true)
 $fullCheckRemindRuns = [int](Get-Setting $cfg 'FullCheckRemindRuns' 10)
+$partialExtLoad = [bool](Get-Setting $cfg 'PartialExtLoad' $true)
+$parallelCheckCanApply = [bool](Get-Setting $cfg 'ParallelCheckCanApply' $false)
+$batchProcessingRegister = [bool](Get-Setting $cfg 'BatchProcessingRegister' $false)
 
 $timeoutLoadSec = 60 * [int](Get-Setting $cfg 'TimeoutLoadMin' 30)
 $timeoutUpdateSec = 60 * [int](Get-Setting $cfg 'TimeoutUpdateMin' 120)
@@ -7713,6 +7817,120 @@ function Invoke-ProcessingSession {
     }
 }
 
+function Read-ProcessingResultFromDir {
+    # ** Хлебников С.Ю. 20261202 Разбор result.txt и old.b64 одного элемента пакетной записи regepfbatch.
+    param([string]$OutDir, [string]$FallbackState, [int]$Seconds, [string]$Started, [object[]]$Windows, $ExitCode)
+    $resultFile = Join-Path $OutDir 'result.txt'
+    $oldFile = Join-Path $OutDir 'old.b64'
+    $values = @{}
+    $formErrors = New-Object System.Collections.Generic.List[string]
+    $state = $FallbackState
+    if (Test-Path -LiteralPath $resultFile) {
+        $state = 'result'
+        foreach ($line in @([System.IO.File]::ReadAllLines($resultFile, [System.Text.Encoding]::UTF8))) {
+            $clean = ([string]$line).TrimStart([char]0xFEFF)
+            $position = $clean.IndexOf('=')
+            if ($position -le 0) { continue }
+            $key = $clean.Substring(0, $position).Trim()
+            $value = $clean.Substring($position + 1)
+            if ($key -eq 'formerror') { $formErrors.Add($value); continue }
+            if (-not $values.ContainsKey($key)) { $values[$key] = $value }
+        }
+    }
+    $savedOld = ''
+    if (Test-Path -LiteralPath $oldFile) { $savedOld = $oldFile }
+    return [pscustomobject]@{
+        State = $state; Status = [string](Get-Setting $values 'status' ''); Message = [string](Get-Setting $values 'message' ''); Values = $values
+        FormErrors = $formErrors.ToArray(); Seconds = $Seconds; ResultFile = $resultFile
+        OldB64 = $savedOld; Started = $Started; Windows = $Windows; ExitCode = $ExitCode
+    }
+}
+
+function Invoke-ProcessingBatchSession {
+    # ** Хлебников С.Ю. 20261202 Пакетная запись нескольких обработок за один запуск 1cv8c.exe (режим regepfbatch).
+    param([object[]]$Items, [string]$BatchDir, [string]$Title)
+    New-Item -ItemType Directory -Path $BatchDir -Force | Out-Null
+    $manifestPath = Join-Path $BatchDir 'manifest.tsv'
+    $manifestLines = New-Object System.Collections.Generic.List[string]
+    foreach ($entry in @($Items)) {
+        New-Item -ItemType Directory -Path $entry.OutDir -Force | Out-Null
+        $newB64 = Join-Path $entry.OutDir 'new.b64'
+        $bytes = [IO.File]::ReadAllBytes($entry.File)
+        if ($entry.ExpectedSha256) {
+            $sha = [Security.Cryptography.SHA256]::Create()
+            try { $actual = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '') } finally { $sha.Dispose() }
+            if ($actual -ne $entry.ExpectedSha256) { throw ("Изменился файл перед регистрацией: {0}" -f $entry.Name) }
+        }
+        [IO.File]::WriteAllText($newB64, [Convert]::ToBase64String($bytes), [Text.Encoding]::ASCII)
+        $cols = @($entry.OutDir, $newB64, $entry.Name, [string]$entry.Ref, [string]$entry.ExpectedTargetHash, '')
+        $manifestLines.Add(($cols -join "`t"))
+    }
+    [System.IO.File]::WriteAllLines($manifestPath, [string[]]$manifestLines.ToArray(), $Utf8Bom)
+
+    $launch = New-Object System.Collections.Generic.List[string]
+    $launch.Add('regepfbatch')
+    $launch.Add(("out={0}" -f $BatchDir))
+    $launch.Add(("manifest={0}" -f $manifestPath))
+    if ([bool](Get-Setting $cfg 'ProcessingAllForms' $false)) { $launch.Add('allforms=1') }
+
+    $argList = @('ENTERPRISE') + @(Get-ConnectionArgs -User $adminUser -Password $adminPassword) + @(
+        '/DisableStartupDialogs',
+        '/DisableStartupMessages',
+        '/Execute', ('"{0}"' -f $selfCheckEpf),
+        ('/C"{0}"' -f ($launch.ToArray() -join ';'))
+    )
+    $argLine = $argList -join ' '
+    Write-RunLog ("> 1cv8c.exe {0}" -f ([regex]::Replace([regex]::Replace($argLine, '/P"[^"]*"', '/P"***"'), '/UC"[^"]*"', '/UC"***"')))
+
+    $doneFile = Join-Path $BatchDir 'done.txt'
+    $startedFile = Join-Path $BatchDir 'started.txt'
+    $timeoutSec = [int](Get-Setting $cfg 'ProcessingTimeoutSec' 600) * [Math]::Max(1, $Items.Count)
+    $expected = Get-ExpectedStepSeconds $Title
+
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    $process = Start-RunPlatformProcess -Exe $v8c -ArgumentLine $argLine -Title $Title
+    $null = $process.Handle
+    $state = ''
+    while ($true) {
+        if (Test-Path -LiteralPath $doneFile) { $state = 'done'; break }
+        if ($process.HasExited) {
+            Wait-UiDelay -Seconds 2
+            if (Test-Path -LiteralPath $doneFile) { $state = 'done' } else { $state = 'exited' }
+            break
+        }
+        $started = Test-Path -LiteralPath $startedFile
+        if (-not $started -and $watch.Elapsed.TotalSeconds -ge $selfCheckStartTimeoutSec) { $state = 'nostart'; break }
+        if ($watch.Elapsed.TotalSeconds -ge $timeoutSec) { $state = 'timeout'; break }
+        $doneCount = @($Items | Where-Object { Test-Path -LiteralPath (Join-Path $_.OutDir 'result.txt') }).Count
+        $detail = 'клиент запускается'
+        if ($started) { $detail = 'записано {0} из {1}' -f $doneCount, $Items.Count }
+        Write-UiProgress -Title $Title -Elapsed $watch.Elapsed.TotalSeconds -Expected $expected -Detail $detail
+        Start-Sleep -Milliseconds 250
+    }
+    Complete-UiProgress
+
+    $windows = @()
+    if ($state -eq 'done') {
+        if (-not (Wait-UiProcess -Process $process -TimeoutSec 60)) { try { Stop-Process -Id $process.Id -Force -ErrorAction Stop } catch { } }
+    }
+    elseif (-not $process.HasExited) {
+        $windows = @(Save-ProcessWindows -ProcessId $process.Id -FilePrefix (Join-Path $BatchDir 'client'))
+        try { Stop-Process -Id $process.Id -Force -ErrorAction Stop } catch { }
+    }
+    $startedVer = [string](Get-Setting (Read-KeyValueFile $startedFile) 'started' '')
+    $exitCode = $(if ($process.HasExited) { $process.ExitCode } else { '' })
+    $elapsedSec = [int]$watch.Elapsed.TotalSeconds
+    $perItemSec = [int][Math]::Max(1, [Math]::Round($elapsedSec / [Math]::Max(1, $Items.Count)))
+    $fallback = $state
+    if ($fallback -eq 'done') { $fallback = 'exited' }
+    $sessions = New-Object System.Collections.Generic.List[object]
+    foreach ($entry in @($Items)) {
+        $sessions.Add((Read-ProcessingResultFromDir -OutDir $entry.OutDir -FallbackState $fallback -Seconds $perItemSec -Started $startedVer -Windows $windows -ExitCode $exitCode))
+    }
+    return $sessions.ToArray()
+}
+# ** Хлебников С.Ю. 20261202 конец
+
 function Get-ProcessingFailure {
     # Почему сеанс regepf/unregepf не дал итога - одной строкой для шага.
     param($Session)
@@ -8540,11 +8758,29 @@ foreach ($item in $kitItems) {
     }
     if ($item.Kind -eq 'cfe') {
         $command = @('/LoadCfg', ('"{0}"' -f $item.Path), '-Extension', $item.Name)
+        $result = Invoke-Designer -Command $command -LogName ("load_{0}.log" -f $item.Name) -TimeoutSec $timeoutLoadSec -Title ("Загрузить {0}" -f $item.Name)
     }
     else {
-        $command = @('/LoadConfigFromFiles', ('"{0}"' -f $item.Path), '-Extension', $item.Name)
+        # ** Хлебников С.Ю. 20261202 Частичная загрузка XML через -listFile при совпадении baseline-дампа с базой.
+        $knownHash = ''
+        if ($script:KnownExtensionHashes.ContainsKey([string]$item.Name)) { $knownHash = [string]$script:KnownExtensionHashes[[string]$item.Name] }
+        $dumpDir = Join-Path (Join-Path $baselineDir 'dump') ([string]$item.Name)
+        $partial = Get-PartialLoadListFile -SourceDir $item.Path -DumpDir $dumpDir -KnownHash $knownHash -OutListPath (Join-Path $RunDir ("load_list_{0}.txt" -f $item.Name))
+        $result = $null
+        if ($null -ne $partial) {
+            Write-RunLog ("Загрузка {0}: частичная ({1} ф.) через -listFile" -f $item.Name, $partial.Count)
+            $partialCmd = @('/LoadConfigFromFiles', ('"{0}"' -f $item.Path), '-Extension', $item.Name, '-listFile', ('"{0}"' -f $partial.ListFile), '-updateConfigDumpInfo')
+            $result = Invoke-Designer -Command $partialCmd -LogName ("load_{0}_partial.log" -f $item.Name) -TimeoutSec $timeoutLoadSec -Title ("Загрузить {0}" -f $item.Name)
+            if ($result.ExitCode -ne 0 -and -not $result.TimedOut) {
+                Write-RunLog ("Загрузка {0}: частичная не удалась (код {1}), повторяю полную" -f $item.Name, $result.ExitCode)
+                $result = $null
+            }
+        }
+        if ($null -eq $result) {
+            $command = @('/LoadConfigFromFiles', ('"{0}"' -f $item.Path), '-Extension', $item.Name)
+            $result = Invoke-Designer -Command $command -LogName ("load_{0}.log" -f $item.Name) -TimeoutSec $timeoutLoadSec -Title ("Загрузить {0}" -f $item.Name)
+        }
     }
-    $result = Invoke-Designer -Command $command -LogName ("load_{0}.log" -f $item.Name) -TimeoutSec $timeoutLoadSec -Title ("Загрузить {0}" -f $item.Name)
     $item.LoadTried = $true
     # С этого места расширение в базе уже не прежнее: при откате его надо возвращать.
     if ($result.ExitCode -eq 0 -or $result.TimedOut) {
@@ -8609,13 +8845,60 @@ foreach ($item in $kitItems) {
 # загрузка из файла в форме элемента; прежняя версия перед записью ложится в epf\<имя>\old.b64 - это откат.
 $processingsDir = Join-Path $RunDir 'epf'
 $parallelBuild = [bool](Get-Setting $cfg 'ParallelProcessingBuild' $true)
+$batchSessions = $null
+$batchReadySha = @{}
+$batchShaFailedIndex = -1
+# ** Хлебников С.Ю. 20261202 Пакетная запись нескольких обработок за один сеанс тонкого клиента (regepfbatch).
+if ($batchProcessingRegister -and -not $loadReused -and $proceed -and $kitProcessings.Count -ge 2 -and -not ($selfCheckOff -and -not (Test-Path -LiteralPath $selfCheckEpf)) -and (Test-Path -LiteralPath $v8c)) {
+    $batchInput = New-Object System.Collections.Generic.List[object]
+    $batchBuiltOk = $true
+    for ($bi = 0; $bi -lt $kitProcessings.Count; $bi++) {
+        $proc = $kitProcessings[$bi]
+        $proc.Loaded = $false
+        $procDir = Get-ProcessingDirectory $proc
+        if ($proc.Kind -eq 'epfdir') {
+            $buildArgs = Get-ProcessingBuildArgs $proc
+            $builtFile = Join-Path $procDir $proc.FileName
+            $result = Complete-ProcessingBuild $buildArgs
+            if ($result.ExitCode -eq 0 -and -not $result.TimedOut -and -not (Test-Path -LiteralPath $builtFile)) {
+                Add-StepResult -Name $buildArgs.Title -Status 'FAIL' -Detail ("Конфигуратор завершился с кодом 0, но не создал {0}. Проверь журнал сборки, XML выгрузки и доступ на запись в папку прогона." -f $proc.FileName) -Log $result.Log -Seconds $result.Seconds
+                $proceed = $false; $batchBuiltOk = $false; break
+            }
+            $proceed = Add-SimpleStep -Name $buildArgs.Title -Result $result -Blocking $true
+            if (-not $proceed) { $batchBuiltOk = $false; break }
+            $proc.File = $builtFile
+        }
+        $actualSha = ''
+        if ($proc.File -and (Test-Path -LiteralPath $proc.File)) {
+            $sha = [System.Security.Cryptography.SHA256]::Create()
+            try { $actualSha = -join @($sha.ComputeHash([System.IO.File]::ReadAllBytes($proc.File)) | ForEach-Object { $_.ToString('x2') }) } finally { $sha.Dispose() }
+        }
+        $batchReadySha[$proc] = $actualSha
+        if ($null -ne $proc.PSObject.Properties['ExpectSha256'] -and $proc.ExpectSha256 -and $actualSha -ne $proc.ExpectSha256) {
+            Add-StepResult -Name ("Записать в справочник {0}" -f $proc.Name) -Status 'FAIL' -Detail ("SHA-256 файла {0}, а в Git записан {1}. Регистрация остановлена до записи. Получи заново файл из проверяемого коммита и сверь его контрольную сумму." -f $actualSha, $proc.ExpectSha256)
+            $batchShaFailedIndex = $bi
+            $proceed = $false; $batchBuiltOk = $false; break
+        }
+        $guard = $proc.ExpectedTargetHash
+        if ($guard -and $proc.AppliedSha256) { $guard = $proc.AppliedSha256 }
+        $batchInput.Add([pscustomobject]@{
+            OutDir = (Join-Path $procDir 'register'); File = $proc.File; Name = $proc.FileName
+            Ref = $proc.TargetRef; ExpectedTargetHash = $guard; ExpectedSha256 = $proc.ExpectSha256
+        })
+    }
+    if ($batchBuiltOk -and $batchInput.Count -ge 2) {
+        $batchSessions = Invoke-ProcessingBatchSession -Items $batchInput.ToArray() -BatchDir (Join-Path $processingsDir 'batch') -Title ("Записать обработки в справочник ({0} шт.)" -f $batchInput.Count)
+    }
+}
 for ($procIndex = 0; $procIndex -lt $kitProcessings.Count; $procIndex++) {
     $proc = $kitProcessings[$procIndex]
     if ($loadReused) { break }
+    if ($procIndex -eq $batchShaFailedIndex) { continue }
     # В продолжении прежний Loaded относится к предыдущей попытке записи этой карточки.
     $proc.Loaded = $false
     $registerName = "Записать в справочник {0}" -f $proc.Name
-    if (-not $proceed) {
+    $batchHasOutcome = ($null -ne $batchSessions -and ($batchSessions[$procIndex].State -eq 'result' -or [bool]$batchSessions[$procIndex].OldB64))
+    if (-not $proceed -and -not $batchHasOutcome) {
         Add-StepResult -Name $registerName -Status 'SKIP' -Detail 'пропущено: предыдущий шаг не прошёл'
         continue
     }
@@ -8632,51 +8915,58 @@ for ($procIndex = 0; $procIndex -lt $kitProcessings.Count; $procIndex++) {
     $procDir = Get-ProcessingDirectory $proc
     $targetRef = $proc.TargetRef
 
-    if ($proc.Kind -eq 'epfdir') {
-        $buildArgs = Get-ProcessingBuildArgs $proc
-        $buildName = $buildArgs.Title
-        $builtFile = Join-Path $procDir $proc.FileName
-        $result = Complete-ProcessingBuild $buildArgs
-        if ($result.ExitCode -eq 0 -and -not $result.TimedOut -and -not (Test-Path -LiteralPath $builtFile)) {
-            Add-StepResult -Name $buildName -Status 'FAIL' -Detail ("Конфигуратор завершился с кодом 0, но не создал {0}. Проверь журнал сборки, XML выгрузки и доступ на запись в папку прогона." -f $proc.FileName) -Log $result.Log -Seconds $result.Seconds
-            $proceed = $false
-            continue
-        }
-        $proceed = Add-SimpleStep -Name $buildName -Result $result -Blocking $true
-        if (-not $proceed) { continue }
-        $proc.File = $builtFile
+    if ($null -ne $batchSessions) {
+        $actualSha = [string]$batchReadySha[$proc]
+        $proc.Tried = $true
+        $session = $batchSessions[$procIndex]
     }
+    else {
+        if ($proc.Kind -eq 'epfdir') {
+            $buildArgs = Get-ProcessingBuildArgs $proc
+            $buildName = $buildArgs.Title
+            $builtFile = Join-Path $procDir $proc.FileName
+            $result = Complete-ProcessingBuild $buildArgs
+            if ($result.ExitCode -eq 0 -and -not $result.TimedOut -and -not (Test-Path -LiteralPath $builtFile)) {
+                Add-StepResult -Name $buildName -Status 'FAIL' -Detail ("Конфигуратор завершился с кодом 0, но не создал {0}. Проверь журнал сборки, XML выгрузки и доступ на запись в папку прогона." -f $proc.FileName) -Log $result.Log -Seconds $result.Seconds
+                $proceed = $false
+                continue
+            }
+            $proceed = Add-SimpleStep -Name $buildName -Result $result -Blocking $true
+            if (-not $proceed) { continue }
+            $proc.File = $builtFile
+        }
 
-    # SHA-256 загружаемого файла считаем всегда: для binaries сверяем с git, для остальных запоминаем после записи.
-    $actualSha = ''
-    if ($proc.File -and (Test-Path -LiteralPath $proc.File)) {
-        $sha = [System.Security.Cryptography.SHA256]::Create()
-        try { $actualSha = -join @($sha.ComputeHash([System.IO.File]::ReadAllBytes($proc.File)) | ForEach-Object { $_.ToString('x2') }) } finally { $sha.Dispose() }
-    }
-    # Файл целиком (раздел 5.26): ставится только с тем sha256, что записан в git.
-    if ($null -ne $proc.PSObject.Properties['ExpectSha256'] -and $proc.ExpectSha256) {
-        if ($actualSha -ne $proc.ExpectSha256) {
-            Add-StepResult -Name $registerName -Status 'FAIL' -Detail ("SHA-256 файла {0}, а в Git записан {1}. Регистрация остановлена до записи. Получи заново файл из проверяемого коммита и сверь его контрольную сумму." -f $actualSha, $proc.ExpectSha256)
-            $proceed = $false
-            continue
+        # SHA-256 загружаемого файла считаем всегда: для binaries сверяем с git, для остальных запоминаем после записи.
+        $actualSha = ''
+        if ($proc.File -and (Test-Path -LiteralPath $proc.File)) {
+            $sha = [System.Security.Cryptography.SHA256]::Create()
+            try { $actualSha = -join @($sha.ComputeHash([System.IO.File]::ReadAllBytes($proc.File)) | ForEach-Object { $_.ToString('x2') }) } finally { $sha.Dispose() }
         }
-    }
-    if ($parallelBuild -and $procIndex + 1 -lt $kitProcessings.Count) {
-        $nextProcessing = $kitProcessings[$procIndex + 1]
-        if ($nextProcessing.Kind -eq 'epfdir') {
-            try {
-                $nextBuild = Get-ProcessingBuildArgs $nextProcessing
-                $script:ProcessingBuild = Start-DesignerBackground @nextBuild
-            }
-            catch {
-                Write-RunLog ("Сборка {0} начнётся по очереди: {1}" -f $nextProcessing.Name, $_.Exception.Message)
+        # Файл целиком (раздел 5.26): ставится только с тем sha256, что записан в git.
+        if ($null -ne $proc.PSObject.Properties['ExpectSha256'] -and $proc.ExpectSha256) {
+            if ($actualSha -ne $proc.ExpectSha256) {
+                Add-StepResult -Name $registerName -Status 'FAIL' -Detail ("SHA-256 файла {0}, а в Git записан {1}. Регистрация остановлена до записи. Получи заново файл из проверяемого коммита и сверь его контрольную сумму." -f $actualSha, $proc.ExpectSha256)
+                $proceed = $false
+                continue
             }
         }
+        if ($parallelBuild -and $procIndex + 1 -lt $kitProcessings.Count) {
+            $nextProcessing = $kitProcessings[$procIndex + 1]
+            if ($nextProcessing.Kind -eq 'epfdir') {
+                try {
+                    $nextBuild = Get-ProcessingBuildArgs $nextProcessing
+                    $script:ProcessingBuild = Start-DesignerBackground @nextBuild
+                }
+                catch {
+                    Write-RunLog ("Сборка {0} начнётся по очереди: {1}" -f $nextProcessing.Name, $_.Exception.Message)
+                }
+            }
+        }
+        $proc.Tried = $true
+        $guard = $proc.ExpectedTargetHash
+        if ($guard -and $proc.AppliedSha256) { $guard = $proc.AppliedSha256 }
+        $session = Invoke-ProcessingSession -Mode 'regepf' -OutDir (Join-Path $procDir 'register') -File $proc.File -Name $proc.FileName -Ref $targetRef -Title $registerName -ExpectedTargetHash $guard -ExpectedSha256 $proc.ExpectSha256
     }
-    $proc.Tried = $true
-    $guard = $proc.ExpectedTargetHash
-    if ($guard -and $proc.AppliedSha256) { $guard = $proc.AppliedSha256 }
-    $session = Invoke-ProcessingSession -Mode 'regepf' -OutDir (Join-Path $procDir 'register') -File $proc.File -Name $proc.FileName -Ref $targetRef -Title $registerName -ExpectedTargetHash $guard -ExpectedSha256 $proc.ExpectSha256
     $values = $session.Values
     $proc.ObjectName = [string](Get-Setting $values 'objname' '')
     $proc.Ref = [string](Get-Setting $values 'ref' '')
@@ -8740,6 +9030,7 @@ for ($procIndex = 0; $procIndex -lt $kitProcessings.Count; $procIndex++) {
     foreach ($formError in $session.FormErrors) { $problems.Add(("форма не создаётся: {0}" -f $formError)) }
     if ($problems.Count -gt 0) {
         Add-StepResult -Name $registerName -Status 'FAIL' -Detail ($detail + '. ' + ($problems -join ' | ')) -Log $session.ResultFile -Seconds $session.Seconds
+        if ($null -ne $batchSessions -and $session.Status -ne 'done') { $proceed = $false }
     }
     else {
         Add-StepResult -Name $registerName -Status 'OK' -Detail ($detail + '; объект подключён, проверка завершена') -Log $session.ResultFile -Seconds $session.Seconds
@@ -8826,10 +9117,20 @@ else {
     }
 
     if ([bool](Get-Setting $cfg 'RunCheckCanApply' $true) -and -not $script:StopRun) {
-        # Новая строка здесь - это, например, перехват метода, которого в типовой уже нет: блокирует.
-        $result = Invoke-Designer -Command @('/CheckCanApplyConfigurationExtensions') `
-            -LogName 'checkcanapply.log' -TimeoutSec $timeoutCheckSec -Title 'Проверка применимости'
-        Add-CheckStep -Name 'Проверка применимости' -Result $result -FileKey 'checkcanapply' -Blocking $true
+        if ($parallelCheckConfig -and $parallelCheckCanApply) {
+            # ** Хлебников С.Ю. 20261202 Проверка применимости ставится первой в фоновую очередь конфигуратора
+            # перед /CheckConfig и идёт параллельно с самопроверкой и тестами (без задержки канарейки и без лишних сеансов).
+            $script:BackgroundCheckQueue.Add(@{
+                Command = @('/CheckCanApplyConfigurationExtensions'); LogName = 'checkcanapply.log'
+                TimeoutSec = $timeoutCheckSec; Title = 'Проверка применимости'; FileKey = 'checkcanapply'
+            })
+        }
+        else {
+            # Новая строка здесь - это, например, перехват метода, которого в типовой уже нет: блокирует.
+            $result = Invoke-Designer -Command @('/CheckCanApplyConfigurationExtensions') `
+                -LogName 'checkcanapply.log' -TimeoutSec $timeoutCheckSec -Title 'Проверка применимости'
+            Add-CheckStep -Name 'Проверка применимости' -Result $result -FileKey 'checkcanapply' -Blocking $true
+        }
     }
 
     # Параллельная проверка конфигурации здесь только назначается: стартует она перед самопроверкой
@@ -9093,6 +9394,7 @@ else {
     }
     else {
         Save-SelfCheckLastState -Fingerprint $after.Fingerprint -Parts $after.FingerprintParts
+        Update-ExtensionDumpHashes -Parts $after.FingerprintParts
 
         if (Test-Path -LiteralPath $selfCheckReferenceFile) {
             New-Item -ItemType Directory -Path $referenceCopyDir -Force | Out-Null

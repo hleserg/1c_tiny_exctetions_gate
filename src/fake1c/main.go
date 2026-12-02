@@ -545,6 +545,46 @@ func client(sc scenario, args []string, state map[string]int) int {
 			r = processing{Status: "done"}
 		}
 		processingRun(mode, r, dirOf(p["out"]), p)
+	case "regepfbatch":
+		batchDir := dirOf(p["out"])
+		writeUTF8(batchDir+"started.txt", "started=20261117.999999")
+		raw, err := os.ReadFile(p["manifest"])
+		if err != nil {
+			writeUTF8(batchDir+"done.txt", "status=failed\nmessage="+err.Error())
+			break
+		}
+		status := "done"
+		count := 0
+		for _, line := range strings.Split(strings.ReplaceAll(string(trimBOM(raw)), "\r", ""), "\n") {
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			cols := strings.Split(line, "\t")
+			if len(cols) < 3 {
+				status = "failed"
+				break
+			}
+			itemParams := map[string]string{
+				"out":      strings.TrimSpace(cols[0]),
+				"file":     strings.TrimSpace(cols[1]),
+				"name":     strings.TrimSpace(cols[2]),
+				"allforms": p["allforms"],
+			}
+			if len(cols) > 3 {
+				itemParams["ref"] = strings.TrimSpace(cols[3])
+			}
+			r, ok := pick(sc.Regepf, state, "regepf")
+			if !ok {
+				r = processing{Status: "done"}
+			}
+			processingRun("regepf", r, dirOf(itemParams["out"]), itemParams)
+			count++
+			if r.Status != "done" {
+				status = "failed"
+				break
+			}
+		}
+		writeUTF8(batchDir+"done.txt", fmt.Sprintf("status=%s\ncount=%d", status, count))
 	}
 	return sc.ClientExit
 }
