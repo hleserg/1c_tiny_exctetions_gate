@@ -1377,11 +1377,19 @@ function Original-Save-ProcessWindows {
             param($Name)
             $sb = New-Sandbox $Name
             $xml = Add-InboxFile $sb 'Печать_выгрузка\Печать.xml' $epfDump
-            $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}"' -f (Split-Path -Parent $xml))
+            $kitSub = Split-Path -Parent $xml
+            [IO.File]::WriteAllText(($kitSub + '.gate.json'), '{"ref":"","folder":"Печать","sha256":""}', $utf8)
+            $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}"' -f $kitSub)
             Check-Common $r; Check-Verdict $r 'GREEN' 0
             Check-Step $r 'Собрать Печать из файлов' 'OK'
             Check-Step $r 'Записать в справочник Печать' 'OK'
             Check ((Get-Calls $r @('/LoadExternalDataProcessorOrReportFromFiles', 'Печать.xml', 'Печать.epf')).Count -eq 1) 'нет сборки обработки конфигуратором'
+            $vp = $r.Verdict.kitProcessings[0]
+            $expectedSha = (Get-FileHash -LiteralPath $vp.file -Algorithm SHA256).Hash.ToLowerInvariant()
+            Check ($vp.folder -eq 'Печать' -and $vp.loadedSha256 -eq $expectedSha) 'в verdict.json не сохранились folder и loadedSha256 собранной обработки'
+            $resume = Get-Content -Raw -Encoding UTF8 (Join-Path $r.RunDir 'resume.json') | ConvertFrom-Json
+            $rp = $resume.kit.processings[0]
+            Check ($rp.folder -eq 'Печать' -and $rp.loadedSha256 -eq $expectedSha) 'в resume.json не сохранились folder и loadedSha256 собранной обработки'
         }
     },
     @{
@@ -5370,6 +5378,211 @@ function Original-Save-ProcessWindows {
                 @{Kind='confirm'; Header='Загрузить в erp_temp_test из main'; Yes=$true})
             $state = Read-GitStateFile $sb
             Check ($load.ExitCode -eq 0 -and $state.commit -eq $head -and -not $state.pendingCommit) 'после загрузки main гейт продолжает ждать PR'
+        }
+    },
+    @{
+        Name = 'git-drift-xml-and-intermediate'
+        Text = 'Атрибут formatted="false" у заголовка формы, алиас префикса пространства имён v8:Type в СКД и промежуточная обработка с переформатированным XML не создают ложный PR. Реальные изменения тех же узлов сохраняются в PR.'
+        Run = {
+            param($Name)
+            $sb = New-GitSandbox $Name
+            $gh = Get-FakeGh $sb
+            $com = New-ComState -TempProcessings @((New-PrintProcessing '1' $printOld))
+            $dumps = New-GitDumps
+            $boot = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{dumps=$dumps} -Com $com -Answers $gitBootstrapAnswers
+            Check-DeployCommon $boot -LocksExpected $false
+            $base = (Read-GitStateFile $sb).pendingCommit
+            $epfModule = 'processings/Печать/Печать/Ext/ObjectModule.bsl'
+            $epfForm = 'processings/Печать/Печать/Forms/Форма/Ext/Form.xml'
+            $epfTemplate = 'processings/Печать/Печать/Templates/Схема/Ext/Template.xml'
+            $formV2 = '<?xml version="1.0" encoding="UTF-8"?><Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core"><ChildItems><LabelDecoration name="Итог" id="1"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Изменений: 0</v8:content></v8:item></Title></LabelDecoration></ChildItems></Form>'
+            $formV3 = $formV2.Replace('Изменений: 0', 'Изменений: 1')
+            $schemaV2 = '<?xml version="1.0" encoding="UTF-8"?><DataCompositionSchema xmlns="http://v8.1c.ru/8.1/data-composition-system/schema" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:dcsset="http://v8.1c.ru/8.1/data-composition-system/settings"><parameter><name>Ответственный</name><valueType><v8:Type xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config">cfg:CatalogRef.Пользователи</v8:Type></valueType></parameter></DataCompositionSchema>'
+            $modV2 = "Процедура Печать()`n// v2`nКонецПроцедуры`n"
+            $modV3 = "Процедура Печать()`n// v3`nКонецПроцедуры`n"
+            $middle = New-GhCommit -Gh $gh -Parent $base -Changes @(
+                [pscustomobject]@{Path=$epfModule; Bytes=$utf8.GetBytes($modV2)},
+                [pscustomobject]@{Path=$epfForm; Bytes=$utf8.GetBytes($formV2)},
+                [pscustomobject]@{Path=$epfTemplate; Bytes=$utf8.GetBytes($schemaV2)}) -Message 'Версия 2 обработки'
+            Set-GhBranch -Gh $gh -Branch 'main' -Sha $middle
+            [IO.File]::WriteAllText((Join-Path $sb 'run.ps1'), $gitRunStub, $utf8Bom)
+            $work = Join-Path $sb 'git/ext/work'
+            $cacheMod = Join-Path $work $epfModule
+            $cacheForm = Join-Path $work $epfForm
+            $cacheSchema = Join-Path $work $epfTemplate
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($cacheForm))
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($cacheSchema))
+            # Имитируем выгрузку Конфигуратора для версии 2: formatted="false" у Title и d4p1: вместо cfg: для того же URI.
+            $formDumpV2 = $formV2.Replace('<Title>', "<Title formatted=`"false`">`r`n`t").Replace('</Title>', "`r`n</Title>")
+            $schemaDumpV2 = $schemaV2.Replace('xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config">cfg:CatalogRef.Пользователи', 'xmlns:d4p1="http://v8.1c.ru/8.1/data/enterprise/current-config">d4p1:CatalogRef.Пользователи')
+            [IO.File]::WriteAllText($cacheMod, $modV2.Replace("`n", "`r`n"), $utf8)
+            [IO.File]::WriteAllText($cacheForm, $formDumpV2, $utf8Bom)
+            [IO.File]::WriteAllText($cacheSchema, $schemaDumpV2, $utf8Bom)
+            $stateFile = Join-Path $sb 'git/ext/state.json'
+            $state = Read-GitStateFile $sb
+            $state.commit = $middle
+            [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $state), $utf8Bom)
+            # 1. На текущем коммите formatted="false" и d4p1: не создают PR и не требуют перезагрузки.
+            $same = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
+            Check ($same.ExitCode -eq 0 -and ($same.Output -match 'загружать нечего')) 'formatted="false" или префикс d4p1 в СКД вызвали PR или перезагрузку'
+            $exp = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{dumps=$dumps} -Com $com
+            Check ($exp.ExitCode -eq 0 -and ($exp.Output -match 'выгружать нечего')) 'ручная выгрузка посчитала formatted="false" или d4p1 правкой'
+            # 2. Контроль на реальные изменения на том же коммите middle: formatted="true" обязан попасть в PR.
+            [IO.File]::WriteAllText($cacheForm, $formV2.Replace('<Title>', '<Title formatted="true">'), $utf8Bom)
+            $realFmt = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
+            Check ($realFmt.ExitCode -eq 0 -and (Read-GitStateFile $sb).pendingCommit -and ($realFmt.Output -match 'Form\.xml')) 'изменение formatted="true" было пропущено'
+            # 3. Контроль: смена типа в СКД обязана попасть в PR.
+            [IO.File]::WriteAllText($cacheForm, $formDumpV2, $utf8Bom)
+            $state = Read-GitStateFile $sb
+            $state.pendingBranch = ''; $state.pendingCommit = ''; $state.pendingUrl = ''; $state.pendingNumber = 0
+            [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $state -Depth 6), $utf8Bom)
+            [IO.File]::WriteAllText($cacheSchema, $schemaDumpV2.Replace('CatalogRef.Пользователи', 'CatalogRef.Партнеры'), $utf8Bom)
+            $realType = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
+            Check ($realType.ExitCode -eq 0 -and (Read-GitStateFile $sb).pendingCommit -and ($realType.Output -match 'Template\.xml')) 'смена типа v8:Type в СКД была пропущена'
+            # 4. Контроль: смена URI пространства имён в СКД обязана попасть в PR.
+            $state = Read-GitStateFile $sb
+            $state.pendingBranch = ''; $state.pendingCommit = ''; $state.pendingUrl = ''; $state.pendingNumber = 0
+            [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $state -Depth 6), $utf8Bom)
+            [IO.File]::WriteAllText($cacheSchema, $schemaDumpV2.Replace('current-config', 'other-config'), $utf8Bom)
+            $realUri = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
+            Check ($realUri.ExitCode -eq 0 -and (Read-GitStateFile $sb).pendingCommit -and ($realUri.Output -match 'Template\.xml')) 'смена URI пространства имён в СКД была пропущена'
+            # 5. База отстала (state.commit = base), main ушёл на v3, в temp лежит v2 с переформатированным Form.xml и СКД.
+            [IO.File]::WriteAllText($cacheSchema, $schemaDumpV2, $utf8Bom)
+            $head = New-GhCommit -Gh $gh -Parent $middle -Changes @(
+                [pscustomobject]@{Path=$epfModule; Bytes=$utf8.GetBytes($modV3)},
+                [pscustomobject]@{Path=$epfForm; Bytes=$utf8.GetBytes($formV3)}) -Message 'Версия 3 обработки'
+            Set-GhBranch -Gh $gh -Branch 'main' -Sha $head
+            $state = Read-GitStateFile $sb
+            $state.commit = $base; $state.pendingBranch = ''; $state.pendingCommit = ''; $state.pendingUrl = ''; $state.pendingNumber = 0
+            [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $state -Depth 6), $utf8Bom)
+            $load = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport' -Fake @{dumps=$dumps} -Com $com -Answers @(
+                @{Kind='confirm'; Header='Загрузить в erp_temp_test из main'; Yes=$true})
+            Check-DeployCommon $load -LocksExpected $false
+            Check ((Read-GitStateFile $sb).commit -eq $head -and -not (Read-GitStateFile $sb).pendingCommit) 'промежуточная обработка с переформатированным XML остановила загрузку новой версии'
+            # 6. Контроль: ручная правка модуля поверх промежуточного коммита обязана попасть в PR.
+            [IO.File]::WriteAllText($cacheMod, ($modV2 + "// ручная правка`r`n"), $utf8)
+            $state = Read-GitStateFile $sb
+            $state.commit = $base; $state.pendingBranch = ''; $state.pendingCommit = ''; $state.pendingUrl = ''; $state.pendingNumber = 0
+            [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $state -Depth 6), $utf8Bom)
+            $realMod = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
+            Check ($realMod.ExitCode -eq 0 -and (Read-GitStateFile $sb).pendingCommit -and ($realMod.Output -match 'ObjectModule\.bsl')) 'ручная правка поверх промежуточного коммита была пропущена'
+        }
+    },
+    @{
+        Name = 'git-loaded-state-after-abort'
+        Text = 'После обрыва прогона без verdict.json загруженные гейтом объекты запоминаются пообъектно (для обработок по SHA-256 файла). Повторный импорт не создаёт мусорный PR, обновляет новое и ловит реальную правку в базе; откат состояние не записывает.'
+        Run = {
+            param($Name)
+            $sb = New-GitSandbox $Name
+            $gh = Get-FakeGh $sb
+            $procV1 = New-PrintProcessing '1' $printOld
+            $procV2 = New-PrintProcessing '2' $printNew
+            $procV2Manual = New-PrintProcessing '2' ($printNew + "`n// ручная правка в temp")
+            $com = New-ComState -TempProcessings @($procV1)
+            $dumps = New-GitDumps
+            $extMod = 'CommonModules/Модуль/Ext/Module.bsl'
+            $dumps['Адаптация'][$extMod] = 'Процедура Старая() КонецПроцедуры'
+            $boot = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{dumps=$dumps} -Com $com -Answers $gitBootstrapAnswers
+            Check-DeployCommon $boot -LocksExpected $false
+            $base = (Read-GitStateFile $sb).pendingCommit
+            $epfModule = 'processings/Печать/Печать/Ext/ObjectModule.bsl'
+            $epfForm = 'processings/Печать/Печать/Forms/Форма/Ext/Form.xml'
+            $formGit = '<Form xmlns="http://v8.1c.ru/8.3/xcf/logform"><Title>Форма v2</Title></Form>'
+            $middle = New-GhCommit -Gh $gh -Parent $base -Changes @(
+                [pscustomobject]@{Path=('extensions/Адаптация/' + $extMod); Bytes=$utf8.GetBytes(([string][char]0xFEFF) + 'Процедура Средняя() КонецПроцедуры')},
+                [pscustomobject]@{Path=$epfModule; Bytes=$utf8.GetBytes($printNew)},
+                [pscustomobject]@{Path=$epfForm; Bytes=$utf8.GetBytes($formGit)}) -Message 'Средний коммит (расширение и обработка v2)'
+            Set-GhBranch -Gh $gh -Branch 'main' -Sha $middle
+            # Вычислим SHA-256 бинарника procV2 (Export-Processings пишет UTF-8 без BOM в fake COM).
+            $sha256 = [System.Security.Cryptography.SHA256]::Create()
+            $v2Hash = -join @($sha256.ComputeHash($utf8.GetBytes($procV2.content)) | ForEach-Object { $_.ToString('x2') })
+            $sha256.Dispose()
+            # Определяем ref карточки из manifest.json базового коммита.
+            $manifestArr = ConvertFrom-Json ([Text.Encoding]::UTF8.GetString((Get-GhBlob -Gh $gh -Sha (Get-GhFiles -Gh $gh -Commit $base)['processings/manifest.json'])).TrimStart([char]0xFEFF))
+            $procRef = [string]$manifestArr[0].ref
+            # Заглушка run.ps1: фаза load прошла (resume.json записан), но прогон оборвался на действиях без verdict.json.
+            $abortStub = @'
+param([string]$Kit = '', [string]$KitSource = '', [string]$KitBranch = '', [string]$ActionsDir = '', [string]$Config = '', [string]$UiChannel = '', [string]$OnNotGreen = '', [string]$OnSessions = '')
+$dir = Join-Path $PSScriptRoot ('runs\' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+New-Item -ItemType Directory -Path $dir -Force | Out-Null
+$resume = @{
+    version = 1; runId = (Split-Path -Leaf $dir); baseKey = 'erp_temp_test'
+    phases = @{ load = @{ state = 'done'; from = (Split-Path -Leaf $dir) } }
+    kit = @{
+        items = @(@{ name = 'Адаптация'; loaded = $true; touched = $true })
+        processings = @(@{ name = 'Печать'; folder = 'Печать'; ref = '__REF__'; loaded = $true; touched = $true; loadedSha256 = '__SHA__' })
+    }
+}
+[IO.File]::WriteAllText((Join-Path $dir 'resume.json'), (ConvertTo-Json -InputObject $resume -Depth 8), (New-Object System.Text.UTF8Encoding($true)))
+Write-Host 'заглушка: загрузка прошла, затем тайм-аут действий (без verdict.json)'
+exit 1
+'@.Replace('__REF__', $procRef).Replace('__SHA__', $v2Hash)
+            [IO.File]::WriteAllText((Join-Path $sb 'run.ps1'), $abortStub, $utf8Bom)
+            $aborted = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
+            Check ($aborted.ExitCode -eq 1) 'оборванный прогон должен вернуть код 1'
+            # Теперь в temp реально стоят v2 расширения и обработки, причём Конфигуратор выгрузил неизвестный служебный XML-узел.
+            $dumps['Адаптация'][$extMod] = 'Процедура Средняя() КонецПроцедуры'
+            $comV2 = New-ComState -TempProcessings @($procV2)
+            $work = Join-Path $sb 'git/ext/work'
+            $cacheMod = Join-Path $work $epfModule
+            $cacheForm = Join-Path $work $epfForm
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($cacheForm))
+            [IO.File]::WriteAllText($cacheMod, $printNew, $utf8)
+            [IO.File]::WriteAllText($cacheForm, $formGit.Replace('</Form>', '<UnknownConfiguratorNoise>1</UnknownConfiguratorNoise></Form>'), $utf8Bom)
+            # Обновим кэш дампов под новый Hash, чтобы fake1c не затёр cacheForm.
+            $sha256b = [System.Security.Cryptography.SHA256]::Create()
+            $v2BitHash = [System.BitConverter]::ToString($sha256b.ComputeHash($utf8.GetBytes($procV2.content)))
+            $sha256b.Dispose()
+            $cacheJson = Join-Path $sb 'git/ext/work/processings.cache.json'
+            $v8Path = (Join-Path (Join-Path $sb 'bin') '1cv8.exe')
+            [IO.File]::WriteAllText($cacheJson, (ConvertTo-Json @{ 'Печать' = ($v2BitHash + '|' + $v8Path) }), $utf8Bom)
+            # 1. На том же коммите middle: ни PR, ни повторной загрузки (даже при неизвестном XML-шуме в Form.xml, т.к. SHA-256 бинарника совпал!).
+            $same = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $comV2
+            Check ($same.ExitCode -eq 0 -and ($same.Output -match 'загружать нечего')) 'после обрыва прогона загруженная обработка или расширение вызвали PR или перезагрузку'
+            # 2. В main вышел коммит head (v3 обработки), в temp всё ещё v2 (после обрыва). Восстановим state как сразу после обрыва.
+            $head = New-GhCommit -Gh $gh -Parent $middle -Changes @(
+                [pscustomobject]@{Path=$epfModule; Bytes=$utf8.GetBytes($printNew + "`n// v3")}) -Message 'Обработка v3'
+            Set-GhBranch -Gh $gh -Branch 'main' -Sha $head
+            [IO.File]::WriteAllText((Join-Path $sb 'run.ps1'), $gitRunStub, $utf8Bom)
+            $state = Read-GitStateFile $sb
+            $state.commit = $base
+            [IO.File]::WriteAllText((Join-Path $sb 'git/ext/state.json'), (ConvertTo-Json $state -Depth 6), $utf8Bom)
+            $upd = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport' -Fake @{dumps=$dumps} -Com $comV2 -Answers @(
+                @{Kind='confirm'; Header='Загрузить в erp_temp_test из main'; Yes=$true})
+            Check-DeployCommon $upd -LocksExpected $false
+            Check ((Read-GitStateFile $sb).commit -eq $head -and -not (Read-GitStateFile $sb).pendingCommit) 'после обрыва обновление до v3 остановилось на ложном PR'
+            # 3. Контроль: если в temp реально поправили обработку (другой SHA-256 бинарника), она обязана уйти в PR.
+            $comManual = New-ComState -TempProcessings @($procV2Manual)
+            $sha256m = [System.Security.Cryptography.SHA256]::Create()
+            $manBitHash = [System.BitConverter]::ToString($sha256m.ComputeHash($utf8.GetBytes($procV2Manual.content)))
+            $sha256m.Dispose()
+            [IO.File]::WriteAllText($cacheJson, (ConvertTo-Json @{ 'Печать' = ($manBitHash + '|' + $v8Path) }), $utf8Bom)
+            [IO.File]::WriteAllText($cacheMod, $procV2Manual.content, $utf8)
+            $drift = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $comManual
+            Check ($drift.ExitCode -eq 0 -and (Read-GitStateFile $sb).pendingCommit -and ($drift.Output -match 'ObjectModule\.bsl')) 'реальная ручная правка обработки с другим SHA-256 была пропущена'
+            # 4. Контроль: при откате (kitDecision=rolledBack) пообъектное состояние загруженного не записывается.
+            $sb2 = New-GitSandbox ($Name + '-rb')
+            $gh2 = Get-FakeGh $sb2
+            $boot2 = Invoke-Script -Sandbox $sb2 -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{dumps=(New-GitDumps)} -Com (New-ComState -TempProcessings @($procV1)) -Answers $gitBootstrapAnswers
+            Check-DeployCommon $boot2 -LocksExpected $false
+            $base2 = (Read-GitStateFile $sb2).pendingCommit
+            $next2 = New-GhCommit -Gh $gh2 -Parent $base2 -Changes @([pscustomobject]@{Path=$epfModule; Bytes=$utf8.GetBytes($printNew)}) -Message 'v2 для отката'
+            Set-GhBranch -Gh $gh2 -Branch 'main' -Sha $next2
+            $rbStub = @'
+param([string]$Kit = '', [string]$KitSource = '', [string]$KitBranch = '', [string]$ActionsDir = '', [string]$Config = '', [string]$UiChannel = '', [string]$OnNotGreen = '', [string]$OnSessions = '')
+$dir = Join-Path $PSScriptRoot ('runs\' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+New-Item -ItemType Directory -Path $dir -Force | Out-Null
+$resume = @{ version = 1; runId = (Split-Path -Leaf $dir); phases = @{ load = @{ state = 'done' } }; kit = @{ items = @(); processings = @(@{ name = 'Печать'; folder = 'Печать'; ref = '__REF__'; loaded = $true; loadedSha256 = '__SHA__' }) } }
+[IO.File]::WriteAllText((Join-Path $dir 'resume.json'), (ConvertTo-Json -InputObject $resume -Depth 8), (New-Object System.Text.UTF8Encoding($true)))
+$verdict = @{ verdict = 'RED'; runId = (Split-Path -Leaf $dir); kitDecision = 'rolledBack'; kitItems = @(); kitProcessings = @(@{ name = 'Печать'; folder = 'Печать'; ref = '__REF__'; loaded = $true; loadedSha256 = '__SHA__' }) }
+[IO.File]::WriteAllText((Join-Path $dir 'verdict.json'), (ConvertTo-Json -InputObject $verdict -Depth 6), (New-Object System.Text.UTF8Encoding($true)))
+exit 1
+'@.Replace('__REF__', $procRef).Replace('__SHA__', $v2Hash)
+            [IO.File]::WriteAllText((Join-Path $sb2 'run.ps1'), $rbStub, $utf8Bom)
+            $rbRes = Invoke-Script -Sandbox $sb2 -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=(New-GitDumps)} -Com (New-ComState -TempProcessings @($procV1))
+            $st2 = Read-GitStateFile $sb2
+            $hasLoadedProc = ($null -ne $st2.PSObject.Properties['loadedProcessings']) -and ($null -ne $st2.loadedProcessings.PSObject.Properties['Печать'])
+            Check ($rbRes.ExitCode -eq 1 -and -not $hasLoadedProc) 'после отката комплекта в state.json записалась откаченная обработка'
         }
     },
     # ** Хлебников С.Ю. 20261124 Совпавший оригинальный EPF не пересобирается даже при отличающихся файлах форм.
