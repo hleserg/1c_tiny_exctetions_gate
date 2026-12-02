@@ -1521,9 +1521,9 @@ function New-ActionsKit {
             $singleCalls = Get-Calls $r1 @('/Cregepf;')
             Check ($batchCalls.Count -eq 1) ("ожидался один сеанс regepfbatch, было: {0}" -f $batchCalls.Count)
             Check ($singleCalls.Count -eq 0) ("при BatchProcessingRegister не должно быть одиночных regepf;, было: {0}" -f $singleCalls.Count)
-            $sA = Get-Step $r1 'Записать в справочник Альфа'
-            $sB = Get-Step $r1 'Записать в справочник Бета'
-            Check ($null -ne $sA -and $sA.status -eq 'OK' -and $null -ne $sB -and $sB.status -eq 'OK') 'обе обработки в пакете должны записаться со статусом OK'
+            $stepA = Get-Step $r1 'Записать в справочник Альфа'
+            $stepB = Get-Step $r1 'Записать в справочник Бета'
+            Check ($null -ne $stepA -and $stepA.status -eq 'OK' -and $null -ne $stepB -and $stepB.status -eq 'OK') 'обе обработки в пакете должны записаться со статусом OK'
 
             # Ошибка на первой обработке (даже с ref): вторая получает SKIP, вердикт RED.
             Start-Sleep -Seconds 2
@@ -1537,10 +1537,10 @@ function New-ActionsKit {
                 )
             }
             Check-Common $r2; Check-Verdict $r2 'RED' 1
-            $sA2 = Get-Step $r2 'Записать в справочник Альфа'
-            $sB2 = Get-Step $r2 'Записать в справочник Бета'
-            Check ($null -ne $sA2 -and $sA2.status -eq 'FAIL') 'первая обработка должна быть FAIL'
-            Check ($null -ne $sB2 -and $sB2.status -eq 'SKIP') ("вторая обработка после остановки пакета должна быть SKIP, а не {0}" -f $(if ($null -ne $sB2) { $sB2.status } else { 'нет' }))
+            $stepA2 = Get-Step $r2 'Записать в справочник Альфа'
+            $stepB2 = Get-Step $r2 'Записать в справочник Бета'
+            Check ($null -ne $stepA2 -and $stepA2.status -eq 'FAIL') 'первая обработка должна быть FAIL'
+            Check ($null -ne $stepB2 -and $stepB2.status -eq 'SKIP') ("вторая обработка после остановки пакета должна быть SKIP, а не {0}" -f $(if ($null -ne $stepB2) { $stepB2.status } else { 'нет' }))
         }
     },
     @{

@@ -1591,8 +1591,8 @@ function Get-PartialLoadListFile {
 }
 
 function Update-ExtensionDumpHashes {
-    # ** Хлебников С.Ю. 20261202 Обновляет dump-hash.txt после успешной самопроверки «после», чтобы на следующем прогоне
-    # XML-загрузка могла использовать частичный /LoadConfigFromFiles -listFile.
+    # ** Хлебников С.Ю. 20261202 Обновляет baseline-дамп и dump-hash.txt после успешной самопроверки «после», чтобы на
+    # следующем прогоне XML-загрузка могла использовать частичный /LoadConfigFromFiles -listFile даже при выключенных Coverage/ExchangeRules.
     param([string[]]$Parts)
     if ($null -eq $Parts -or @($Parts).Count -eq 0) { return }
     $hashes = @{}
@@ -1605,9 +1605,15 @@ function Update-ExtensionDumpHashes {
     $dumpRoot = Join-Path $baselineDir 'dump'
     foreach ($kitItem in @($kitItems)) {
         if ($kitItem.Kind -eq 'files' -and $kitItem.Loaded -and $hashes.ContainsKey([string]$kitItem.Name)) {
-            $dir = Join-Path $dumpRoot ([string]$kitItem.Name)
-            if (Test-Path -LiteralPath (Join-Path $dir 'Configuration.xml')) {
-                [System.IO.File]::WriteAllText((Join-Path $dir 'dump-hash.txt'), [string]$hashes[[string]$kitItem.Name], [System.Text.Encoding]::ASCII)
+            $extName = [string]$kitItem.Name
+            $dir = Join-Path $dumpRoot $extName
+            $alreadySynced = ($null -ne $script:ExtensionDumps -and $null -ne $script:ExtensionDumps.Dirs -and $script:ExtensionDumps.Dirs.Contains($extName))
+            if (-not $alreadySynced -and $kitItem.Path -and (Test-Path -LiteralPath (Join-Path $kitItem.Path 'Configuration.xml'))) {
+                Sync-ExtensionDumpFromSource -Source $kitItem.Path -Target $dir
+                $alreadySynced = $true
+            }
+            if ($alreadySynced -and (Test-Path -LiteralPath (Join-Path $dir 'Configuration.xml'))) {
+                [System.IO.File]::WriteAllText((Join-Path $dir 'dump-hash.txt'), [string]$hashes[$extName], [System.Text.Encoding]::ASCII)
             }
         }
     }
@@ -8891,7 +8897,8 @@ for ($procIndex = 0; $procIndex -lt $kitProcessings.Count; $procIndex++) {
     # В продолжении прежний Loaded относится к предыдущей попытке записи этой карточки.
     $proc.Loaded = $false
     $registerName = "Записать в справочник {0}" -f $proc.Name
-    if (-not $proceed) {
+    $batchHasOutcome = ($null -ne $batchSessions -and ($batchSessions[$procIndex].State -eq 'result' -or [bool]$batchSessions[$procIndex].OldB64))
+    if (-not $proceed -and -not $batchHasOutcome) {
         Add-StepResult -Name $registerName -Status 'SKIP' -Detail 'пропущено: предыдущий шаг не прошёл'
         continue
     }
