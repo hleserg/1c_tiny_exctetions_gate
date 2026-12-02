@@ -4122,6 +4122,22 @@ function Select-GitTracked {
     return [pscustomobject]@{ Extensions = $extensions; Processings = @(); HasProcessings = $withProcessings }
 }
 
+function Clear-GitLoadedForChanges {
+    # После выгрузки правок в PR основой для затронутых объектов становится новый снимок State.commit:
+    # прежнюю пообъектную запись загрузки снимаем, чтобы повторная сверка и обратный откат правки работали точно.
+    param($State, $Changes)
+    foreach ($ch in @($Changes)) {
+        if ($null -eq $ch) { continue }
+        $chPath = [string]$ch.Path
+        if ($chPath -cmatch '^extensions/([^/]+)/' -and $State.Contains('loadedExtensions') -and $null -ne $State['loadedExtensions'] -and $State['loadedExtensions'].ContainsKey($Matches[1])) {
+            $State['loadedExtensions'].Remove($Matches[1])
+        }
+        elseif ($chPath -cmatch '^processings/([^/]+)/' -and $State.Contains('loadedProcessings') -and $null -ne $State['loadedProcessings'] -and $State['loadedProcessings'].ContainsKey($Matches[1])) {
+            $State['loadedProcessings'].Remove($Matches[1])
+        }
+    }
+}
+
 function New-GitTempBranch {
     # Снимок temp поверх Base. Только новая ветка и PR. Отмечаем снимок в state.json после создания PR.
     # Открытый PR выгрузки, и снимок - поверх его же коммита: новый коммит в ту же ветку, второго PR нет.
@@ -4150,6 +4166,7 @@ function New-GitTempBranch {
             $State['commit'] = $sha
             $State['how'] = 'export'
             $State['pendingCommit'] = $sha
+            Clear-GitLoadedForChanges -State $State -Changes $Changes
             Save-GitState $Setup $State
             Write-Line ("Дописал в открытый pull request #{0} (ветка {1}): коммит {2}. Дождись CI для новой версии PR." -f $open.Number, $open.HeadRef, (Get-GitShort $sha)) 'Green'
             return [pscustomobject]@{ Branch = $open.HeadRef; Sha = $sha; Number = $open.Number; Url = $open.Url; Continued = $true }
@@ -4195,6 +4212,7 @@ function New-GitTempBranch {
     $State['pendingNumber'] = $pull.Number
     $State['pendingUrl'] = $pull.Url
     $State['pendingCommit'] = $sha
+    Clear-GitLoadedForChanges -State $State -Changes $Changes
     Save-GitState $Setup $State
     Write-Line ("Выгрузил: ветка {0}, коммит {1}, pull request #{2}: {3}" -f $branchName, (Get-GitShort $sha), $pull.Number, $pull.Url) 'Green'
     Write-Line ("Чтобы включить снимок в {0}, проверь изменения, дождись успешного CI и выбери Create a merge commit." -f $Setup.Branch)
@@ -4361,6 +4379,10 @@ function Get-GitDumpComparisonText {
             }
         }
     }
+    elseif ($Kind -eq 'xml') {
+        if ($xml.LastChild.NodeType -eq 'Whitespace') { $null = $xml.RemoveChild($xml.LastChild) }
+        return $xml.OuterXml.Replace("`r`n", "`n")
+    }
     elseif ($Kind -eq 'criterion') {
         $nodes = $xml.SelectNodes('/m:MetaDataObject/m:FilterCriterion/m:Properties/m:Type/v:Type', $ns)
         if ($nodes.Count -eq 0) { return $null }
@@ -4442,6 +4464,10 @@ function Get-GitDumpComparisonText {
             # Конфигуратор дописывает значение по умолчанию formatted="false" у заголовков формы. formatted="true" сохраняется.
             foreach ($title in $form.SelectNodes('.//f:Title[@formatted="false"]', $ns)) {
                 $title.RemoveAttribute('formatted')
+            }
+            # Конфигуратор дописывает значение по умолчанию <CheckBoxType>Auto</CheckBoxType> у флажков формы.
+            foreach ($cb in $form.SelectNodes('.//f:CheckBoxField/f:CheckBoxType[not(@* | *) and text()="Auto"]', $ns)) {
+                Remove-GitXmlDumpNode $cb
             }
         }
     }
@@ -4534,6 +4560,9 @@ function Get-GitDumpComparisonKind {
         if ($Local.ContainsKey($module) -and $Remote.ContainsKey($module)) { return 'module' }
         return 'document'
     }
+    if ($Path -match '^(?:extensions|processings)/[^/]+/.+\.xml$' -and
+        $Path -notmatch '^extensions/[^/]+/Configuration\.xml$' -and
+        $Path -notmatch '/Roles/[^/]+/Ext/Rights\.xml$') { return 'xml' }
     return ''
 }
 

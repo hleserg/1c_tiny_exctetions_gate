@@ -5393,29 +5393,34 @@ function Original-Save-ProcessWindows {
             Check-DeployCommon $boot -LocksExpected $false
             $base = (Read-GitStateFile $sb).pendingCommit
             $epfModule = 'processings/Печать/Печать/Ext/ObjectModule.bsl'
+            $epfFormDesc = 'processings/Печать/Печать/Forms/Форма.xml'
             $epfForm = 'processings/Печать/Печать/Forms/Форма/Ext/Form.xml'
             $epfTemplate = 'processings/Печать/Печать/Templates/Схема/Ext/Template.xml'
-            $formV2 = '<?xml version="1.0" encoding="UTF-8"?><Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core"><ChildItems><LabelDecoration name="Итог" id="1"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Изменений: 0</v8:content></v8:item></Title></LabelDecoration></ChildItems></Form>'
+            $formDescV2 = "<?xml version=`"1.0`" encoding=`"UTF-8`"?>`r`n<MetaDataObject xmlns=`"http://v8.1c.ru/8.3/MDClasses`"><Form><Properties><Name>Форма</Name></Properties></Form></MetaDataObject>`r`n"
+            $formV2 = '<?xml version="1.0" encoding="UTF-8"?><Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core"><ChildItems><LabelDecoration name="Итог" id="1"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Изменений: 0</v8:content></v8:item></Title></LabelDecoration><CheckBoxField name="Флаг" id="2"><DataPath>Флаг</DataPath><ContextMenu name="ФлагМеню" id="3"/><ExtendedTooltip name="ФлагПодсказка" id="4"/></CheckBoxField></ChildItems></Form>'
             $formV3 = $formV2.Replace('Изменений: 0', 'Изменений: 1')
             $schemaV2 = '<?xml version="1.0" encoding="UTF-8"?><DataCompositionSchema xmlns="http://v8.1c.ru/8.1/data-composition-system/schema" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:dcsset="http://v8.1c.ru/8.1/data-composition-system/settings"><parameter><name>Ответственный</name><valueType><v8:Type xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config">cfg:CatalogRef.Пользователи</v8:Type></valueType></parameter></DataCompositionSchema>'
             $modV2 = "Процедура Печать()`n// v2`nКонецПроцедуры`n"
             $modV3 = "Процедура Печать()`n// v3`nКонецПроцедуры`n"
             $middle = New-GhCommit -Gh $gh -Parent $base -Changes @(
                 [pscustomobject]@{Path=$epfModule; Bytes=$utf8.GetBytes($modV2)},
+                [pscustomobject]@{Path=$epfFormDesc; Bytes=$utf8.GetBytes($formDescV2)},
                 [pscustomobject]@{Path=$epfForm; Bytes=$utf8.GetBytes($formV2)},
                 [pscustomobject]@{Path=$epfTemplate; Bytes=$utf8.GetBytes($schemaV2)}) -Message 'Версия 2 обработки'
             Set-GhBranch -Gh $gh -Branch 'main' -Sha $middle
             [IO.File]::WriteAllText((Join-Path $sb 'run.ps1'), $gitRunStub, $utf8Bom)
             $work = Join-Path $sb 'git/ext/work'
             $cacheMod = Join-Path $work $epfModule
+            $cacheFormDesc = Join-Path $work $epfFormDesc
             $cacheForm = Join-Path $work $epfForm
             $cacheSchema = Join-Path $work $epfTemplate
             [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($cacheForm))
             [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($cacheSchema))
-            # Имитируем выгрузку Конфигуратора для версии 2: formatted="false" у Title и d4p1: вместо cfg: для того же URI.
-            $formDumpV2 = $formV2.Replace('<Title>', "<Title formatted=`"false`">`r`n`t").Replace('</Title>', "`r`n</Title>")
+            # Имитируем выгрузку Конфигуратора для версии 2: без перевода строки в конце Форма.xml, formatted="false", CheckBoxType=Auto и d4p1:.
+            $formDumpV2 = $formV2.Replace('<Title>', "<Title formatted=`"false`">`r`n`t").Replace('</Title>', "`r`n</Title>").Replace('<ContextMenu name="ФлагМеню"', "<CheckBoxType>Auto</CheckBoxType>`r`n`t<ContextMenu name=`"ФлагМеню`"")
             $schemaDumpV2 = $schemaV2.Replace('xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config">cfg:CatalogRef.Пользователи', 'xmlns:d4p1="http://v8.1c.ru/8.1/data/enterprise/current-config">d4p1:CatalogRef.Пользователи')
             [IO.File]::WriteAllText($cacheMod, $modV2.Replace("`n", "`r`n"), $utf8)
+            [IO.File]::WriteAllText($cacheFormDesc, $formDescV2.TrimEnd("`r", "`n"), $utf8Bom)
             [IO.File]::WriteAllText($cacheForm, $formDumpV2, $utf8Bom)
             [IO.File]::WriteAllText($cacheSchema, $schemaDumpV2, $utf8Bom)
             $stateFile = Join-Path $sb 'git/ext/state.json'
@@ -5427,10 +5432,16 @@ function Original-Save-ProcessWindows {
             Check ($same.ExitCode -eq 0 -and ($same.Output -match 'загружать нечего')) 'formatted="false" или префикс d4p1 в СКД вызвали PR или перезагрузку'
             $exp = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{dumps=$dumps} -Com $com
             Check ($exp.ExitCode -eq 0 -and ($exp.Output -match 'выгружать нечего')) 'ручная выгрузка посчитала formatted="false" или d4p1 правкой'
-            # 2. Контроль на реальные изменения на том же коммите middle: formatted="true" обязан попасть в PR.
+            # 2. Контроль на реальные изменения на том же коммите middle: formatted="true" и CheckBoxType=Tumbler обязаны попасть в PR.
             [IO.File]::WriteAllText($cacheForm, $formV2.Replace('<Title>', '<Title formatted="true">'), $utf8Bom)
             $realFmt = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
             Check ($realFmt.ExitCode -eq 0 -and (Read-GitStateFile $sb).pendingCommit -and ($realFmt.Output -match 'Form\.xml')) 'изменение formatted="true" было пропущено'
+            $state = Read-GitStateFile $sb
+            $state.pendingBranch = ''; $state.pendingCommit = ''; $state.pendingUrl = ''; $state.pendingNumber = 0
+            [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $state -Depth 6), $utf8Bom)
+            [IO.File]::WriteAllText($cacheForm, $formDumpV2.Replace('<CheckBoxType>Auto</CheckBoxType>', '<CheckBoxType>Tumbler</CheckBoxType>'), $utf8Bom)
+            $realCb = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
+            Check ($realCb.ExitCode -eq 0 -and (Read-GitStateFile $sb).pendingCommit -and ($realCb.Output -match 'Form\.xml')) 'изменение CheckBoxType=Tumbler было пропущено'
             # 3. Контроль: смена типа в СКД обязана попасть в PR.
             [IO.File]::WriteAllText($cacheForm, $formDumpV2, $utf8Bom)
             $state = Read-GitStateFile $sb
@@ -5520,6 +5531,7 @@ exit 1
             [IO.File]::WriteAllText((Join-Path $sb 'run.ps1'), $abortStub, $utf8Bom)
             $aborted = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
             Check ($aborted.ExitCode -eq 1) 'оборванный прогон должен вернуть код 1'
+            $stateAfterAbort = [IO.File]::ReadAllText((Join-Path $sb 'git/ext/state.json'), [Text.Encoding]::UTF8)
             # Теперь в temp реально стоят v2 расширения и обработки, причём Конфигуратор выгрузил неизвестный служебный XML-узел.
             $dumps['Адаптация'][$extMod] = 'Процедура Средняя() КонецПроцедуры'
             $comV2 = New-ComState -TempProcessings @($procV2)
@@ -5539,10 +5551,30 @@ exit 1
             # 1. На том же коммите middle: ни PR, ни повторной загрузки (даже при неизвестном XML-шуме в Form.xml, т.к. SHA-256 бинарника совпал!).
             $same = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $comV2
             Check ($same.ExitCode -eq 0 -and ($same.Output -match 'загружать нечего')) 'после обрыва прогона загруженная обработка или расширение вызвали PR или перезагрузку'
-            # 2. В main вышел коммит head (v3 обработки), в temp всё ещё v2 (после обрыва). Восстановим state как сразу после обрыва.
+            # 1б. Если после обрыва вручную поправить расширение и выгрузить в PR,
+            # loadedExtensions для него сбрасывается: повторная выгрузка не плодит коммиты, а возврат к прежней версии обнаруживается.
+            [IO.File]::WriteAllText((Join-Path $sb 'git/ext/state.json'), $stateAfterAbort, $utf8Bom)
+            $dumps['Адаптация'][$extMod] = 'Процедура РучнаяПравка() КонецПроцедуры'
+            $expExt = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{dumps=$dumps} -Com $comV2 -Answers @(
+                @{Kind='confirm'; Header='веткой temp/'; Yes=$true})
+            Check-DeployCommon $expExt -LocksExpected $false
+            $stAfterExp = Read-GitStateFile $sb
+            $stillLoadedExt = ($null -ne $stAfterExp.PSObject.Properties['loadedExtensions']) -and ($null -ne $stAfterExp.loadedExtensions.PSObject.Properties['Адаптация'])
+            Check (-not $stillLoadedExt) 'после выгрузки правок расширения в PR запись loadedExtensions не сброшена'
+            $expRepeat = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{dumps=$dumps} -Com $comV2
+            Check ($expRepeat.ExitCode -eq 0 -and ($expRepeat.Output -match 'выгружать нечего')) 'повторная выгрузка после PR расширения заново нашла правки из-за старого loadedExtensions'
+            # Когда main ушёл дальше от middle, возврат расширения обратно к загруженной версии middle обязан обнаружиться против PR.
             $head = New-GhCommit -Gh $gh -Parent $middle -Changes @(
-                [pscustomobject]@{Path=$epfModule; Bytes=$utf8.GetBytes($printNew + "`n// v3")}) -Message 'Обработка v3'
+                [pscustomobject]@{Path=('extensions/Адаптация/' + $extMod); Bytes=$utf8.GetBytes(([string][char]0xFEFF) + 'Процедура Новая() КонецПроцедуры')},
+                [pscustomobject]@{Path=$epfModule; Bytes=$utf8.GetBytes($printNew + "`n// v3")}) -Message 'Обработка и расширение v3'
             Set-GhBranch -Gh $gh -Branch 'main' -Sha $head
+            $dumps['Адаптация'][$extMod] = 'Процедура Средняя() КонецПроцедуры'
+            $expRevert = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{dumps=$dumps} -Com $comV2 -Answers @(
+                @{Kind='confirm'; Header='веткой temp/'; Yes=$false})
+            Check ($expRevert.ExitCode -eq 0 -and ($expRevert.Output -match 'extensions/Адаптация: изменено 1')) 'возврат расширения к загруженной версии не обнаружился после выгрузки PR'
+            # Восстановим состояние сразу после обрыва (state.json) для следующих проверок.
+            [IO.File]::WriteAllText((Join-Path $sb 'git/ext/state.json'), $stateAfterAbort, $utf8Bom)
+            # 2. В main уже вышел коммит head (v3), в temp всё ещё v2 (после обрыва).
             [IO.File]::WriteAllText((Join-Path $sb 'run.ps1'), $gitRunStub, $utf8Bom)
             $state = Read-GitStateFile $sb
             $state.commit = $base
