@@ -23,6 +23,8 @@ const (
 	arcadeTickInterval = 65 * time.Millisecond
 	arcadeMinWidth     = 58
 	arcadeMinHeight    = 20
+	gateMinWidth       = 36
+	gateMinHeight      = 10
 	easterClicksNeeded = 5
 	easterClickWindow  = 2500 * time.Millisecond
 )
@@ -1427,11 +1429,7 @@ func (g *arcadeGame) gateSummary(m model) string {
 func (g *arcadeGame) view(m model) string {
 	g.buttons = nil
 	if m.width < arcadeMinWidth || m.height < arcadeMinHeight {
-		maxW := max(16, m.width-6)
-		body := styleDialogTitle.Render("CI · ОХОТА НА СЕАНСЫ") + "\n\n" +
-			wrapBlock(fmt.Sprintf("Увеличь окно хотя бы до %d×%d (сейчас %d×%d).", arcadeMinWidth, arcadeMinHeight, m.width, m.height), maxW, styleDim) + "\n" +
-			wrapBlock("Esc — вернуться к гейту", maxW, styleHelp)
-		box := styleArcadeFrame.Render(body)
+		box := renderSquishedArcade(m)
 		g.boxW, g.boxH = lipgloss.Width(box), lipgloss.Height(box)
 		return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, box, lipgloss.WithWhitespaceChars(" "))
 	}
@@ -1798,4 +1796,153 @@ func clampInt(v, lo, hi int) int {
 		return hi
 	}
 	return v
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Клаустрофобия окна: когда терминал сжимают так, что работать невозможно, гейт/корабль «упирается в стены».
+// ---------------------------------------------------------------------------------------------------------------
+
+func isGateSquished(w, h int) bool {
+	return w > 0 && h > 0 && (w < gateMinWidth || h < gateMinHeight)
+}
+
+func squishPushPose(frame int, panic bool) string {
+	step := (frame / 3) % 4
+	if panic {
+		switch step {
+		case 0:
+			return "« (>_<) »"
+		case 1:
+			return "◄ (O_O) ►"
+		case 2:
+			return "« (;_;) »"
+		default:
+			return "◄ (>_<) ►"
+		}
+	}
+	switch step {
+	case 0, 2:
+		return "«═(O_O)═»"
+	case 1:
+		return "◄═(>_<)═►"
+	default:
+		return "◄═(o_o)═►"
+	}
+}
+
+func renderSquishedArcade(m model) string {
+	// Микро-окно: просто плющит без лишних рамок, чтобы строго влезло в m.width × m.height.
+	if m.width < 22 || m.height < 7 {
+		return renderMicroSquish(m.width, m.height, m.frame, "КОРАБЛЬ ПЛЮЩИТ!")
+	}
+	// Стадия 2: сильное сжатие — паника и двойная красная/жёлтая рамка.
+	if m.width < 40 || m.height < 12 {
+		innerW := max(12, m.width-4)
+		pose := squishPushPose(m.frame, true)
+		lines := []string{
+			centerLine(styleBadBold.Render(pose+" НЕ ДАВИ!!"), innerW),
+			centerLine(styleArcadeGold.Render(fmt.Sprintf("Дай %d×%d! (%d×%d)", arcadeMinWidth, arcadeMinHeight, m.width, m.height)), innerW),
+		}
+		if m.height >= 9 {
+			lines = append(lines, centerLine(styleDim.Render("пауза · Esc к гейту"), innerW))
+		}
+		for i := range lines {
+			lines[i] = ansi.Truncate(lines[i], innerW, "")
+		}
+		return styleSquishPanic.Render(strings.Join(lines, "\n"))
+	}
+	// Стадия 1: тесновато — корабль упирается в стены, игра на паузе.
+	innerW := max(20, min(m.width-6, 48))
+	pose := squishPushPose(m.frame, false)
+	lines := []string{
+		centerLine(styleArcadeGold.Render(pose+"  ЭЙ! ТЕСНО ЖЕ!"), innerW),
+		"",
+		centerLine(styleText.Render("Стены давят — сеансы не влезают!"), innerW),
+		centerLine(styleWarn.Render(fmt.Sprintf("Растяни до %d×%d (сейчас %d×%d)", arcadeMinWidth, arcadeMinHeight, m.width, m.height)), innerW),
+		"",
+		centerLine(styleHelp.Render("игра на паузе · Esc — к гейту"), innerW),
+	}
+	if m.height < 15 {
+		lines = []string{
+			centerLine(styleArcadeGold.Render(pose+"  ЭЙ! ТЕСНО ЖЕ!"), innerW),
+			centerLine(styleWarn.Render(fmt.Sprintf("Нужно %d×%d (сейчас %d×%d)", arcadeMinWidth, arcadeMinHeight, m.width, m.height)), innerW),
+			centerLine(styleHelp.Render("пауза · Esc — к гейту"), innerW),
+		}
+	}
+	for i := range lines {
+		lines[i] = ansi.Truncate(lines[i], innerW, "")
+	}
+	return styleSquishWarn.Render(strings.Join(lines, "\n"))
+}
+
+func renderSquishedGate(m model) string {
+	status := ""
+	switch {
+	case m.verdict != "":
+		short, _, _ := strings.Cut(m.verdict, ".")
+		status = short
+	case m.dialog != nil:
+		status = "жду ответа!"
+	case m.running:
+		status = m.spin.View() + " работаю"
+	}
+
+	// Стадия 3: совсем крошечное окно.
+	if m.width < 20 || m.height < 6 {
+		return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center,
+			renderMicroSquish(m.width, m.height, m.frame, "ТЕСНО!!"),
+			lipgloss.WithWhitespaceChars(" "))
+	}
+
+	// Стадия 2: окно критически сжато — паника!
+	if m.width < 28 || m.height < 8 {
+		innerW := max(12, m.width-4)
+		pose := squishPushPose(m.frame, true)
+		lines := []string{
+			centerLine(styleBadBold.Render(pose), innerW),
+			centerLine(styleArcadeGold.Render("ААА! НЕ ЖМИ!"), innerW),
+		}
+		if m.height >= 7 {
+			sub := fmt.Sprintf("тесно %d×%d", m.width, m.height)
+			if status != "" {
+				sub = status
+			}
+			lines = append(lines, centerLine(styleDim.Render(sub), innerW))
+		}
+		for i := range lines {
+			lines[i] = ansi.Truncate(lines[i], innerW, "")
+		}
+		box := styleSquishPanic.Render(strings.Join(lines, "\n"))
+		return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, box, lipgloss.WithWhitespaceChars(" "))
+	}
+
+	// Стадия 1: гейт упирается в стены и просит вернуть воздух.
+	innerW := max(18, m.width-6)
+	pose := squishPushPose(m.frame, false)
+	lines := []string{
+		centerLine(styleArcadeGold.Render(pose+" ЭЙ, НЕ ЖМИ!"), innerW),
+		centerLine(styleText.Render(fmt.Sprintf("Гейту тесно в %d×%d!", m.width, m.height)), innerW),
+		centerLine(styleWarn.Render("Растяни окно, задохнусь!"), innerW),
+	}
+	if status != "" && m.height >= 8 {
+		lines = append(lines, centerLine(styleOk.Render(status), innerW))
+	}
+	for i := range lines {
+		lines[i] = ansi.Truncate(lines[i], innerW, "")
+	}
+	box := styleSquishWarn.Render(strings.Join(lines, "\n"))
+	return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, box, lipgloss.WithWhitespaceChars(" "))
+}
+
+func renderMicroSquish(w, h, frame int, msg string) string {
+	face := "(x_x)"
+	if (frame/2)%2 == 1 {
+		face = "(>_<)"
+	}
+	line1 := ansi.Truncate(styleBadBold.Render(face+" "+msg), max(1, w), "")
+	if h < 2 {
+		return line1
+	}
+	line2 := ansi.Truncate(styleArcadeGold.Render("РАСТЯНИ!"), max(1, w), "")
+	return line1 + "\n" + line2
 }

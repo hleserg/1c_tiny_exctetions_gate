@@ -451,6 +451,9 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.arcade != nil && m.arcade.open {
 			return m, m.arcade.handleMouse(msg, m.width, m.height)
 		}
+		if isGateSquished(m.width, m.height) {
+			return m, nil
+		}
 		if m.arcade != nil && !m.starting && m.testLog.window == nil && msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
 			if m.arcade.registerClick(m.easterClickZone(msg), time.Now()) {
 				return m, m.arcade.openOverlay(m.width, m.height)
@@ -506,8 +509,11 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
-		if m.arcade != nil && !m.starting && m.dialog == nil && m.arcade.feedKonami(msg) {
+		if m.arcade != nil && !m.starting && m.dialog == nil && !isGateSquished(m.width, m.height) && m.arcade.feedKonami(msg) {
 			return m, m.arcade.openOverlay(m.width, m.height)
+		}
+		if isGateSquished(m.width, m.height) {
+			return m, nil
 		}
 		if m.dialog != nil && m.dialog.docked() {
 			switch msg.String() {
@@ -712,6 +718,9 @@ func (m model) View() string {
 	}
 	if m.arcade != nil && m.arcade.open {
 		return m.arcade.view(m)
+	}
+	if isGateSquished(m.width, m.height) {
+		return renderSquishedGate(m)
 	}
 	d := m.dialog
 	if m.testLog.window != nil {

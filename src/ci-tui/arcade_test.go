@@ -399,12 +399,52 @@ func TestArcadeResponsiveLayoutAndMouseButtons(t *testing.T) {
 		}
 	}
 
-	// Слишком узкое окно — без паники и переполнения.
+	// Слишком узкое окно в аркаде — корабль упирается в стены, без паники и переполнения.
+	for _, sz := range [][2]int{{48, 16}, {32, 11}, {20, 6}, {14, 3}} {
+		tiny := arcadeTestModel(t, sz[0], sz[1])
+		tiny, _ = sendKey(tiny, tea.KeyMsg{Type: tea.KeyF9})
+		assertFitsWindow(t, "tiny-arcade", tiny)
+	}
 	tiny := arcadeTestModel(t, 48, 16)
 	tiny, _ = sendKey(tiny, tea.KeyMsg{Type: tea.KeyF9})
-	assertFitsWindow(t, "tiny", tiny)
-	if !strings.Contains(ansi.Strip(tiny.View()), "Увеличь окно") {
-		t.Fatal("в узком окне нет подсказки об увеличении")
+	if !strings.Contains(ansi.Strip(tiny.View()), "ТЕСНО") {
+		t.Fatalf("в тесном окне аркады нет реакции на сжатие:\n%s", ansi.Strip(tiny.View()))
+	}
+}
+
+func TestSquishedGateClaustrophobiaAndSafety(t *testing.T) {
+	// Все стадии сжатия основного экрана ci.exe строго влезают в окно и меняют позу по кадрам.
+	for _, sz := range [][2]int{{34, 12}, {26, 7}, {18, 5}, {12, 2}, {80, 8}} {
+		m := arcadeTestModel(t, sz[0], sz[1])
+		m.frame = 0
+		v1 := ansi.Strip(m.View())
+		assertFitsWindow(t, "squished-gate", m)
+		m.frame = 3
+		v2 := ansi.Strip(m.View())
+		assertFitsWindow(t, "squished-gate-frame3", m)
+		if v1 == v2 {
+			t.Fatalf("окно %v: сжатый экран должен анимироваться между кадрами", sz)
+		}
+	}
+
+	// При открытом вопросе сжатый экран предупреждает «жду ответа!» и не пропускает слепые клики мышью.
+	m := arcadeTestModel(t, 32, 12)
+	m = ask(m, uiEvent{Kind: "confirm", ID: 5, Header: "Оставить?", Yes: "Да", No: "Нет"})
+	view := ansi.Strip(m.View())
+	if !strings.Contains(view, "жду ответа!") {
+		t.Fatalf("при вопросе на сжатом экране должно быть видно «жду ответа!»:\n%s", view)
+	}
+	m = mouse(m, 10, 5, tea.MouseButtonLeft)
+	m, _ = sendKey(m, tea.KeyMsg{Type: tea.KeyEnter})
+	if m.dialog == nil || m.dialog.finished {
+		t.Fatal("слепые клик или Enter по сжатому экрану не должны отвечать на скрытый вопрос")
+	}
+
+	// После растягивания обратно до 80×24 сразу возвращается штатный экран с вопросом.
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 81, Height: 24})
+	m = next.(model)
+	if !strings.Contains(ansi.Strip(m.View()), "Оставить?") {
+		t.Fatal("после растягивания окна вопрос должен снова показаться")
 	}
 }
 

@@ -61,4 +61,6 @@ var (
 	styleArcadeJob    = lipgloss.NewStyle().Foreground(colWarn).Bold(true)
 	styleArcadeCOM    = lipgloss.NewStyle().Foreground(colBad).Bold(true)
 	styleArcadeLock   = lipgloss.NewStyle().Foreground(lipgloss.Color("196")).Bold(true)
+	styleSquishWarn   = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(colWarn).Padding(0, 1)
+	styleSquishPanic  = lipgloss.NewStyle().Border(lipgloss.DoubleBorder()).BorderForeground(colBad).Padding(0, 1)
 )
