@@ -31,6 +31,7 @@ if ($UiChannel) {
 $Root = $PSScriptRoot
 . (Join-Path $Root 'ui.ps1')
 . (Join-Path $Root 'github.ps1')
+. (Join-Path $Root 'operations.ps1')
 . (Join-Path $Root 'operation-report.ps1')
 Initialize-Ui -Channel $UiChannel
 :GateUiWork do {
@@ -207,6 +208,7 @@ function Get-FileSha256 {
 function Install-GateRelease {
     # Скачать комплект релиза, проверить, распаковать в updates\<тег> и поставить его install.ps1 в эту папку.
     param($Release, [string]$Token)
+    Write-OperationEvent $updateOperation 'step' @{title='Скачивание комплекта';step=2;total=5}
     $updates = Join-Path $Root 'updates'
     $dir = Join-Path $updates $Release.Tag
     if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
@@ -215,12 +217,14 @@ function Install-GateRelease {
     Write-UiStyled -Text ("Скачиваю {0} ({1:N1} МБ)..." -f $Release.AssetName, ($Release.Size / 1MB)) -Color 'DarkGray'
     try { $null = Invoke-UpdateHttp -Url $Release.AssetUrl -Accept 'application/octet-stream' -Token $Token -OutFile $zip }
     catch { throw ("Скачивание {0} прервано. Проверьте доступ к файлу релиза и право записи в {1}, затем повторите обновление. {2}" -f $Release.AssetName, $dir, $_.Exception.Message) }
+    Write-OperationEvent $updateOperation 'step' @{title='Проверка комплекта';step=3;total=5}
     if ($Release.Digest -match '^sha256:([0-9a-fA-F]{64})$') {
         $expected = $Matches[1].ToLowerInvariant()
         $actual = Get-FileSha256 $zip
         if ($actual -ne $expected) { throw ("Контрольная сумма SHA-256 файла {0} не совпала. Получено {1}, в релизе {2}. Установщик не запускался. Скачайте комплект повторно через обновление гейта. Если суммы снова различаются, передайте их автору релиза." -f $Release.AssetName, $actual, $expected) }
         Write-UiStyled -Text 'Контрольная сумма совпала.' -Color 'Green'
     }
+    Write-OperationEvent $updateOperation 'step' @{title='Распаковка комплекта';step=4;total=5}
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $unpacked = Join-Path $dir 'kit'
     try { [System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $unpacked, [System.Text.Encoding]::UTF8) }
@@ -232,6 +236,7 @@ function Install-GateRelease {
     # Во время скачивания или распаковки оператор мог нажать «Стоп». Файлы установленной версии пока целы.
     Test-UiStop
     # Работающий ci.exe заменить нельзя, а переименовать - можно: новый ляжет рядом, старый уйдёт при следующем обновлении.
+    Write-OperationEvent $updateOperation 'step' @{title='Установка комплекта';step=5;total=5}
     $exe = Join-Path $Root 'ci.exe'
     if (Test-Path -LiteralPath $exe) {
         $old = Join-Path $Root 'ci.exe.old'
@@ -243,7 +248,11 @@ function Install-GateRelease {
     }
     # Установщик - в этом же процессе: вывод идёт в ci.exe той же кодировкой (дочерний powershell писал бы в OEM).
     Write-UiStyled -Text ("Ставлю {0} в {1}..." -f $Release.Tag, $Root) -Color 'DarkGray'
-    try { & $installer -Target $Root -Unattended }
+    $installArgs = @{Target=$Root;Unattended=$true}
+    if ($updateOperation -and (Get-Command -Name $installer).Parameters.ContainsKey('OperationContext')) {
+        $installArgs['OperationContext'] = $updateOperation
+    }
+    try { & $installer @installArgs }
     catch { throw ("Установщик {0} прервал обновление в {1}. Проверьте причину ниже и повторите установку из того же комплекта. {2}" -f $installer, $Root, $_.Exception.Message) }
     $record = "{0}`t{1:yyyy-MM-dd HH:mm:ss}`t{2}`r`n" -f $Release.Tag, (Get-Date), $env:USERNAME
     [System.IO.File]::AppendAllText((Join-Path $updates 'installed.txt'), $record, (New-Object System.Text.UTF8Encoding($true)))
@@ -256,6 +265,7 @@ if (-not $configPath) { $configPath = Join-Path $Root 'config.psd1' }
 elseif (-not [IO.Path]::IsPathRooted($configPath)) { $configPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($configPath) }
 $exitCode = 0
 $updateReport = $null
+$updateOperation = $null
 $startupLaunch = $null
 $chosen = $null
 $updateOutcome = 'cancelled'
@@ -265,12 +275,15 @@ $targetVersion = $Tag
 $token = ''
 # Просмотр релизов и проверка при старте, если обновления нет, - без отдельного итога.
 if ($Startup) { $startupLaunch = New-GateLaunchMetadata -Operation 'update-gate' }
-elseif (-not $List) { $updateReport = Start-GateOperationReport -Operation 'update-gate' -Config $configPath }
 try {
-    $installed = Get-InstalledVersion
-    if ($installed) { $installedText = $installed }
     if (-not (Test-Path -LiteralPath $configPath)) { throw "Нет файла настроек $configPath. Откройте «Настройки» для создания config.psd1 или укажите существующий файл через -Config." }
     $cfg = Read-UpdateConfig -Path $configPath
+    $updateOperation = Start-GateOperation $cfg $configPath 'update-gate'
+    $script:UiOperation = $updateOperation
+    Write-OperationEvent $updateOperation 'step' @{title='Поиск релизов гейта';step=1;total=5}
+    if (-not ($Startup -or $List)) { $updateReport = Start-GateOperationReport -Operation 'update-gate' -Config $configPath }
+    $installed = Get-InstalledVersion
+    if ($installed) { $installedText = $installed }
     $repo = [string](Get-UpdateSetting $cfg 'UpdateRepo' '')
     if (-not $repo) { throw 'не задан UpdateRepo (владелец/репозиторий с релизами гейта): «Настройки - Обновление гейта и git»' }
     $api = [string](Get-UpdateSetting $cfg 'UpdateApi' 'https://api.github.com')
@@ -288,9 +301,10 @@ try {
             $updateReport = Start-GateOperationReport -Operation 'update-gate' -Config $configPath -Launch $startupLaunch
             $targetVersion = $newest.Version
             if (Confirm-Ui -Question ("Доступен гейт {0}, установлен {1}. Обновить сейчас?" -f $newest.Version, $installed) -Yes 'Обновить' -No 'Продолжить' -DefaultNo) { $chosen = $newest }
-        }
+        } else { $updateOutcome = 'unchanged' }
     }
     elseif ($List) {
+        $updateOutcome = 'completed'
         foreach ($release in $releases) {
             $mark = ''
             $relColor = 'Gray'
@@ -354,6 +368,9 @@ catch {
     $exitCode = 1
 }
 finally {
+    if ($UiStopState.Stopping) { $updateOutcome = 'cancelled' }
+    if ($updateOutcome -eq 'failed') { Write-OperationEvent $updateOperation 'fail' @{status='failed';exitCode=$exitCode} }
+    Write-OperationEvent $updateOperation 'finish' @{status=$updateOutcome;exitCode=$exitCode}
     if ($null -ne $updateReport) {
         if ($null -eq $chosen) {
             $versions = 'До обновления: {0}.' -f $installedText

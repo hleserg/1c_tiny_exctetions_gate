@@ -149,6 +149,7 @@ function Find-Answer {
         if ($rule.Kind -ne $Question.kind) { continue }
         if ($rule.ContainsKey('Header') -and ([string]$Question.header) -notmatch $rule.Header) { continue }
         [void]$Used.Add($i)
+        if ($rule.ContainsKey('BeforeAnswer')) { & $rule.BeforeAnswer }
         $answer = @{}
         if ($rule.ContainsKey('Wait')) { return @{ wait = $true } }
         if ($rule.ContainsKey('Cancel')) { $answer['cancel'] = $true }
@@ -372,15 +373,20 @@ function New-ReportingDeploySandbox {
 
 function Check-OperationDispatch {
     param([string]$Sandbox, [string]$Operation, [string]$Outcome, [string[]]$Details)
-    $events = @(foreach ($file in Get-ChildItem -LiteralPath (Join-Path $Sandbox 'fake-http') -Filter 'dispatch-*.json') {
-        $raw = [System.IO.File]::ReadAllText($file.FullName, $utf8)
-        $message = $raw | ConvertFrom-Json
-        Check (-not ($raw.Contains('test-report-token') -or $raw.Contains('test-report-unlock'))) 'в опубликованном итоге есть секрет'
-        if ($message.client_payload.operation -eq $Operation -and $message.client_payload.outcome -eq $Outcome) {
-            Check ($message.event_type -eq 'gate-run') 'неверный тип события'
-            $message.client_payload
-        }
-    })
+    $deadline = (Get-Date).AddSeconds(30)
+    do {
+        $events = @(foreach ($file in Get-ChildItem -LiteralPath (Join-Path $Sandbox 'fake-http') -Filter 'dispatch-*.json') {
+            $raw = [System.IO.File]::ReadAllText($file.FullName, $utf8)
+            $message = $raw | ConvertFrom-Json
+            Check (-not ($raw.Contains('test-report-token') -or $raw.Contains('test-report-unlock'))) 'в опубликованном итоге есть секрет'
+            if ($message.client_payload.operation -eq $Operation -and $message.client_payload.outcome -eq $Outcome) {
+                Check ($message.event_type -eq 'gate-run') 'неверный тип события'
+                $message.client_payload
+            }
+        })
+        if ($events.Count -and $events.Count -ge [int]$events[0].parts) { break }
+        Start-Sleep -Milliseconds 200
+    } while ((Get-Date) -lt $deadline)
     Check ($events.Count -gt 0) ("нет итога операции {0} со статусом {1}" -f $Operation, $Outcome)
     if (-not $events.Count) { return }
     $sorted = @($events | Sort-Object { [int]$_.part })
@@ -4822,7 +4828,7 @@ function Original-Save-ProcessWindows {
                     Check ($path.StartsWith('operations/')) 'журнал изменил файл другой операции гейта'
                     $body = $utf8.GetString((Get-GhBlob $gh $files[$path]))
                     Check (-not ($body.Contains('tok-git') -or $body.Contains('gate-password') -or $body.Contains('private-text'))) 'в Git попал секрет или причина выпуска'
-                    $body | ConvertFrom-Json
+                    if ($path -match '/\d+-(start|step|result|finish|release|warn|fail|crash|log)\.json$') { $body | ConvertFrom-Json }
                 })
                 $finish = @($events | Where-Object { $_.PSObject.Properties['event'] -and $_.event -eq 'finish' })
                 Check (@($finish | Where-Object { $_.operation -eq 'BaseState' -and $_.status -eq 'completed' }).Count -eq 1) 'нет результата чтения'
@@ -4833,7 +4839,7 @@ function Original-Save-ProcessWindows {
                 # ** Хлебников С.Ю. 20261124 Публикуется результат действий из старого выпуска без служебного стека.
                 $actionDetail = @($events | Where-Object { $_.event -eq 'result' -and $_.PSObject.Properties['actions'] })
                 Check ($actionDetail.Count -eq 1) 'не досланы подробности уже отправленного выпуска'
-                Check ($actionDetail[0].user -ceq 'Пользователь теста' -and $actionDetail[0].reason -ceq 'Профиль не найден (***)') 'нет фактического пользователя или причины'
+                Check (-not $actionDetail[0].PSObject.Properties['user'] -and -not $actionDetail[0].PSObject.Properties['reason']) 'опубликованы имя пользователя или свободный текст диагностики'
                 Check (@($actionDetail[0].actions).Count -eq 1 -and $actionDetail[0].actions[0].status -eq 'failed') 'подмешан результат незаявленного действия'
                 # ** Хлебников С.Ю. 20261124 конец
                 $history = @($events | Where-Object event -eq 'release')
@@ -4896,7 +4902,19 @@ function Original-Save-ProcessWindows {
             $id = ''
             if ($r.RunDir) { $id = Split-Path -Leaf $r.RunDir }
             Check ((Get-GhHead -Gh $gh -Branch 'main').Sha -eq $seed) 'файлы прогона тронули main'
-            $head = (Get-GhHead -Gh $gh -Branch 'gate-runs').Sha
+            $deadline = (Get-Date).AddSeconds(40)
+            do {
+                $head = (Get-GhHead -Gh $gh -Branch 'gate-runs').Sha
+                if ($head -and $r.RunDir) {
+                    $sentState = Join-Path $r.RunDir 'publish.json'
+                    $tree = (Read-GhFakeCommit $gh $head).Files
+                    if ($tree.ContainsKey(('live/{0}.txt' -f $id)) -and [IO.File]::Exists($sentState)) {
+                        $published = [IO.File]::ReadAllText($sentState) | ConvertFrom-Json
+                        if ($published.sent -eq 'final' -and $published.filesSent -eq 'final') { break }
+                    }
+                }
+                Start-Sleep -Milliseconds 200
+            } while ((Get-Date) -lt $deadline)
             Check ([bool]$head) 'нет ветки gate-runs'
             if ($head -and $id) {
                 Check (-not (Get-GhFakeAncestors $gh $head).ContainsKey($seed)) 'ветка gate-runs ответвлена от main, а должна быть сиротой'
@@ -6758,6 +6776,9 @@ $tests = @($tests) + @(. (Join-Path $here 'operation-report.tests.ps1'))
 $tests = @($tests) + @(. (Join-Path $here 'unit-failure-report.tests.ps1'))
 $tests = @($tests) + @(. (Join-Path $here 'run-error-guidance.tests.ps1'))
 $tests = @($tests) + @(. (Join-Path $here 'operator-support.tests.ps1'))
+foreach ($suite in 'telemetry-legacy','telemetry-sender','telemetry-ui','telemetry-entry','telemetry-other') {
+    $tests = @($tests) + @(. (Join-Path $here ($suite + '.tests.ps1')))
+}
 if ($Extra) { $tests = @($tests) + @(. $Extra) }
 
 $selected = @($tests | Where-Object { -not $Only -or $_.Name -like "*$Only*" })

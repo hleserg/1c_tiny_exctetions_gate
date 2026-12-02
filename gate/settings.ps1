@@ -27,6 +27,8 @@ $Root = $PSScriptRoot
 $configPath = Join-Path $Root 'config.psd1'
 
 . (Join-Path $Root 'ui.ps1')
+. (Join-Path $Root 'operation-report.ps1')
+. (Join-Path $Root 'operations.ps1')
 Initialize-Ui -Channel $UiChannel
 :GateUiWork do {
 $UiStopState.Boundary = $true
@@ -40,6 +42,13 @@ if (-not (Test-Path -LiteralPath $configPath)) {
     Write-Host 'config.psd1 не было: создан из config.example.psd1.'
 }
 
+$settingsOperation = $null
+try { $settingsOperation = Start-GateOperation (Read-PublishConfig $configPath) $configPath 'settings' }
+catch { Write-Warning 'Не удалось открыть журнал настроек. Проверьте файлы профиля.' }
+$script:UiOperation = $settingsOperation
+$settingsOutcome = 'failed'
+try {
+Write-OperationEvent $settingsOperation 'step' @{title='Настройки гейта'}
 # Каталог настроек: группа, ключ, тип, описание, значение по умолчанию (как его берут run.ps1 и deploy.ps1, текстом
 # для config.psd1). Типы: str, int, bool, list, enum, pass (файл пароля), ro (только видно, без умолчания).
 $catalog = @(
@@ -119,7 +128,7 @@ $catalog = @(
     @('Обновление гейта и git', 'RunReportRepo', 'str', 'репозиторий GitHub (владелец/имя), куда уходит итог каждого прогона: событие gate-run, комментарий в issue пишет его workflow (раздел 5.22); пусто - не отправлять', ''''''),
     @('Обновление гейта и git', 'RunFilesRepo', 'str', 'репозиторий GitHub (владелец/имя) для файлов каждого прогона: все текстовые файлы папки прогона - в ветку RunFilesBranch, папка runs/<прогон>, ссылка - в итоге (раздел 5.22); только вместе с RunReportRepo, тот же токен с Contents: write; пусто - не выкладывать', ''''''),
     @('Обновление гейта и git', 'RunFilesBranch', 'str', 'ветка для файлов прогонов в RunFilesRepo: отдельная, гейт создаёт её сам сиротой (не main - там PR и проверки)', '''gate-runs'''),
-    @('Обновление гейта и git', 'RunProgressToGit', 'bool', 'отправлять последние строки журнала во время прогона при настроенном RunFilesRepo', '$false'),
+    @('Обновление гейта и git', 'RunProgressToGit', 'bool', 'публиковать текущие шаги, ожидания и состояние долгих операций в закрытом RunFilesRepo', '$false'),
     @('Обновление гейта и git', 'UpdateTagPrefix', 'str', 'начало тегов релизов гейта', '''gate-'''),
     @('Приёмка поставок', 'DeliveryInboxDir', 'str', '«Входящие»: бинарники и папки комплектов подрядчика для приёмки через git (раздел 5.26); не внутри inbox', '''Входящие'''),
     @('Приёмка поставок', 'DeliveryDir', 'str', 'реестр поставок: оригиналы, SHA-256, история версий, решения, отчёты', '''deliveries'''),
@@ -345,14 +354,15 @@ function Edit-Setting {
 function Show-Canary {
     # Временная кнопка: открыть канарейку в temp в режиме демонстрации, чтобы посмотреть её экран: успех или
     # провал выбирается случайно, сервер не вызывается, на гейт не влияет. 1С канарейка закрывает сама.
+    Write-OperationEvent $settingsOperation 'step' @{title='Демонстрация канареечного входа';stage='canary'}
     $cfgNow = Read-SettingsConfig
     $binDir = [string]$cfgNow['V8Bin']
     $client = Join-Path $binDir '1cv8c.exe'
-    if (-not $binDir -or -not (Test-Path -LiteralPath $client)) { Show-UiTitle -Text ("Тонкий клиент не найден по пути {0}. Укажите в V8Bin папку bin установленной платформы 1С." -f $client) -Kind 'warn'; return }
+    if (-not $binDir -or -not (Test-Path -LiteralPath $client)) { Write-OperationEvent $settingsOperation 'warn' @{stage='canary'}; Show-UiTitle -Text ("Тонкий клиент не найден по пути {0}. Укажите в V8Bin папку bin установленной платформы 1С." -f $client) -Kind 'warn'; return }
     $epf = [string]$cfgNow['CanaryEpf']
     if (-not $epf) { $epf = 'tools\Канарейка.epf' }
     if (-not [System.IO.Path]::IsPathRooted($epf)) { $epf = Join-Path $Root $epf }
-    if (-not (Test-Path -LiteralPath $epf)) { Show-UiTitle -Text ("Нет обработки канарейки: {0}" -f $epf) -Kind 'warn'; return }
+    if (-not (Test-Path -LiteralPath $epf)) { Write-OperationEvent $settingsOperation 'warn' @{stage='canary'}; Show-UiTitle -Text ("Нет обработки канарейки: {0}" -f $epf) -Kind 'warn'; return }
     $arguments = New-Object System.Collections.Generic.List[string]
     $arguments.Add('ENTERPRISE')
     $arguments.Add(('/S"{0}\{1}"' -f $cfgNow['Server'], $cfgNow['Base']))
@@ -395,10 +405,12 @@ function Show-Canary {
         Show-UiTitle -Text ("Канарейка открылась в {0} за {1} с: смотри окно 1С. Посидит, «проверит» и случайно покажет успех (улетит) или провал, потом закроет 1С сама." -f $cfgNow['Base'], [int]$watch.Elapsed.TotalSeconds) -Kind 'ok'
     }
     elseif ($process.HasExited) {
+        Write-OperationEvent $settingsOperation 'fail' @{stage='canary'}
         Show-UiTitle -Text ("1С закрылась, не открыв канарейку (код {0}): вход в {1} не прошёл." -f $process.ExitCode, $cfgNow['Base']) -Kind 'bad' `
             -More @('частая причина - блокировка начала сеансов: нужен её код в настройке UnlockCode (Базы)', 'или пароль AdminUser / AdminPassFile (Пользователи и пароли)')
     }
     else {
+        Write-OperationEvent $settingsOperation 'warn' @{stage='canary'}
         Show-UiTitle -Text ("За {0} с канарейка так и не открылась: смотри окно 1С - там, скорее всего, вопрос или ошибка входа." -f [int]$watch.Elapsed.TotalSeconds) -Kind 'warn' `
             -More @('если это «начало сеансов запрещено» - задай код в настройке UnlockCode (Базы)')
     }
@@ -497,5 +509,11 @@ while ($true) {
 }
 if ($script:SettingsBackupDone) { Write-UiStyled -Text ("Настройки сохранены в {0}, прежний файл - config.psd1.bak." -f $configPath) -Color 'Green' }
 else { Write-UiStyled -Text 'Настройки не менялись.' -Color 'DarkGray' }
+$settingsOutcome = 'completed'
+} finally {
+    if ($UiStopState.Stopping) { $settingsOutcome = 'cancelled' }
+    if ($settingsOutcome -eq 'failed') { Write-OperationEvent $settingsOperation 'fail' @{status='failed'} }
+    Write-OperationEvent $settingsOperation 'finish' @{status=$settingsOutcome}
+}
 } while ($false)
 if ($UiStopState.Stopping) { throw [OperationCanceledException]::new('остановлено из интерфейса ci.exe') }

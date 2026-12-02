@@ -14,7 +14,8 @@
 #>
 param(
     [string]$Target = '',
-    [switch]$Unattended
+    [switch]$Unattended,
+    [Parameter(DontShow)]$OperationContext = $null
 )
 
 Set-StrictMode -Version 2.0
@@ -23,6 +24,7 @@ $source = Join-Path $PSScriptRoot 'ci'
 if (-not (Test-Path -LiteralPath (Join-Path $source 'run.ps1'))) {
     throw "Рядом с install.ps1 нет папки ci с гейтом. Запускай из распакованного архива ci-gate_<версия>.zip."
 }
+$installOperation = $OperationContext
 $utf8Bom = New-Object System.Text.UTF8Encoding($true)
 
 function Read-Answer {
@@ -41,11 +43,23 @@ function Read-YesNo {
     if ($Unattended) { return $Default }
     $hint = 'Д/н'
     if (-not $Default) { $hint = 'д/Н' }
+    $answerCode = 'interrupted'
+    $selected = @()
+    $waitId = [guid]::NewGuid().ToString('N')
+    if ($installOperation) { Write-OperationEvent $installOperation 'step' @{status='waitingForOperator';waitId=$waitId;question=$Question;questionKind='confirm';options=@('Да','Нет')} }
+    try {
     while ($true) {
         $answer = Read-Host ("{0} ({1})" -f $Question, $hint)
-        if ([string]::IsNullOrWhiteSpace($answer)) { return $Default }
-        if ($answer -match '^(д|y|да|yes)$') { return $true }
-        if ($answer -match '^(н|n|нет|no)$') { return $false }
+        if ([string]::IsNullOrWhiteSpace($answer)) { $yes = $Default }
+        elseif ($answer -match '^(д|y|да|yes)$') { $yes = $true }
+        elseif ($answer -match '^(н|n|нет|no)$') { $yes = $false }
+        else { continue }
+        $answerCode = 'answered'
+        $selected = @(if ($yes) { 0 } else { 1 })
+        return $yes
+    }
+    } finally {
+        if ($installOperation) { Write-OperationEvent $installOperation 'step' @{status='resumed';waitId=$waitId;answer=$answerCode;selected=$selected} }
     }
 }
 
@@ -141,6 +155,21 @@ Write-Host ''
 # 1. Папка установки и копирование.
 if (-not $Target) { $Target = Read-Answer 'Папка установки' 'C:\ci' }
 $Target = [System.IO.Path]::GetFullPath($Target)
+# Профиль установленного гейта задаёт ветку и каталог. Код отправщика всегда берём из комплекта.
+$installConfig = Join-Path $Target 'config.psd1'
+if (-not $OperationContext -and [IO.File]::Exists($installConfig)) {
+    try {
+        . (Join-Path $source 'operation-report.ps1')
+        . (Join-Path $source 'operations.ps1')
+        $script:GateReportSettingsRoot = $Target
+        $installSettings = Read-PublishConfig $installConfig
+        $installOperation = Start-GateOperation $installSettings $installConfig 'install-gate' -LocalOnly
+        if ($installOperation) { Start-OperationSender $installSettings $installConfig -InstalledRoot $Target }
+    } catch { Write-Warning 'Не удалось открыть журнал установки. Проверьте профиль и права на каталог операций.' }
+}
+$installStatus = 'failed'
+try {
+if ($installOperation) { Write-OperationEvent $installOperation 'step' @{stage='runtime';title='Проверка и установка среды выполнения'} }
 New-Item -ItemType Directory -Path $Target -Force | Out-Null
 $runtimeSource = Join-Path $source 'runtime'
 if (Test-Path -LiteralPath $runtimeSource) { Install-GatePythonRuntime $runtimeSource (Join-Path $Target 'runtime') }
@@ -148,6 +177,7 @@ if (Test-Path -LiteralPath $runtimeSource) { Install-GatePythonRuntime $runtimeS
 $keep = @('runtime', 'config.psd1', 'config.psd1.bak', 'runs', 'baseline', 'stats', 'inbox', 'secrets', 'deploy', 'kit', 'nightly', 'state', 'out', 'tests-runs', 'migration-runs')
 # Файлы тестовых расширений (tests\<имя>) из поставки заменяют прежние целиком: удалённый в поставке модуль не должен
 # остаться. Прежняя папка (могла быть забрана из temp и ещё не отправлена) - в tests\.old\<имя>_<время>.
+if ($installOperation) { Write-OperationEvent $installOperation 'step' @{stage='copy';title='Копирование файлов комплекта'} }
 $kitTests = Join-Path $source 'tests'
 if (Test-Path -LiteralPath $kitTests) {
     foreach ($testDir in @(Get-ChildItem -LiteralPath $kitTests -Directory)) {
@@ -253,6 +283,7 @@ else {
     Write-Host ("Записал {0}" -f $configPath) -ForegroundColor Green
 }
 
+if ($installOperation) { Write-OperationEvent $installOperation 'step' @{stage='processors';title='Подготовка обработок'} }
 # 3. Обработки: выгрузки в файлы лежат в epf рядом с install.cmd, собирает их конфигуратор тестовой базы.
 $epfSource = Join-Path $PSScriptRoot 'epf'
 $tools = Join-Path $Target 'tools'
@@ -284,12 +315,13 @@ if ((Test-Path -LiteralPath $epfSource) -and -not $Unattended) {
                     '/LoadExternalDataProcessorOrReportFromFiles', ('"{0}"' -f $xml), ('"{0}"' -f $epf), '/Out', ('"{0}"' -f $log))
                 $process = Start-Process -FilePath $v8 -ArgumentList ($arguments -join ' ') -PassThru -Wait
                 if ($process.ExitCode -eq 0 -and (Test-Path -LiteralPath $epf)) { Write-Host ("Собрана {0}" -f $epf) -ForegroundColor Green }
-                else { Write-Host ("Не собралась {0} (код {1}), лог: {2}" -f $processor.Epf, $process.ExitCode, $log) -ForegroundColor Yellow }
+                else { if ($installOperation) { Write-OperationEvent $installOperation 'warn' @{stage='processors'} }; Write-Host ("Не собралась {0} (код {1}), лог: {2}" -f $processor.Epf, $process.ExitCode, $log) -ForegroundColor Yellow }
             }
         }
     }
 }
 
+if ($installOperation) { Write-OperationEvent $installOperation 'step' @{stage='check';title='Проверка установленных скриптов'} }
 # 4. PATH пользователя и проверка скриптов.
 $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
 if (@($userPath -split ';' | Where-Object { $_.TrimEnd('\') -ieq $Target.TrimEnd('\') }).Count -eq 0) {
@@ -297,9 +329,17 @@ if (@($userPath -split ';' | Where-Object { $_.TrimEnd('\') -ieq $Target.TrimEnd
     Write-Host ("Добавил {0} в PATH пользователя: в новом окне PowerShell работают ci, gate, deploy, report." -f $Target) -ForegroundColor Green
 }
 & (Join-Path $Target 'check.ps1')
+if ($LASTEXITCODE -ne 0) { throw 'Проверка установленных скриптов завершилась ошибкой. Проверьте вывод check.ps1.' }
 
 Write-Host ''
 Write-Host 'Готово.' -ForegroundColor Green
 if ($configFresh) { Write-Host '  Остальные настройки (канарейка, самопроверка, таймауты): settings.cmd или ci -> Настройки.' }
 Write-Host '  Проверить гейт без 1С: test.cmd. Начать работу: ci (экран) или gate (консоль).'
 Write-Host ("  Руководство: {0}" -f (Join-Path $Target 'readme.txt'))
+$installStatus = 'completed'
+} finally {
+    if ($installOperation -and -not $OperationContext) {
+        if ($installStatus -eq 'failed') { Write-OperationEvent $installOperation 'fail' @{status='failed'} }
+        Write-OperationEvent $installOperation 'finish' @{status=$installStatus}
+    }
+}

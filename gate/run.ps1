@@ -156,7 +156,9 @@ param(
     [switch]$KeepFailures,
 
     [Parameter(ParameterSetName = 'Password', Mandatory = $true)]
-    [string]$SavePassword
+    [string]$SavePassword,
+
+    [Parameter(DontShow)][string]$ParentOperationId = ''
 )
 
 Set-StrictMode -Version 2.0
@@ -200,6 +202,8 @@ $script:GateActionsNeeded = $false
 $script:PlanActionsDir = ''
 # Итог прогона в GitHub (publish.ps1, настройка RunReportRepo): папка прогона, когда она есть и отправка включена.
 $script:PublishRunDir = ''
+$script:GateOperation = $null
+$script:RunTelemetry = $null
 $script:ResumeReport = $null
 $script:MaskValues = @()
 
@@ -208,6 +212,7 @@ $script:MaskValues = @()
 # что идентификатор ошибки совпадает с её текстом.
 trap {
     Write-Host ''
+    $runFault = $_
     $reason = $_.Exception.Message
     if (Get-Command Protect-GateReportText -CommandType Function -ErrorAction SilentlyContinue) {
         $reason = Protect-GateReportText -Text $reason -LiteralValues $script:MaskValues
@@ -230,6 +235,18 @@ trap {
             if ($hasUiTrap) { Write-UiStyled -Text $logHint -Color 'Yellow' } else { Write-Host $logHint -ForegroundColor Yellow }
         } catch { }
     }
+    if ($script:RunTelemetry) {
+        $cancelled = $_.Exception -is [OperationCanceledException] -or $reason -like 'Продолжение отменено:*' -or $reason -eq 'остановлено из интерфейса ci.exe'
+        if ($cancelled) { Complete-RunTelemetry 'cancelled' 1 }
+        elseif ([string]$runFault.FullyQualifiedErrorId -eq $runFault.Exception.Message) {
+            Write-OperationEvent $script:RunTelemetry 'fail' @{status='failed'}
+            Complete-RunTelemetry 'failed' 1
+        }
+        else {
+            Write-OperationEvent $script:RunTelemetry 'crash' @{status='crashed'}
+            Complete-RunTelemetry 'crashed' 1
+        }
+    }
     if ($script:PublishRunDir) { Invoke-RunPublish -Stage 'crash' -Message $reason }
     elseif ($null -ne $script:ResumeReport) {
         $outcome = 'failed'
@@ -242,6 +259,40 @@ trap {
 $Root = $PSScriptRoot
 . (Join-Path $Root 'cluster-target.ps1')
 . (Join-Path $Root 'operation-report.ps1')
+. (Join-Path $Root 'operations.ps1')
+
+function Start-RunTelemetry {
+    param([string]$Name)
+    $script:RunTelemetry = Start-GateOperation $cfg $configPath $Name $ParentOperationId
+    $script:GateOperation = $script:RunTelemetry
+    $script:UiOperation = $script:RunTelemetry
+    Write-OperationEvent $script:RunTelemetry 'step' @{stage='prepare';title='Подготовка прогона'}
+}
+
+function Complete-RunTelemetry {
+    param([string]$Status, [int]$Code)
+    if (-not $script:RunTelemetry) { return }
+    $fields = @{status=$Status;exitCode=$Code}
+    if ($script:PublishRunDir) {
+        $id = [IO.Path]::GetFileName($script:PublishRunDir)
+        $fields.artifacts = @("live/$id.txt")
+        $readme = "runs/$id/README.md"
+        $delivered = $false
+        $receipt = Join-Path $script:PublishRunDir 'publish.json'
+        if ([IO.File]::Exists($receipt)) {
+            try {
+                $state = [IO.File]::ReadAllText($receipt) | ConvertFrom-Json
+                $delivered = [bool]($state.PSObject.Properties['filesSent'] -and $state.filesSent)
+            } catch { }
+        }
+        if ($delivered) { $fields.artifacts += $readme }
+        else { $fields.pendingArtifacts = @($readme) }
+    }
+    Write-OperationEvent $script:RunTelemetry 'finish' $fields
+    $script:RunTelemetry = $null
+    $script:GateOperation = $null
+    $script:UiOperation = $null
+}
 # Версия гейта - из заголовка этого файла (её ставит сборщик); показывается в меню у «Обновить гейт».
 $script:GateVersion = 'неизвестна'
 $gateVersionFound = [regex]::Match((@(Get-Content -LiteralPath $PSCommandPath -Encoding UTF8 -TotalCount 80) -join "`n"), 'Версия (\d{8}\.\d{6})\.')
@@ -280,6 +331,9 @@ function Get-MaskedLine {
 
 function Write-RunLog {
     param([string]$Text)
+    if ($script:GateOperation -and (Get-Command Write-UiTelemetryLog -CommandType Function -ErrorAction SilentlyContinue)) {
+        Write-UiTelemetryLog -Operation $script:GateOperation -Text $Text
+    }
     $stamp = Get-Date -Format 'HH:mm:ss'
     [System.IO.File]::AppendAllText($script:RunLogPath, ("{0} {1}`r`n" -f $stamp, (Get-MaskedLine $Text)), $Utf8Bom)
 }
@@ -290,16 +344,20 @@ function Invoke-RunPublish {
     param([string]$Stage = 'final', [string]$Message = '', [switch]$Pending)
     try {
         if ($null -eq (Get-Variable -Name cfg -Scope Script -ErrorAction SilentlyContinue)) { return }
-        if (-not [string](Get-Setting $cfg 'RunReportRepo' '') -and -not ($Pending -and $cfg['PublishOperations'])) { return } # ** Хлебников С.Ю. 20261124
+        if (-not [string](Get-Setting $cfg 'RunReportRepo' '') -and -not ($Pending -and ($cfg['PublishOperations'] -or $cfg['RunProgressToGit']))) { return } # ** Хлебников С.Ю. 20261124
         $publishScript = Join-Path $Root 'publish.ps1'
         if (-not (Test-Path -LiteralPath $publishScript)) { return }
-        if ($Pending) { & $publishScript -Pending -Config $configPath; return }
+        if ($Pending) { Start-GatePendingReports $configPath; return }
         if (-not $script:PublishRunDir) {
             # Не удалось записать метку передачи: итог останется в исходной папке операции.
             if ($Stage -eq 'final' -and $null -ne $script:ResumeReport) {
                 $text = Get-Content -LiteralPath (Join-Path $RunDir 'summary.txt') -Encoding UTF8 -Raw
                 Complete-GateOperation -Context $script:ResumeReport -Outcome $verdict -Text $text
             }
+            return
+        }
+        if (Test-GateBackgroundReport $cfg) {
+            Add-GateRunReportRequest $script:PublishRunDir $Stage $Message $configPath $cfg
             return
         }
         if ($Stage -eq 'crash' -and $UiStopState.Stopping) {
@@ -606,6 +664,7 @@ function Add-StepResult {
         from    = $From
     }
     $script:Steps.Add($step)
+    Write-UiTelemetryResult -Title $Name -Status $Status -Seconds $Seconds
     if ($script:StepsLogPath) {
         try { [System.IO.File]::AppendAllText($script:StepsLogPath, ((ConvertTo-Json -InputObject $step -Compress -Depth 3) + "`r`n"), $Utf8Bom) } catch { }
     }
@@ -2594,7 +2653,15 @@ function Invoke-AcceptBaseline {
         if ($null -eq $MenuRun -or $outcome -eq 'cancelled') { throw }
         Write-Host ('  Не принято: {0}' -f $detail) -ForegroundColor Red
     }
-    finally { Complete-GateOperation -Context $report -Outcome $outcome -Text $detail }
+    finally {
+        if ($script:GateOperation -and $script:GateOperation.Name -eq 'accept') {
+            $script:GateOperation.FinalStatus = $outcome
+            if ($null -eq $MenuRun) {
+                Write-OperationEvent $script:GateOperation 'finish' @{status=$outcome}
+            }
+        }
+        Complete-GateOperation -Context $report -Outcome $outcome -Text $detail
+    }
 }
 
 $configPath = $Config
@@ -2607,6 +2674,12 @@ if ($Resume) {
     if ($FromStep) { Add-GateOperationLine -Context $script:ResumeReport -Text ('Выбран шаг: {0}' -f $FromStep) }
 }
 if ($PSCmdlet.ParameterSetName -eq 'Accept') {
+    try {
+        if (Test-Path -LiteralPath $configPath) {
+            $cfg = Read-PublishConfig $configPath
+            $script:GateOperation = Start-GateOperation $cfg $configPath 'accept' $ParentOperationId
+        }
+    } catch { Write-Warning 'Не удалось открыть журнал принятия эталона.' }
     Invoke-AcceptBaseline -RunPath $AcceptBaseline -KeepFailures:$KeepFailures
     exit 0
 }
@@ -2639,6 +2712,18 @@ if (Test-Path -LiteralPath $siteConfigPath) {
         if ($script:SiteSettingKeys -notcontains 'CheckConfigFlags') { $script:SiteSettingKeys += 'CheckConfigFlags' }
     }
     # ** Хлебников С.Ю. 20261202 конец
+}
+
+. (Join-Path $Root 'ui.ps1')
+Initialize-Ui -Channel $UiChannel
+$menuKeys = @($PSBoundParameters.Keys | Where-Object { $_ -notin @('UiChannel','CheckUpdate') })
+$showMainMenu = $PSCmdlet.ParameterSetName -eq 'Run' -and $menuKeys.Count -eq 0 -and (Test-UiCanAsk)
+if (-not $showMainMenu) {
+    $runOperationName = 'run'
+    if ($Resume) { $runOperationName = 'run-resume' }
+    elseif ($Tests) { $runOperationName = 'unit-' + $Tests.ToLowerInvariant() }
+    elseif ($SelfCheckGroup) { $runOperationName = 'selfcheck-group' }
+    Start-RunTelemetry $runOperationName
 }
 
 $script:Server = [string](Get-Setting $cfg 'Server' '')
@@ -2721,8 +2806,6 @@ function Test-DeliveryPath {
 . (Join-Path $Root 'locks.ps1')
 . (Join-Path $Root 'canary-users.ps1')
 . (Join-Path $Root 'post-update.ps1')
-. (Join-Path $Root 'ui.ps1')
-Initialize-Ui -Channel $UiChannel
 :GateUiWork do {
 $UiStopState.Boundary = $true
 Test-UiStop
@@ -3720,6 +3803,8 @@ function Select-ResumeStart {
 
 function Read-MenuResumeRequest {
     param([string]$Dir, $InboxList)
+    $sourceOperation = $script:GateOperation
+    Start-RunTelemetry 'run-resume'
     $script:ResumeReport = Start-GateOperationReport -Operation 'resume' -Config $configPath
     Add-GateOperationLine -Context $script:ResumeReport -Text ('Продолжение прогона {0}' -f $Dir)
     if (-not $PSBoundParameters.ContainsKey('InboxList')) { $InboxList = Get-InboxList }
@@ -3728,6 +3813,9 @@ function Read-MenuResumeRequest {
         $reason = 'Продолжить прогон {0} нельзя: {1}' -f (Split-Path -Leaf $Dir), $plan.Reason
         Complete-GateOperation -Context $script:ResumeReport -Outcome 'failed' -Text $reason
         $script:ResumeReport = $null
+        Complete-RunTelemetry 'failed' 1
+        $script:GateOperation = $sourceOperation
+        $script:UiOperation = $sourceOperation
         Write-Host ('  ' + $reason) -ForegroundColor Yellow
         Wait-UiAcknowledge
         return $null
@@ -3736,6 +3824,9 @@ function Read-MenuResumeRequest {
     if ($null -eq $request) {
         Complete-GateOperation -Context $script:ResumeReport -Outcome 'cancelled' -Text 'Выбор шага для продолжения отменён.'
         $script:ResumeReport = $null
+        Complete-RunTelemetry 'cancelled' 0
+        $script:GateOperation = $sourceOperation
+        $script:UiOperation = $sourceOperation
     }
     return $request
 }
@@ -4653,6 +4744,7 @@ function Invoke-UtChild {
     # Служебный запуск гейта для тестов (run.ps1 -Tests ...) - тем же каналом ci.exe; потом посмотреть итог.
     param([string]$Mode, [string]$Filter = '')
     $childArgs = @{ Tests = $Mode }
+    if ($script:GateOperation) { $childArgs['ParentOperationId'] = [IO.Path]::GetFileName($script:GateOperation.Dir) }
     if ($Filter) { $childArgs['TestFilter'] = $Filter }
     if ($UiChannel) { $childArgs['UiChannel'] = $UiChannel }
     try { & (Join-Path $Root 'run.ps1') @childArgs }
@@ -4853,7 +4945,6 @@ function Show-UtMenu {
 
 #endregion
 
-. (Join-Path $Root 'operations.ps1') # ** Хлебников С.Ю. 20261124 Журнал действий основного меню.
 # Итоги прежних прогонов, которые не ушли в GitHub (прогон оборвался, не было связи), - до всего остального.
 if (-not ($Tests -or $SelfCheckGroup)) { Invoke-RunPublish -Pending } # ** Хлебников С.Ю. 20261120 служебные запуски не публикуются
 
@@ -4881,8 +4972,7 @@ function Invoke-MenuUpdate {
 }
 
 # Меню - при запуске без ключей (ключ -UiChannel от ci.exe не в счёт).
-$menuKeys = @($PSBoundParameters.Keys | Where-Object { $_ -ne 'UiChannel' -and $_ -ne 'CheckUpdate' })
-if ($PSCmdlet.ParameterSetName -eq 'Run' -and $menuKeys.Count -eq 0 -and (Test-UiCanAsk)) {
+if ($showMainMenu) {
     $choice = ''
     if ($CheckUpdate -and $UiChannel -and (Get-Setting $cfg 'CheckUpdatesOnStartup' $true) -and [string](Get-Setting $cfg 'UpdateRepo' '')) { Invoke-MenuUpdate -Startup }
     # Слоты меню: порядок строк - порядок пунктов на экране, у пункта - группа и своя клавиша. Клавиша не зависит от
@@ -5056,7 +5146,8 @@ if ($PSCmdlet.ParameterSetName -eq 'Run' -and $menuKeys.Count -eq 0 -and (Test-U
         $previousOperation = $script:UiOperation
         $menuOperation = $null
         $menuStatus = 'closed'
-        if ($choice -in @('update','settings','accept','stats','tests','runs')) {
+        if ($choice -in @('asis','kit')) { Start-RunTelemetry 'run' }
+        if ($choice -in @('accept','stats','tests','runs')) {
             $menuOperation = Start-GateOperation $cfg $configPath $choice
             $script:GateOperation = $menuOperation
             $script:UiOperation = $menuOperation
@@ -5217,9 +5308,17 @@ if ($PSCmdlet.ParameterSetName -eq 'Run' -and $menuKeys.Count -eq 0 -and (Test-U
         # ** Хлебников С.Ю. 20261124 Записываем также выход из пункта меню и исключение.
         } catch { $menuStatus = 'failed'; throw }
         finally {
-            if ($menuOperation) { Write-OperationEvent $menuOperation 'finish' @{status=$menuStatus} }
-            $script:GateOperation = $previousOperation
-            $script:UiOperation = $previousOperation
+            if ($menuOperation) {
+                if ($menuOperation.FinalStatus) { $menuStatus = $menuOperation.FinalStatus }
+                Write-OperationEvent $menuOperation 'finish' @{status=$menuStatus}
+            }
+            if ($script:RunTelemetry) {
+                $script:GateOperation = $script:RunTelemetry
+                $script:UiOperation = $script:RunTelemetry
+            } else {
+                $script:GateOperation = $previousOperation
+                $script:UiOperation = $previousOperation
+            }
         }
         # ** Хлебников С.Ю. 20261124 конец
     }
@@ -5233,7 +5332,7 @@ if ($PSCmdlet.ParameterSetName -eq 'Run' -and $menuKeys.Count -eq 0 -and (Test-U
         while ($true) {
             $kitGroups = @($shown | ForEach-Object { @($_.Names) -join '|' })
             $picked = Select-UiMany -Header 'Что грузим в erp_temp' -Items $labels -Preselected $preselected -Notes $notes -Groups $kitGroups
-            if ($null -eq $picked) { Write-Host 'Отмена.'; exit 0 }
+            if ($null -eq $picked) { Complete-RunTelemetry 'cancelled' 0; Write-Host 'Отмена.'; exit 0 }
             $selectedItems = @($picked | ForEach-Object { $shown[$_] })
             $seen = @{}
             $clash = ''
@@ -5291,14 +5390,24 @@ $timeoutCheckSec = 60 * [int](Get-Setting $cfg 'TimeoutCheckMin' 120)
 
 $runId = Get-Date -Format 'yyyyMMdd-HHmmss'
 $runsRoot = Resolve-RootPath ([string](Get-Setting $cfg 'RunsDir' 'runs'))
-# Имя прогона - время до секунды. Два прогона в одну секунду (продолжение сразу за прогоном) - второй ждёт следующую.
-while (-not $Tests -and -not $SelfCheckGroup -and (Test-Path -LiteralPath (Join-Path $runsRoot $runId))) { Start-Sleep -Milliseconds 300; $runId = Get-Date -Format 'yyyyMMdd-HHmmss' }
-$RunDir = Join-Path $runsRoot $runId
+# Захватываем имя атомарно: два процесса в одну секунду не должны писать в один журнал.
+if (-not $Tests -and -not $SelfCheckGroup) {
+    $null = [IO.Directory]::CreateDirectory($runsRoot)
+    while ($true) {
+        $runId = Get-Date -Format 'yyyyMMdd-HHmmss'
+        $RunDir = Join-Path $runsRoot $runId
+        try { New-Item -ItemType Directory -Path $RunDir -ErrorAction Stop | Out-Null; break }
+        catch [IO.IOException] {
+            if (-not [IO.Directory]::Exists($RunDir)) { throw }
+            Start-Sleep -Milliseconds 200
+        }
+    }
+}
 # Служебные запуски для тестов (-Tests) - в tests-runs: в список прогонов гейта и в эталон они не попадают.
 if ($Tests) { $RunDir = Join-Path (Resolve-RootPath 'tests-runs') ('{0}-{1}' -f $runId, $Tests.ToLowerInvariant()) }
 # ** Хлебников С.Ю. 20261120 Замеры одной группы самопроверки (-SelfCheckGroup) - в selfcheck-runs: имя папки - время запуска.
 if ($SelfCheckGroup) { $RunDir = Join-Path (Resolve-RootPath 'selfcheck-runs') $runId }
-New-Item -ItemType Directory -Path $RunDir -Force | Out-Null
+if ($Tests -or $SelfCheckGroup) { New-Item -ItemType Directory -Path $RunDir -Force | Out-Null }
 $script:RunLogPath = Join-Path $RunDir 'run.log'
 if ($UiChannel) { Send-UiEvent @{ kind = 'run-log'; text = $script:RunLogPath } }
 $script:Steps = New-Object System.Collections.Generic.List[object]
@@ -5306,6 +5415,11 @@ $script:Steps = New-Object System.Collections.Generic.List[object]
 $kitItems = @()
 $kitProcessings = @()
 if (-not ($Tests -or $SelfCheckGroup)) {
+    if ($ParentOperationId -cmatch '^\d{8}-\d{6}-[a-f0-9]{32}$') {
+        try { [IO.File]::WriteAllText((Join-Path $RunDir 'parent-operation.id'), $ParentOperationId) }
+        catch { Write-Warning 'Не удалось записать связь прогона с вызывающей операцией.' }
+    }
+    Write-OperationEvent $script:RunTelemetry 'step' @{run=$runId;stage='prepare';title='Подготовка прогона';artifacts=@("live/$runId.txt")}
     $script:StepsLogPath = Join-Path $RunDir 'steps.jsonl'
     $script:RunState = [ordered]@{
         version = 1; runId = $runId; baseKey = $baseKey; gateVersion = $script:GateVersion
@@ -5337,7 +5451,7 @@ if (-not ($Tests -or $SelfCheckGroup)) {
             if ($null -ne $script:ResumeReport) { $script:ResumeReport.Done = $false }
             Write-Host ('Не записаны сведения о запуске гейта: {0}' -f $_.Exception.Message) -ForegroundColor Yellow
         }
-        if ($script:PublishRunDir -and (Get-Setting $cfg 'RunProgressToGit' $false) -and [string](Get-Setting $cfg 'RunFilesRepo' '')) {
+        if (-not $script:RunTelemetry -and $script:PublishRunDir -and (Get-Setting $cfg 'RunProgressToGit' $false) -and [string](Get-Setting $cfg 'RunFilesRepo' '')) {
             try {
                 # Задание принадлежит процессу прогона. Сетевое ожидание не задерживает проверки 1С.
                 $null = Start-Job -ArgumentList (Join-Path $Root 'publish.ps1'), $configPath, $RunDir -ScriptBlock {
@@ -7601,6 +7715,7 @@ function Start-CheckedStateSnapshot {
     $checkedFile = Join-Path $RunDir 'checked-state.json'
     $snapshotLog = Join-Path $RunDir 'checked-state.log'
     $snapshotArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f (Join-Path $Root 'deploy.ps1')), '-SnapshotTemp', ('"{0}"' -f $checkedFile))
+    if ($script:RunTelemetry) { $snapshotArgs += @('-ParentOperationId', [IO.Path]::GetFileName($script:RunTelemetry.Dir)) }
     if ($Config) { $snapshotArgs += @('-Config', ('"{0}"' -f $Config)) }
     try {
         Test-UiStop
@@ -8344,7 +8459,8 @@ if ($Tests) {
         if ($script:Steps.Count -eq 0) { Write-Host 'Загружать нечего: файлы тестов не менялись или их нет (подробности - run.log).' }
     }
     Write-Host ("Папка запуска: {0}" -f $RunDir)
-    if ($serviceFailed -gt 0) { exit 1 }
+    if ($serviceFailed -gt 0) { Complete-RunTelemetry 'failed' 1; exit 1 }
+    Complete-RunTelemetry 'completed' 0
     exit 0
 }
 
@@ -8388,7 +8504,8 @@ if ($SelfCheckGroup) {
     if ($groupStatus -eq 'FAIL') { $groupDetail = Get-SelfCheckFailure $groupRun }
     Add-StepResult -Name ('Самопроверка группы «{0}»' -f $SelfCheckGroup) -Status $groupStatus -Detail $groupDetail -Log $groupRun.Journal -Seconds $groupRun.Seconds
     Write-Host ("Папка запуска: {0}" -f $RunDir)
-    if ($groupStatus -eq 'FAIL') { exit 1 }
+    if ($groupStatus -eq 'FAIL') { Complete-RunTelemetry 'failed' 1; exit 1 }
+    Complete-RunTelemetry $(if ($groupStatus -eq 'WARN') { 'warning' } else { 'completed' }) 0
     exit 0
 }
 # ** Хлебников С.Ю. 20261120 конец
@@ -9978,7 +10095,10 @@ finally {
     try { Stop-ProcessingBuild } finally { try { Stop-CheckedStateSnapshot } finally { Clear-TestBaseLocks } }
 }
 Invoke-RunPublish -Stage 'final'
-
+$runOutcome = 'completed'
+if ($exitCode -eq 2) { $runOutcome = 'warning' }
+elseif ($exitCode -ne 0) { $runOutcome = 'failed' }
+Complete-RunTelemetry $runOutcome $exitCode
 exit $exitCode
 
 #endregion

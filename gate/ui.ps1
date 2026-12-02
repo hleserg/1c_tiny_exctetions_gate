@@ -45,6 +45,11 @@ $script:UiStopState = [pscustomobject]@{
 }
 $script:UiQuestionId = 0
 $script:UiSubPlanSent = ''
+$script:UiTelemetryPlan = @()
+$script:UiTelemetryPlanOwner = $null
+$script:UiTelemetryLast = $null
+$script:UiTelemetryLogOwner = $null
+$script:UiTelemetryLogCategory = ''
 $script:UiProgressSent = $null
 $script:UiKeys = @('1', '2', '3', '4', '5', '6', '7', '8', '9') + @([char[]]'abcdefghijklmnopqrstuvwxyz' | ForEach-Object { [string]$_ })
 
@@ -70,6 +75,118 @@ function Send-UiEvent {
     [Console]::Out.Flush()
 }
 
+# Названия могут содержать имя пользователя, базы, расширения и пути. В события
+# попадают только константы из словаря, без подстановок из текста интерфейса.
+function Get-UiTelemetryStage {
+    param([string]$Title)
+    switch -Regex ($Title) {
+        '^Подготовка (рабочей )?базы' { return 'Подготовка базы' }
+        '^Проверка базы перед продолжением' { return 'Проверка базы перед продолжением' }
+        '^Сохранить текущее|^Резервная копия' { return 'Резервная копия' }
+        '^Читаю внешние отчёты и обработки' { return 'Чтение внешних отчётов и обработок' }
+        '^Прочитать расширения и обработки' { return 'Чтение расширений и обработок' }
+        '^Выгрузить типовую' { return 'Выгрузка типовой конфигурации' }
+        '^Выгрузить (в файлы|обработки)' { return 'Выгрузка обработок' }
+        '^Выгрузить |^Взять ' { return 'Выгрузка расширения' }
+        '^Загрузить ' { return 'Загрузка расширения' }
+        '^Обновить конфигурацию БД' { return 'Обновление конфигурации БД' }
+        '^Записать в справочник' { return 'Запись обработки в справочник' }
+        '^Собрать ' { return 'Сборка из файлов' }
+        '^Тесты: загрузить' { return 'Загрузка тестов' }
+        '^Синтаксис-контроль' { return 'Синтаксис-контроль' }
+        '^Проверка конфигурации' { return 'Проверка конфигурации' }
+        '^Проверка применимости' { return 'Проверка применимости' }
+        '^Канареечный вход|^Канарейка входит' { return 'Канареечный вход' }
+        '^Смотрю, кто сидит в базе' { return 'Проверка сеансов' }
+        '^Самопроверка до загрузки' { return 'Самопроверка до загрузки' }
+        '^Самопроверка после загрузки' { return 'Самопроверка после загрузки' }
+        '^Самопроверка' { return 'Самопроверка' }
+        '^Действия после обновления' { return 'Действия после обновления' }
+        '^Правила обмена' { return 'Правила обмена' }
+        '^Карта покрытия' { return 'Карта покрытия' }
+        '^Модульные тесты' { return 'Модульные тесты' }
+        '^Вход без кода разрешения' { return 'Вход без кода разрешения' }
+        '^Статья в базу знаний' { return 'Статья в базу знаний' }
+        '^Типовая: git fetch' { return 'Получение истории Git' }
+        '^Подготовить файлы к коммиту' { return 'Подготовка файлов Git' }
+        '^Типовая: git commit' { return 'Создание коммита' }
+        '^Упаковать объекты перед отправкой' { return 'Упаковка объектов Git' }
+        '^Типовая: git push' { return 'Отправка в Git' }
+        default { return 'Операция гейта' }
+    }
+}
+
+function Get-UiTelemetryTitle {
+    param([string]$Title)
+    $stage = Get-UiTelemetryStage $Title
+    if (-not $script:UiOperation -or -not $script:UiOperation.PSObject.Properties['TelemetryExtensionNames']) { return $stage }
+    # Вставлять можно лишь полное имя расширения из настроек. Базу после «из/в»,
+    # каталог, пользователя канарейки, имя обработки и остальные подстановки не переносим.
+    $identifier = '(?<extension>[\p{L}_][\p{L}\p{Nd}_]{0,127})'
+    if ($Title -cmatch ("^(?:Загрузить|Выгрузить|Взять|Сохранить текущее|Обновить конфигурацию БД|Резервная копия|Тесты: загрузить) $identifier(?: (?:из|в) [^\r\n]+)?$") -or
+        $Title -cmatch ("^(?:Проверка конфигурации|Синтаксис-контроль) \($identifier\)$")) {
+        $name = $Matches.extension
+        if ($script:UiOperation.TelemetryExtensionNames -ccontains $name -and
+            $name -notmatch '(?i)^(?:gh[pousr]_|github_pat_|AKIA|xox[baprs]_|eyJ)|^[a-f0-9]{24,}$|\d{9,}|(?:ович|евич|овна|евна|ична)$') {
+            return ('{0} ({1})' -f $stage, $name)
+        }
+    }
+    return $stage
+}
+
+function Write-UiTelemetryLog {
+    # Write-RunLog содержит пути, команды, вывод процессов и сообщения 1С. Из строки берем
+    # только факт наступления известной стадии, детали остаются в локальном журнале.
+    param($Operation, [string]$Text)
+    if (-not $Operation -or -not $Text) { return }
+    $category, $message = switch -Regex ($Text.TrimStart()) {
+        '^Проверяю, не правили ли .+ после прошлой загрузки:' { 'git-compare','Сверка тестовой базы с предыдущей загрузкой из Git'; break }
+        '^git: из .+ скачано файлов \d+' { 'git-download','Файлы комплекта получены из Git'; break }
+        '^Прогон гейта с .+ из git:' { 'git-handoff','Комплект из Git передан на прогон'; break }
+        '^Архив комплекта .+ распакован в ' { 'kit-unpacked','Архив комплекта распакован'; break }
+        '^Комплект: расширений \d+, обработок \d+' { 'kit-ready','Состав комплекта определён'; break }
+        '^Подготовка базы:' { 'prepare-base','Подготовка тестовой базы'; break }
+        '^Выгрузка .+: хеш-сумма .+ не изменилась' { 'reuse-dump','Использована сохранённая выгрузка'; break }
+        '^Загрузка .+: частичная не удалась' { 'load-retry','После частичной загрузки начата полная'; break }
+        '^Загрузка .+: частичная \(' { 'load-partial','Начата частичная загрузка расширения'; break }
+        '^Готовлю обновление .+ \(загрузка в конфигурацию без применения\)' { 'prepare-update','Начата подготовка обновления'; break }
+        '^Подготовка записана:' { 'prepare-saved','Состояние подготовленного обновления сохранено'; break }
+        '^Откат к состоянию до |^Откатываю изменения выпуска ' { 'rollback','Начат откат изменений выпуска'; break }
+        '^ИТОГ: подготовка отменена,' { 'prepare-reverted','Отмена подготовки завершена'; break }
+        '^Решение по комплекту после вердикта:' { 'kit-decision','Решение по комплекту зафиксировано'; break }
+        default { return }
+    }
+    if ($script:UiTelemetryLogOwner -eq $Operation -and $script:UiTelemetryLogCategory -eq $category) { return }
+    Write-OperationEvent $Operation 'log' @{level='INFO';category=$category;message=$message}
+    $script:UiTelemetryLogOwner = $Operation
+    $script:UiTelemetryLogCategory = $category
+}
+
+function Get-UiTelemetryStep {
+    param([string]$Title)
+    $fields = @{ title = Get-UiTelemetryTitle $Title }
+    if ($script:UiTelemetryPlanOwner -eq $script:UiOperation -and $script:UiTelemetryPlan.Count) {
+        $index = [array]::IndexOf($script:UiTelemetryPlan, $Title)
+        if ($index -ge 0) {
+            $fields.step = $index + 1
+            $fields.total = $script:UiTelemetryPlan.Count
+        }
+    }
+    return $fields
+}
+
+function Write-UiTelemetryResult {
+    param([string]$Title, [string]$Status, [double]$Seconds)
+    if (-not $script:UiOperation -or $Status -notin @('OK','WARN','FAIL','SKIP')) { return }
+    $fields = Get-UiTelemetryStep $Title
+    $fields.elapsedSeconds = [int][Math]::Floor($Seconds)
+    # Сохраняем seconds для читателей старого события о завершении шага.
+    $fields.seconds = $fields.elapsedSeconds
+    $fields.status = $Status.ToUpperInvariant()
+    Write-OperationEvent $script:UiOperation 'step' $fields
+    if ($Status -in @('WARN','FAIL')) { Write-OperationEvent $script:UiOperation $Status.ToLowerInvariant() $fields }
+}
+
 function Send-UiPlan {
     # План прогона для ci.exe: шаги по порядку. Parallel - шаги, которые идут параллельно остальным (проверка
     # конфигурации в фоне): их итог может прийти раньше их места в плане, и шаги перед ними при этом не пропущены.
@@ -77,6 +194,12 @@ function Send-UiPlan {
     # их итог и время приходят событием step (Write-UiOperationResult), узла «Вердикт» нет, сделанное до этого плана
     # остаётся в колонке. Такой план можно прислать ещё раз - когда стало известно, что будет дальше.
     param([string[]]$StepNames, [string[]]$Parallel = @(), [switch]$Operations)
+    if ($script:UiOperation) {
+        $script:UiTelemetryPlanOwner = $script:UiOperation
+        $script:UiTelemetryPlan = @($StepNames)
+        $steps = @(foreach ($name in $StepNames) { Get-UiTelemetryTitle $name })
+        Write-OperationEvent $script:UiOperation 'step' @{status='planned';total=$steps.Count;steps=$steps}
+    }
     if (-not $script:UiChannelDir) { return }
     $plan = @{ kind = 'plan'; steps = @($StepNames); parallel = @($Parallel | Where-Object { $_ }) }
     if ($Operations) { $plan['ops'] = $true }
@@ -99,7 +222,7 @@ function Write-UiOperationResult {
     param([string]$Title, [string]$Status = 'OK', [double]$Seconds = 0, [string]$Problem = '')
     if (-not $Title) { return }
     $whole = [int][Math]::Floor($Seconds)
-    if ($script:UiOperation) { Write-OperationEvent $script:UiOperation 'step' @{title=$Title;status=$Status;seconds=$whole} } # ** Хлебников С.Ю. 20261124
+    Write-UiTelemetryResult -Title $Title -Status $Status -Seconds $whole
     $time = '{0}:{1:00}' -f [int][Math]::Floor($whole / 60), ($whole % 60)
     if ($whole -ge 3600) { $time = '{0}:{1:00}:{2:00}' -f [int][Math]::Floor($whole / 3600), [int][Math]::Floor(($whole % 3600) / 60), ($whole % 60) }
     $detail = ''
@@ -220,24 +343,103 @@ function Test-UiCanAsk {
 # ** Хлебников С.Ю. 20261120 Вопрос оператору и время до ответа - в журнал прогона, если у скрипта он есть (Write-RunLog
 # в run.ps1 и deploy.ps1), и в ci.exe, и в консоли: разбор времени (timeline.ps1) отделяет ожидание человека от работы
 # гейта. Polled - вопрос снят без ответа (дождались сами, Poll).
-function Start-UiAskLog {
-    param([string]$Header)
-    if ($script:UiOperation) { Write-OperationEvent $script:UiOperation 'step' @{status='waitingForOperator'} } # ** Хлебников С.Ю. 20261124
-    $askState = [pscustomobject]@{ Watch = [System.Diagnostics.Stopwatch]::StartNew(); Logged = $false }
-    if ($null -ne (Get-Command -Name 'Write-RunLog' -CommandType Function -ErrorAction SilentlyContinue)) {
-        try { Write-RunLog ('Вопрос оператору: ' + $Header); $askState.Logged = $true } catch { $askState.Logged = $false }
+function Get-UiTelemetryQuestion {
+    param([string]$Header, [string]$Kind, [bool]$Secret)
+    if ($Secret) { return 'Введите секретное значение в интерфейсе гейта' }
+    switch -Regex ($Header) {
+        '^Открыт конфигуратор |^В .+ открыт конфигуратор' { return 'Конфигуратор открыт. Ждать закрытия или завершить сеанс?' }
+        '^В .+ есть сеансы|^Обновлению БД .+ мешают' { return 'Есть активные сеансы. Как продолжить?' }
+        '^В .+ правки после прошлой загрузки из git' { return 'После загрузки из Git появились правки. Что сделать?' }
+        '^Правки .+ сохранены в PR' { return 'Правки сохранены в PR. Продолжить загрузку?' }
+        '^Правки .+ из pull request' { return 'Правки из PR ещё не слиты. Продолжить загрузку?' }
+        '^Загрузить в .+ прогоном гейта' { return 'Загрузить изменения из Git прогоном гейта?' }
+        '^Выгрузить (правки|снимок карточек)' { return 'Выгрузить изменения и открыть PR?' }
+        '^Это рабочая база' { return 'Подтвердите цель операции в интерфейсе гейта' }
+        '^Принять новое прогона' { return 'Принять новое в эталон?' }
+        '^Каким расширениям|^Какие (расширения|обработки|внешние обработки)|^Что грузим' { return 'Какие элементы включить в операцию?' }
+        '^Продолжить прогон .+: с какого шага' { return 'С какого шага продолжить прогон?' }
+        '^Продолжить прогон' { return 'Продолжить прогон?' }
+        '^Проверить базу не с чем|^Проверить базу не получилось' { return 'Подтвердите, что база не менялась после предыдущего прогона' }
+        '^Закрыть .+ для пользователей: когда' { return 'Когда закрыть базу для пользователей?' }
+        '^Вход в .+ закрыть до какого времени|^Блокировка начала сеансов' { return 'До какого времени закрыть вход?' }
+        '^Пользователи .+ предупреждены' { return 'Пользователи предупреждены. Как поступить с открытыми сеансами?' }
+        '^Закрыть |^Закрыть вход' { return 'Подтвердить закрытие базы?' }
+        '^Открыть ' { return 'Открыть вход в базу?' }
+        '^Снять блокировки|^Блокировки ' { return 'Что сделать с блокировками базы?' }
+        '^Обновить .+, хотя|^Готовить обновление .+, хотя' { return 'Продолжить с замечаниями гейта?' }
+        '^Обновление гейта из |^Доступен гейт |^Поставить ' { return 'Какую версию гейта установить?' }
+        '^Обновление |^Подготовка обновления' { return 'Как выполнить обновление?' }
+        '^Проверки нашли проблемы' { return 'Проверки нашли проблемы. Оставить обновление?' }
+        '^Вернуть расширения|^Откатить' { return 'Откатить изменения?' }
+        '^Какие необновлённые|^Необновлённых нет' { return 'Какие расширения загрузить?' }
+        '^Комплект в ' { return 'Оставить загруженный комплект или откатить?' }
+        '^Результат - выше' { return 'Вы закончили просмотр результата?' }
     }
-    return $askState
+    switch ($Kind) {
+        'confirm' { return 'Подтвердить действие?' }
+        'many' { return 'Какие пункты выбрать?' }
+        'one' { return 'Какой вариант выбрать?' }
+        'view' { return 'Завершить просмотр?' }
+        'text' { return 'Введите значение в интерфейсе гейта' }
+    }
+}
+
+function Get-UiTelemetryOption {
+    param([string]$Label, [int]$Index)
+    # Возвращаем только константы; к произвольному элементу списка отсылаем по порядковому номеру.
+    switch -Regex ($Label) {
+        '^Отмена: сначала слить' { return 'Сначала слить PR' }
+        '^Отмена$|^Отменить$' { return 'Отмена' }
+        '^Выйти$|^Нет, выйти$' { return 'Выйти' }
+        '^Выгрузить правки temp в Git' { return 'Выгрузить правки в PR' }
+        '^Загрузить .+ всё равно:' { return 'Загрузить поверх правок' }
+        '^Завершить без загрузки$' { return 'Завершить без загрузки' }
+        '^Продолжить загрузку из Git$' { return 'Продолжить загрузку из Git' }
+        '^Закрыть отсюда' { return 'Закрыть конфигуратор' }
+        '^Завершить сеансы|^Поставить блокировку начала сеансов' { return 'Завершить сеансы и продолжить' }
+        '^Продолжить так$' { return 'Продолжить с открытыми сеансами' }
+        '^Повторить' { return 'Повторить' }
+        '^Не повторять' { return 'Не повторять' }
+        '^Да(,|$)' { return 'Да' }
+        '^Нет(,|$)' { return 'Нет' }
+        '^Выгрузить$' { return 'Выгрузить' }
+        '^Загрузить$' { return 'Загрузить' }
+        '^Установить$' { return 'Установить' }
+        '^Обновить$' { return 'Обновить' }
+        '^Продолжить$' { return 'Продолжить' }
+        '^Откатить' { return 'Откатить' }
+        '^Оставить$' { return 'Оставить' }
+        '^Вернуться в меню$' { return 'Вернуться в меню' }
+        default { return ('Пункт {0}' -f ($Index + 1)) }
+    }
+}
+
+function Start-UiAskLog {
+    param([string]$Header, [string]$Kind, [string[]]$Labels = @(), [bool]$Secret = $false)
+    $question = Get-UiTelemetryQuestion $Header $Kind $Secret
+    $state = [pscustomobject]@{ Watch = [System.Diagnostics.Stopwatch]::StartNew(); Logged = $false
+        WaitId = [guid]::NewGuid().ToString('N'); Owner = $script:UiOperation; Outcome = 'interrupted'; Selected = @() }
+    if ($state.Owner) {
+        $options = @(for ($i = 0; $i -lt $Labels.Count; $i++) { Get-UiTelemetryOption $Labels[$i] $i })
+        Write-OperationEvent $state.Owner 'step' @{status='waitingForOperator';waitId=$state.WaitId;questionKind=$Kind;question=$question;options=$options}
+    }
+    if ($null -ne (Get-Command -Name 'Write-RunLog' -CommandType Function -ErrorAction SilentlyContinue)) {
+        try { Write-RunLog ('Вопрос оператору: ' + $question); $state.Logged = $true } catch { $state.Logged = $false }
+    }
+    return $state
 }
 
 function Stop-UiAskLog {
-    param($State, [switch]$Polled)
-    if ($script:UiOperation) { Write-OperationEvent $script:UiOperation 'step' @{status='resumed'} } # ** Хлебников С.Ю. 20261124
-    if ($null -eq $State -or -not $State.Logged) { return }
-    $State.Logged = $false
+    param($State)
+    if ($null -eq $State) { return }
+    $seconds = [int]$State.Watch.Elapsed.TotalSeconds
+    if ($State.Owner) {
+        Write-OperationEvent $State.Owner 'step' @{status='resumed';waitId=$State.WaitId;answer=$State.Outcome;selected=$State.Selected;elapsedSeconds=$seconds}
+    }
+    if (-not $State.Logged) { return }
     $askText = 'Ответ оператора через {0} с'
-    if ($Polled) { $askText = 'Вопрос снят без ответа через {0} с' }
-    try { Write-RunLog ($askText -f [int]$State.Watch.Elapsed.TotalSeconds) } catch { }
+    if ($State.Outcome -ne 'answered') { $askText = 'Вопрос снят без ответа через {0} с' }
+    try { Write-RunLog ($askText -f $seconds) } catch { }
 }
 # ** Хлебников С.Ю. 20261120 конец
 
@@ -252,30 +454,55 @@ function Request-UiAnswer {
     $Question['poll'] = ($null -ne $Poll)
     $answerFile = Join-Path $script:UiChannelDir ("a-{0}.json" -f $id)
     if (Test-Path -LiteralPath $answerFile) { Remove-Item -LiteralPath $answerFile -Force }
-    $askLog = Start-UiAskLog ([string]$Question['header']) # ** Хлебников С.Ю. 20261120 ожидание человека - в журнал прогона
-    Send-UiEvent $Question
-    $nextPoll = (Get-Date).AddSeconds(3)
-    while ($true) {
-        Test-UiStop
-        if (Test-Path -LiteralPath $answerFile) {
-            Start-Sleep -Milliseconds 50
-            $text = [System.IO.File]::ReadAllText($answerFile, [System.Text.Encoding]::UTF8)
-            Remove-Item -LiteralPath $answerFile -Force -ErrorAction SilentlyContinue
-            Stop-UiAskLog $askLog # ** Хлебников С.Ю. 20261120
-            return ($text | ConvertFrom-Json)
-        }
-        if ($null -ne $Poll -and (Get-Date) -ge $nextPoll) {
-            $nextPoll = (Get-Date).AddSeconds(3)
-            $polled = ''
-            try { $polled = [string](& $Poll) } catch { $polled = '' }
-            if ($polled) {
-                Send-UiEvent @{ kind = 'cancel'; id = $id }
-                Stop-UiAskLog $askLog -Polled # ** Хлебников С.Ю. 20261120
-                return [pscustomobject]@{ polled = $polled }
+    $kind = [string]$Question.kind
+    $labels = @()
+    if ($kind -in @('one','many')) { $labels = @($Question.items) }
+    elseif ($kind -eq 'confirm') { $labels = @($Question.yes, $Question.no) }
+    $askLog = Start-UiAskLog $Question.header $kind $labels ([bool]$Question['secret'])
+    try {
+        Send-UiEvent $Question
+        $nextPoll = (Get-Date).AddSeconds(3)
+        while ($true) {
+            Test-UiStop
+            if (Test-Path -LiteralPath $answerFile) {
+                Start-Sleep -Milliseconds 50
+                $text = [System.IO.File]::ReadAllText($answerFile, [System.Text.Encoding]::UTF8)
+                Remove-Item -LiteralPath $answerFile -Force -ErrorAction SilentlyContinue
+                $answer = $text | ConvertFrom-Json -ErrorAction Stop
+                if ([bool](Get-UiField $answer 'cancel' $false)) { $askLog.Outcome = 'cancelled' }
+                elseif ($kind -eq 'view') { $askLog.Outcome = 'closed' }
+                else {
+                    if ($kind -eq 'confirm') {
+                        if ([bool](Get-UiField $answer 'yes' $false)) { $askLog.Selected = @(0) } else { $askLog.Selected = @(1) }
+                    }
+                    elseif ($kind -in @('one','many')) {
+                        $key = 'index'
+                        if ($kind -eq 'many') { $key = 'indexes' }
+                        $indices = foreach ($item in @(Get-UiField $answer $key @())) {
+                            $index = -1
+                            if ([int]::TryParse([string]$item, [ref]$index) -and $index -ge 0 -and $index -lt $labels.Count) { $index }
+                        }
+                        $askLog.Selected = @($indices | Where-Object { $null -ne $_ } | Sort-Object -Unique)
+                    }
+                    $askLog.Outcome = 'answered'
+                    if ($kind -in @('one','many') -and -not $askLog.Selected.Count -and -not $Question['allowEmpty']) { $askLog.Outcome = 'cancelled' }
+                }
+                return $answer
             }
+            if ($null -ne $Poll -and (Get-Date) -ge $nextPoll) {
+                $nextPoll = (Get-Date).AddSeconds(3)
+                $polled = ''
+                try { $polled = [string](& $Poll) } catch { $polled = '' }
+                if ($polled) {
+                    Send-UiEvent @{ kind = 'cancel'; id = $id }
+                    $askLog.Outcome = 'automatic'
+                    return [pscustomobject]@{ polled = $polled }
+                }
+            }
+            Start-Sleep -Milliseconds 200
         }
-        Start-Sleep -Milliseconds 200
     }
+    finally { Stop-UiAskLog $askLog }
 }
 
 function Update-UiSessionList {
@@ -314,20 +541,27 @@ function Read-UiChoice {
     foreach ($note in $Notes) { if ($note) { Write-Host ('  ' + $note) -ForegroundColor DarkGray } }
     for ($i = 0; $i -lt $Keys.Count; $i++) { Write-Host ("  {0} - {1}" -f $Keys[$i], $Labels[$i]) }
     Write-Host -NoNewline ('  Что сделать ({0}): ' -f ($Keys -join ', '))
-    $askLog = Start-UiAskLog $Header # ** Хлебников С.Ю. 20261120 ожидание человека - в журнал прогона
+    $askLog = Start-UiAskLog $Header 'one' $Labels
     try {
         $nextCheck = (Get-Date).AddSeconds(3)
         while ($true) {
             if ([Console]::KeyAvailable) {
                 $typed = [string]([Console]::ReadKey($true)).KeyChar
-                if ($Keys -contains $typed) { Write-Host $typed; return $typed }
+                for ($i = 0; $i -lt $Keys.Count; $i++) {
+                    if ($Keys[$i] -eq $typed) {
+                        $askLog.Outcome = 'answered'
+                        $askLog.Selected = @($i)
+                        Write-Host $typed
+                        return $typed
+                    }
+                }
                 continue
             }
             if ($null -ne $Poll -and (Get-Date) -ge $nextCheck) {
                 $nextCheck = (Get-Date).AddSeconds(3)
                 $polled = ''
                 try { $polled = [string](& $Poll) } catch { $polled = '' }
-                if ($polled) { Write-Host ''; return $polled }
+                if ($polled) { $askLog.Outcome = 'automatic'; Write-Host ''; return $polled }
             }
             Start-Sleep -Milliseconds 200
         }
@@ -344,15 +578,17 @@ function Read-UiText {
         if ([bool](Get-UiField $answer 'cancel' $false)) { if ($CancelAsNull) { return $null } else { return '' } }
         return [string](Get-UiField $answer 'text' '')
     }
-    $askLog = Start-UiAskLog $Prompt # ** Хлебников С.Ю. 20261120 ожидание человека - в журнал прогона
+    $askLog = Start-UiAskLog $Prompt 'text' @() ([bool]$Secret)
     try {
         if ($Secret) {
             $secure = Read-Host ('  ' + $Prompt) -AsSecureString
+            $askLog.Outcome = 'answered'
             return (New-Object System.Management.Automation.PSCredential('user', $secure)).GetNetworkCredential().Password
         }
         $shownPrompt = $Prompt
         if ($Default) { $shownPrompt = "{0} [Enter - оставить «{1}», - - очистить]" -f $Prompt, $Default }
         $typed = [string](Read-Host ('  ' + $shownPrompt))
+        $askLog.Outcome = 'answered'
         if ($Default -and $typed -eq '') { return $Default }
         if ($Default -and $typed -eq '-') { return '' }
         return $typed
@@ -518,20 +754,20 @@ function Select-UiOne {
     }
     Write-Host '    0 - отмена'
     Write-Host -NoNewline '  Выбор: '
-    $askLog = Start-UiAskLog $Header # ** Хлебников С.Ю. 20261120 ожидание человека - в журнал прогона
+    $askLog = Start-UiAskLog $Header 'one' @($Items | Select-Object -First $shown)
     try {
         while ($true) {
             $keyInfo = [Console]::ReadKey($true)
-            if ([string]$keyInfo.KeyChar -eq '0') { Write-Host '0'; return -1 }
+            if ([string]$keyInfo.KeyChar -eq '0') { $askLog.Outcome = 'cancelled'; Write-Host '0'; return -1 }
             $index = Get-UiKeyIndex $keyInfo
             if ($hasKeys) {
                 # Свои клавиши: нажатая клавиша - в её букву (в любой раскладке), буква - в пункт.
                 if ($index -lt 0) { continue }
                 $index = [array]::IndexOf($Keys, $script:UiKeys[$index])
-                if ($index -ge 0) { Write-Host $Keys[$index]; return $index }
+                if ($index -ge 0) { $askLog.Outcome = 'answered'; $askLog.Selected = @($index); Write-Host $Keys[$index]; return $index }
                 continue
             }
-            if ($index -ge 0 -and $index -lt $shown) { Write-Host $script:UiKeys[$index]; return $index }
+            if ($index -ge 0 -and $index -lt $shown) { $askLog.Outcome = 'answered'; $askLog.Selected = @($index); Write-Host $script:UiKeys[$index]; return $index }
         }
     }
     finally { Stop-UiAskLog $askLog }
@@ -561,7 +797,7 @@ function Select-UiMany {
     $shown = [Math]::Min($Items.Count, $script:UiKeys.Count)
     $marks = New-Object 'System.Collections.Generic.HashSet[int]'
     foreach ($index in $Preselected) { if ($index -ge 0 -and $index -lt $shown) { $null = $marks.Add($index) } }
-    $askLog = Start-UiAskLog $Header # ** Хлебников С.Ю. 20261120 ожидание человека - в журнал прогона
+    $askLog = Start-UiAskLog $Header 'many' @($Items | Select-Object -First $shown)
     try {
         while ($true) {
             Write-Host ''
@@ -576,12 +812,16 @@ function Select-UiMany {
             }
             $key = [Console]::ReadKey($true)
             if ($key.Key -eq [ConsoleKey]::Enter) {
-                if ($marks.Count -gt 0) { return [int[]]@($marks | Sort-Object) }
-                if ($AllowEmpty) { return , ([int[]]@()) }
+                if ($marks.Count -gt 0) {
+                    $askLog.Selected = @($marks | Sort-Object)
+                    $askLog.Outcome = 'answered'
+                    return [int[]]$askLog.Selected
+                }
+                if ($AllowEmpty) { $askLog.Outcome = 'answered'; return , ([int[]]@()) }
                 Write-Host '  Ничего не отмечено.' -ForegroundColor Yellow
                 continue
             }
-            if ([string]$key.KeyChar -eq '0') { return $null }
+            if ([string]$key.KeyChar -eq '0') { $askLog.Outcome = 'cancelled'; return $null }
             $index = Get-UiKeyIndex $key
             if ($index -lt 0 -or $index -ge $shown) { continue }
             if ($marks.Contains($index)) { $null = $marks.Remove($index); continue }
@@ -613,7 +853,9 @@ function Wait-UiAcknowledge {
     }
     Write-Host ''
     Write-Host ('  -- любая клавиша: {0} --' -f $Label.ToLower()) -ForegroundColor DarkGray
-    $null = [Console]::ReadKey($true)
+    $askLog = Start-UiAskLog 'Результат - выше' 'view'
+    try { $null = [Console]::ReadKey($true); $askLog.Outcome = 'closed' }
+    finally { Stop-UiAskLog $askLog }
 }
 
 function Confirm-Ui {
@@ -635,12 +877,12 @@ function Confirm-Ui {
     Write-Host ("    1 - {0}" -f $Yes)
     Write-Host ("    2 - {0}" -f $No)
     Write-Host -NoNewline '  Выбор: '
-    $askLog = Start-UiAskLog $Question # ** Хлебников С.Ю. 20261120 ожидание человека - в журнал прогона
+    $askLog = Start-UiAskLog $Question 'confirm' @($Yes,$No)
     try {
         while ($true) {
             $typed = [string]([Console]::ReadKey($true)).KeyChar
-            if ($typed -eq '1') { Write-Host '1'; return $true }
-            if ($typed -eq '2') { Write-Host '2'; return $false }
+            if ($typed -eq '1') { $askLog.Outcome = 'answered'; $askLog.Selected = @(0); Write-Host '1'; return $true }
+            if ($typed -eq '2') { $askLog.Outcome = 'answered'; $askLog.Selected = @(1); Write-Host '2'; return $false }
         }
     }
     finally { Stop-UiAskLog $askLog }
@@ -652,21 +894,26 @@ function Show-UiPager {
     if ($script:UiChannelDir) { $null = Request-UiAnswer -Question @{ kind = 'view'; header = $Header; lines = @($Lines) }; return }
     $pageSize = 40
     try { $pageSize = [Math]::Max(10, [Console]::WindowHeight - 3) } catch { $pageSize = 40 }
-    Write-Host ''
-    for ($i = 0; $i -lt $Lines.Count; $i++) {
-        $line = $Lines[$i]
-        $color = 'Gray'
-        if ($line.Contains('[КРАСН]')) { $color = 'Red' }
-        elseif ($line.Contains('[ЖЁЛТ]') -or $line.Contains('[ВНИМ]')) { $color = 'Yellow' }
-        elseif ($line -eq 'КОРОТКО' -or $line -match '^[А-ЯЁ ,()-]{6,}$') { $color = 'Cyan' }
-        Write-Host $line -ForegroundColor $color
-        if (($i + 1) % $pageSize -eq 0 -and $i + 1 -lt $Lines.Count) {
-            Write-Host ("  -- строки {0} из {1}: любая клавиша - дальше, 0 - хватит --" -f ($i + 1), $Lines.Count) -ForegroundColor DarkGray
-            if ([string]([Console]::ReadKey($true)).KeyChar -eq '0') { return }
+    $askLog = Start-UiAskLog $Header 'view'
+    try {
+        Write-Host ''
+        for ($i = 0; $i -lt $Lines.Count; $i++) {
+            $line = $Lines[$i]
+            $color = 'Gray'
+            if ($line.Contains('[КРАСН]')) { $color = 'Red' }
+            elseif ($line.Contains('[ЖЁЛТ]') -or $line.Contains('[ВНИМ]')) { $color = 'Yellow' }
+            elseif ($line -eq 'КОРОТКО' -or $line -match '^[А-ЯЁ ,()-]{6,}$') { $color = 'Cyan' }
+            Write-Host $line -ForegroundColor $color
+            if (($i + 1) % $pageSize -eq 0 -and $i + 1 -lt $Lines.Count) {
+                Write-Host ("  -- строки {0} из {1}: любая клавиша - дальше, 0 - хватит --" -f ($i + 1), $Lines.Count) -ForegroundColor DarkGray
+                if ([string]([Console]::ReadKey($true)).KeyChar -eq '0') { $askLog.Outcome = 'closed'; return }
+            }
         }
+        Write-Host '  -- конец, любая клавиша --' -ForegroundColor DarkGray
+        $null = [Console]::ReadKey($true)
+        $askLog.Outcome = 'closed'
     }
-    Write-Host '  -- конец, любая клавиша --' -ForegroundColor DarkGray
-    $null = [Console]::ReadKey($true)
+    finally { Stop-UiAskLog $askLog }
 }
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -703,12 +950,25 @@ function Write-UiProgress {
     # Title - что идёт; Elapsed - секунд с начала; Expected - сколько шло обычно (0 - неизвестно);
     # Done и Total - сделано и всего (Total 0 - неизвестно); Detail - что именно сейчас.
     param([string]$Title, [double]$Elapsed, [double]$Expected = 0, [int]$Done = -1, [int]$Total = 0, [string]$Detail = '')
-    # ** Хлебников С.Ю. 20261124 В Git уходит смена шага. Значения полей и ответы оператора не записываются.
-    if ($script:UiOperation -and $script:UiOperation.LastTitle -ne $Title) {
-        $script:UiOperation.LastTitle = $Title
-        Write-OperationEvent $script:UiOperation 'step' @{title=$Title}
+    if ($script:UiOperation) {
+        # Частота локальных записей также ограничена: Write-UiProgress вызывается каждые 250 мс.
+        $now = [DateTime]::UtcNow
+        if ($null -eq $script:UiTelemetryLast -or $script:UiTelemetryLast.Owner -ne $script:UiOperation -or
+            $script:UiTelemetryLast.Title -ne $Title -or ($now - $script:UiTelemetryLast.Time).TotalSeconds -ge 15) {
+            $fields = Get-UiTelemetryStep $Title
+            $fields.status = 'running'
+            $fields.elapsedSeconds = [int][Math]::Floor($Elapsed)
+            if ($Done -ge 0 -and $Total -gt 0) { $fields.done = $Done; $fields.unitsTotal = $Total }
+            $remaining = Get-UiRunRemaining -Title $Title -Elapsed $Elapsed -Expected $Expected
+            if ($remaining.Seconds -ge 0 -and ($remaining.Seconds -gt 0 -or $remaining.Unknown -eq 0)) {
+                $fields.etaSeconds = [int]$remaining.Seconds
+                $fields.etaUnknown = [int]$remaining.Unknown
+            }
+            if ($Expected -gt $Elapsed) { $fields.stepEtaSeconds = [int][Math]::Ceiling($Expected - $Elapsed) }
+            Write-OperationEvent $script:UiOperation 'step' $fields
+            $script:UiTelemetryLast = @{ Owner=$script:UiOperation; Title=$Title; Time=$now }
+        }
     }
-    # ** Хлебников С.Ю. 20261124 конец
     if ($script:UiChannelDir) {
         Test-UiStop
         # ci.exe рисует сам; строка - не чаще раза в секунду или когда поменялись шаг, задание, пояснение.
@@ -801,6 +1061,7 @@ function Write-UiProgress {
 
 function Complete-UiProgress {
     # Убирает строку хода: дальше скрипт печатает итог шага.
+    $script:UiTelemetryLast = $null
     if ($script:UiChannelDir) {
         if ($null -ne $script:UiProgressSent) { Send-UiEvent @{ kind = 'progress-end' } }
         $script:UiProgressSent = $null

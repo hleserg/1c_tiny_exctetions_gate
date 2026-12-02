@@ -3,6 +3,64 @@
 
 @(
     @{
+        Name = 'operation-report-background'
+        Text = 'фоновая отправка: ошибка вердикта, очередь аварии, досылка по порядку, откат отправителя во время самообновления'
+        Run = {
+            param($Name)
+            $settings = @{RunReportRepo='owner/reports'; RunProgressToGit=$true; RunFilesRepo='owner/files'; GitHubTokenPassFile='token.dat'}
+            $sb = New-Sandbox $Name -Config $settings
+            $config = Join-Path $sb 'config.psd1'
+            $publisher = Join-Path $sb 'publish.ps1'
+            . (Join-Path $sb 'operation-report.ps1')
+            $previousHttp = $env:CI_FAKE_HTTP
+            $previousGit = $env:CI_FAKE_GITHUB
+            try {
+                $env:CI_FAKE_HTTP = (New-Item -ItemType Directory -Path (Join-Path $sb 'http')).FullName
+                $env:CI_FAKE_GITHUB = (New-Item -ItemType Directory -Path (Join-Path $sb 'git')).FullName
+                $secret = 'synthetic-report-key'
+                [IO.File]::WriteAllText((Join-Path $sb 'token.dat'), (ConvertTo-SecureString $secret -AsPlainText -Force | ConvertFrom-SecureString))
+                $dir = (New-Item -ItemType Directory -Path (Join-Path $sb 'runs/20200101-010203') -Force).FullName
+                Save-GateReportJson (Join-Path $dir 'run-launch.json') @{operation='run';started=[datetime]::UtcNow.ToString('o');user='';gateVersion='';repo='owner/reports'}
+                [IO.File]::WriteAllText((Join-Path $dir 'pid.txt'), ('{0}|{1:o}' -f $PID,(Get-Process -Id $PID).StartTime))
+                $bad = Join-Path $env:CI_FAKE_HTTP 'dispatch-fail.txt'
+                [IO.File]::WriteAllText($bad, 'offline')
+                $outbox = [IO.Directory]::CreateDirectory((Join-Path $dir 'dispatch')).FullName
+                $lease = [IO.File]::Open((Join-Path $outbox 'queue.lock'), 'OpenOrCreate','ReadWrite','None')
+                try {
+                    Add-GateRunReportRequest $dir verdict '' $config $settings
+                    Add-GateRunReportRequest $dir crash ('Сбой: /P"' + $secret + '"') $config $settings
+                    Check ([IO.File]::Exists((Join-Path $outbox 'verdict.pending')) -and [IO.File]::Exists((Join-Path $outbox 'end.pending'))) 'блокировка отправителя помешала основному процессу сохранить оба события'
+                    Check (-not [IO.File]::Exists((Join-Path $env:CI_FAKE_HTTP 'requests.log'))) 'основной процесс попытался отправить отчёт при занятом отправителе'
+                } finally { $lease.Dispose() }
+                $stateFile = Join-Path $dir 'publish.json'
+                $limit = [datetime]::UtcNow.AddSeconds(30)
+                do {
+                    Start-Sleep -Milliseconds 100
+                    $state = $null
+                    if ([IO.File]::Exists($stateFile)) { $state = [IO.File]::ReadAllText($stateFile) | ConvertFrom-Json }
+                } until (($state -and $state.error) -or [datetime]::UtcNow -ge $limit)
+                Check ($state -and $state.wanted -eq 'verdict' -and $state.error) 'сбой не сохранил очередь вердикта'
+                $reason = [IO.File]::ReadAllText((Join-Path $dir 'dispatch/end.pending'))
+                Check (-not $reason.Contains($secret) -and $reason.Contains('***')) 'причина аварии попала в очередь без маскирования'
+                Remove-Item -LiteralPath $bad
+                Start-GatePendingReports $config
+                $limit = [datetime]::UtcNow.AddSeconds(30)
+                do { Start-Sleep -Milliseconds 100 } while ([IO.File]::Exists((Join-Path $dir 'dispatch/end.pending')) -and [datetime]::UtcNow -lt $limit)
+                $events = @(Get-ChildItem -LiteralPath $env:CI_FAKE_HTTP -Filter 'dispatch-*.json' | Sort-Object Name | ForEach-Object { ([IO.File]::ReadAllText($_.FullName) | ConvertFrom-Json).client_payload })
+                Check ($events.Count -eq 2 -and $events[0].stage -eq 'verdict' -and $events[1].stage -eq 'crash') 'ожидались вердикт и авария по одному разу и в этом порядке'
+                $op = Start-GateOperationReport 'update-gate' $config
+                # При откате установщик успел заменить publish.ps1 до записи итога.
+                [IO.File]::WriteAllText($publisher, "throw 'Старый отправитель не знает OperationDir'", $utf8Bom)
+                Complete-GateOperation $op updated 'Обновление завершено'
+                $limit = [datetime]::UtcNow.AddSeconds(30)
+                $last = Join-Path $env:CI_FAKE_HTTP 'dispatch-03.json'
+                do { Start-Sleep -Milliseconds 100 } while (-not [IO.File]::Exists($last) -and [datetime]::UtcNow -lt $limit)
+                $event = ([IO.File]::ReadAllText($last) | ConvertFrom-Json).client_payload
+                Check ($event.operation -eq 'update-gate' -and $event.outcome -eq 'updated') 'замена скриптов при откате сорвала отправку'
+            } finally { $env:CI_FAKE_HTTP = $previousHttp; $env:CI_FAKE_GITHUB = $previousGit }
+        }
+    }
+    @{
         Name = 'operation-report-pending-parts'
         Text = 'сбой на второй части, досылка оставшихся в свой репозиторий, полный Unicode-текст и маскирование до записи'
         Run = {

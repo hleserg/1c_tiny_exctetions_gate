@@ -1,0 +1,124 @@
+﻿#requires -Version 5.1
+@{
+    Name = 'telemetry-sender'
+    Text = 'Начало, безопасный пакет, ожидание без новых строк, ответ, обрыв после потери связи и повтор без дублей'
+    Run = {
+        param($Name)
+        $sb = New-GitSandbox $Name -Extra @{RunProgressToGit=$true;RunFilesRepo='owner/ext';PublishOperations=$false}
+        $testProfile = Join-Path $sb 'config.psd1'
+        $settings = Import-PowerShellDataFile $testProfile
+        $gh = Get-FakeGh $sb
+        $main = (Get-GhHead $gh 'main').Sha
+        . (Join-Path $sb 'publish.ps1') -Config (Join-Path $sb 'unused')
+        . (Join-Path $sb 'operations.ps1')
+        $op = Start-GateOperation $settings $testProfile 'run' -LocalOnly
+        $id = Split-Path -Leaf $op.Dir
+        $path = 'operations/' + $id + '/'
+        $route = Get-OperationRoute $settings
+        $spool = Get-OperationRoot $settings
+        $secrets = Get-PublishSecrets $settings ''
+        $first = Read-OperationQueue $spool $route $secrets $false
+        Check ($first.Active -and $first.Files.Count -eq 1) 'ожидаем первый пакет сразу после запуска'
+        Send-OperationBatch $gh 'gate-runs' $first
+        $firstHead = (Get-GhHead $gh 'gate-runs').Sha
+        $firstTree = Get-GhFiles $gh $firstHead
+        Check ($firstTree.ContainsKey($path + '00000-start.json') -and $firstTree.ContainsKey($path+'status.md')) 'нет первого события и состояния для оператора'
+        Check (@($firstTree.Keys | Where-Object { $_ -like 'operations/by-date/*' }).Count -eq 1) 'новую операцию нельзя найти по дате'
+        $waitId = [guid]::NewGuid().ToString('N')
+        $run = '20000101-130405'
+        Write-OperationEvent $op 'step' @{title='Проверка'; step=1;total=2; run=$run;etaSeconds=13;etaUnknown=1;stepEtaSeconds=3}
+        Write-OperationEvent $op 'log' @{message='Pwd=hidden-secret';Base='secret-base';user='private-person';summary='private-text'}
+        Write-OperationEvent $op 'warn' @{message='tok-git'}
+        Write-OperationEvent $op 'step' @{status='waitingForOperator';waitId=$waitId;questionKind='one';question='Продолжить?';options=@('Да','Нет')}
+        $second = Read-OperationQueue $spool $route $secrets $false
+        Check ($second.Files.Count -eq 4) 'события не накопились одним пакетом'
+        $blocked = & {
+            function Set-GhBranch { throw 'подставной конфликт ссылки' }
+            try { Send-OperationBatch $gh 'gate-runs' $second; return $false } catch { return $true }
+        }
+        Check ($blocked -and (Get-GhHead $gh 'gate-runs').Sha -eq $firstHead) 'конфликт ссылки не сохранил прежнее состояние'
+        Check ([IO.File]::Exists($second.Files[0])) 'непринятый пакет отмечен отправленным'
+        Send-OperationBatch $gh 'gate-runs' $second
+        $tree = Get-GhFiles $gh (Get-GhHead $gh 'gate-runs').Sha
+        $state = $utf8.GetString((Get-GhBlob $gh $tree[$path+'status.json'])) | ConvertFrom-Json
+        Check ($state.status -eq 'waitingForOperator' -and $state.wait.waitId -eq $waitId -and $state.wait.options.Count -eq 2) 'не опубликован вопрос с вариантами'
+        Check ($state.etaSeconds -eq 13 -and $state.etaUnknown -eq 1 -and $state.stepEtaSeconds -eq 3) 'не переданы частичные оценки времени'
+        $live = $utf8.GetString((Get-GhBlob $gh $tree[('live/'+$run+'.txt')]))
+        Check ($live.Contains('Продолжить?') -and $live.Contains('Нет') -and $live.Contains('1/2')) 'человекочитаемый журнал потерял вопрос или прогресс'
+        foreach ($file in @(Get-ChildItem $op.Dir -Filter '*.json*')) {
+            Check (-not ([IO.File]::ReadAllText($file.FullName) -match 'hidden-secret|secret-base|private-person|private-text|tok-git')) 'чувствительный текст попал на диск'
+        }
+        foreach ($key in $tree.Keys) {
+            Check (-not ($utf8.GetString((Get-GhBlob $gh $tree[$key])) -match 'hidden-secret|secret-base|private-person|private-text|tok-git')) 'чувствительный текст попал в Git'
+        }
+        $quiet = Read-OperationQueue $spool $route $secrets $false
+        Check ($quiet.Changes.Count -eq 0) 'пустой опрос создал коммит'
+        $checkpoint = Join-Path $op.Dir 'status.checkpoint'
+        $state.heartbeatAt = [DateTimeOffset]::UtcNow.AddMinutes(-2).ToString('o')
+        Save-GateReportJson $checkpoint $state
+        $heartbeat = Read-OperationQueue $spool $route $secrets $false
+        Check ($heartbeat.Active -and $heartbeat.Files.Count -eq 0 -and $heartbeat.Changes.Count -gt 0) 'нет heartbeat при живом молчащем процессе'
+        Send-OperationBatch $gh 'gate-runs' $heartbeat
+        $fresh = Get-OperationSnapshot (Get-Item $op.Dir)
+        Check ($fresh.status -eq 'waitingForOperator' -and $fresh.lastSeq -eq 4 -and [DateTimeOffset]$fresh.heartbeatAt -gt [DateTimeOffset]$state.heartbeatAt) 'heartbeat сбросил вопрос или создал ложный шаг'
+        Write-OperationEvent $op 'step' @{status='resumed';waitId=$waitId;answer='answered';selected=@(1)}
+        Write-OperationEvent $op 'fail' @{title='Проверка';status='failed'}
+        Write-OperationEvent $op 'step' @{status='waitingForOperator';waitId=$waitId;question='Повторить?';options=@('Да','Нет')}
+        [IO.File]::WriteAllText((Join-Path $op.Dir 'pid.txt'), '0|2000-01-01')
+        $foreign = Read-OperationQueue $spool 'other/repo|gate-runs' $secrets $false
+        Check ($foreign.Changes.Count -eq 0) 'профиль другой площадки подобрал очередь'
+        $oldFake = $env:CI_FAKE_GITHUB
+        try {
+            $env:CI_FAKE_GITHUB = Join-Path $sb 'fake-github'
+            & (Join-Path $sb 'publish.ps1') -WatchOperations -Config $testProfile
+            $finalHead = (Get-GhHead $gh 'gate-runs').Sha
+            & (Join-Path $sb 'publish.ps1') -WatchOperations -Config $testProfile
+        } finally { $env:CI_FAKE_GITHUB = $oldFake }
+        $tree = Get-GhFiles $gh $finalHead
+        $final = $utf8.GetString((Get-GhBlob $gh $tree[$path+'status.json'])) | ConvertFrom-Json
+        Check ($final.status -eq 'interrupted' -and $final.lastSeq -eq 9 -and -not $final.wait -and $final.lastClosedWait.waitId -eq $waitId) 'не восстановлен обрыв во время ожидания'
+        Check ($tree.ContainsKey($path+'00008-crash.json') -and $tree.ContainsKey($path+'00003-warn.json') -and $tree.ContainsKey($path+'00006-fail.json')) 'нет отдельных событий для контроля ошибок'
+        Check ((Get-GhHead $gh 'gate-runs').Sha -eq $finalHead -and (Get-GhHead $gh 'main').Sha -eq $main) 'досылка продублировала события или затронула main'
+    }
+}
+
+@{
+    Name = 'telemetry-sender-backoff'
+    Text = 'Фоновый отправитель повторяет пакет после сетевой ошибки и выжидает ограничение GitHub'
+    Run = {
+        param($Name)
+        $sb = New-GitSandbox $Name -Extra @{RunProgressToGit=$true;RunFilesRepo='owner/ext'}
+        $testProfile = Join-Path $sb 'config.psd1'
+        $settings = Import-PowerShellDataFile $testProfile
+        $gh = Get-FakeGh $sb
+        . (Join-Path $sb 'publish.ps1') -Config (Join-Path $sb 'unused')
+        . (Join-Path $sb 'operations.ps1')
+        $op = Start-GateOperation $settings $testProfile 'Prepare' -LocalOnly
+        Write-OperationEvent $op 'finish' @{status='completed'}
+        $oldFake = $env:CI_FAKE_GITHUB
+        $oldGetHead = (Get-Command Get-GhHead).ScriptBlock
+        $probe = @{attempts=0; sleeps=@()}
+        try {
+            $env:CI_FAKE_GITHUB = Join-Path $sb 'fake-github'
+            & {
+                function Get-GhHead {
+                    param($Gh, $Branch)
+                    $probe.attempts++
+                    if ($probe.attempts -eq 1) { throw 'недоступна сеть' }
+                    if ($probe.attempts -eq 2) {
+                        $limited = [Exception]::new('ограничение частоты запросов')
+                        $limited.Data['RetryAfterSeconds'] = 71
+                        throw $limited
+                    }
+                    & $oldGetHead $Gh $Branch
+                }
+                function Start-Sleep { param($Seconds); $probe.sleeps += [int]$Seconds }
+                Watch-GateOperations $settings
+            }
+        } finally { $env:CI_FAKE_GITHUB = $oldFake }
+        Check ($probe.attempts -eq 3 -and ($probe.sleeps -join ',') -eq '2,71') 'отправитель не учёл backoff и время повторного запроса GitHub'
+        $tree = Get-GhFiles $gh (Get-GhHead $gh 'gate-runs').Sha
+        $prefix = 'operations/' + (Split-Path -Leaf $op.Dir) + '/'
+        Check ($tree.ContainsKey($prefix+'00001-finish.json') -and [IO.File]::Exists((Join-Path $op.Dir 'finished.sent'))) 'после восстановления связи потерялся итог'
+    }
+}
