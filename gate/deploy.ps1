@@ -4564,13 +4564,14 @@ function New-GitTempBranch {
 function Get-GitComparisonBase {
     # Закрытый без слияния снимок не должен стать родителем новой выгрузки. Сверяем живую базу целиком
     # с общим предком и main. Если в закрытую ветку добавили чужой коммит, оставляем её на проверке.
-    param($Setup, $State, [string]$Head)
+    param($Setup, $State, [string]$Head, [ref]$OpenSnapshot)
     $known = [string]$State['commit']
     if (-not $known -or $known -cne $State['pendingCommit'] -or [int]$State['pendingNumber'] -le 0 -or $known -ceq $Head) { return $known }
     try { $pr = Get-GhPull $Setup.Gh ([int]$State['pendingNumber']) }
     catch { Write-RunLog ("git: статус PR #{0} не прочитан, сохраняю основу {1}: {2}" -f $State['pendingNumber'],$known,$_.Exception.Message); return $known }
-    if ($pr.State -eq 'closed' -and -not $pr.Merged -and $pr.Head -ceq $known -and
-        $pr.HeadRef -ceq $State['pendingBranch'] -and $pr.BaseRef -ceq $Setup.Branch) {
+    if ($pr.Merged -or $pr.Head -cne $known -or $pr.HeadRef -cne $State['pendingBranch'] -or $pr.BaseRef -cne $Setup.Branch) { return $known }
+    if ($pr.State -eq 'open' -and $null -ne $OpenSnapshot) { $OpenSnapshot.Value = $known }
+    if ($pr.State -eq 'closed') {
         $base = ''
         if (-not (Test-GhContains -Gh $Setup.Gh -Branch '' -Head $Head -Commit $known -MergeBase ([ref]$base)) -and $base) {
             Write-RunLog ("git: PR #{0} закрыт без слияния, сверяю базу с {1} и {2}" -f $pr.Number,$base,$Head)
@@ -4580,12 +4581,69 @@ function Get-GitComparisonBase {
     return $known
 }
 
+function Get-GitOpenCardSnapshotBase {
+    # Старая версия могла открыть PR до установки исправления. Проверяем именно дерево этого PR:
+    # все добавленные файлы из подтверждённого архива, каждый blob совпадает с выгрузкой базы,
+    # в манифесте нет самостоятельных правок. Любое расхождение оставляет PR на проверке.
+    param($Setup, $State, [string]$Pending, [string]$Head, $Snapshot, $PendingFiles, $HeadFiles)
+    if (-not $Pending -or (-not $State['retiredCards'].Count -and -not (Get-Setting $cfg 'GitProcessingCardProofs' @()))) { return $null }
+    $manifest = 'processings/manifest.json'
+    if (-not $PendingFiles.ContainsKey($manifest) -or -not $Snapshot.Files.ContainsKey($manifest)) { return $null }
+    $ancestor = ''
+    if ((Test-GhContains -Gh $Setup.Gh -Branch '' -Head $Head -Commit $Pending -MergeBase ([ref]$ancestor)) -or -not $ancestor) { return $null }
+    $prior = if ($ancestor -ceq $Head) { $HeadFiles } else { Get-GhFiles $Setup.Gh $ancestor }
+    if (-not $prior.ContainsKey($manifest) -or $prior[$manifest] -ceq $PendingFiles[$manifest]) { return $null }
+    foreach ($path in $prior.Keys) { if (-not $PendingFiles.ContainsKey($path)) { return $null } }
+    $added = @{}
+    foreach ($path in $PendingFiles.Keys) {
+        if ($path -ceq $manifest -or $PendingFiles[$path] -ceq $prior[$path]) { continue }
+        if ($prior.ContainsKey($path) -or $path -cnotmatch '^processings/[^/]+~[0-9a-fA-F]{8}/' -or -not $Snapshot.Files.ContainsKey($path)) { return $null }
+        $file = $Snapshot.Files[$path]
+        if ((Get-GitBlobSha ([IO.File]::ReadAllBytes($file))) -cne $PendingFiles[$path]) { return $null }
+        $added[$path] = $file
+    }
+    if (-not $added.Count) { return $null }
+    $dir = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N'))
+    $null = [IO.Directory]::CreateDirectory($dir)
+    try {
+        $file = Join-Path $dir 'manifest.json'
+        [IO.File]::WriteAllBytes($file, (Get-GhBlob $Setup.Gh $PendingFiles[$manifest]))
+        $added[$manifest] = $file
+        $copy = @{Files=$added}
+        $cards = Get-GitCardComparison $Setup $State $copy $prior $HeadFiles
+        if ($copy.Files.Count -ne 1 -or (Select-GitCardChanges $cards @() $copy).Count) { return $null }
+        # Прежний гейт писал полные строки. Пропавшие поля или незнакомые правки формата нельзя объявить служебными.
+        $fields = @('ref','folder','objectName','title','kind','use','safeMode','deleted','targets','version','file','fileHash')
+        $dates = @('fileUpdatedAt','fileDateSource','cardUpdatedAt','cardDateSource')
+        foreach ($ref in $cards.Before.Keys) { if (-not $cards.Actual.Contains($ref)) { return $null } }
+        foreach ($row in $cards.Actual.Values) {
+            $old = $cards.Before[$row.ref]
+            if ($old) {
+                foreach ($property in $old.PSObject.Properties) {
+                    if ($property.Name -notin $dates -and -not $row.PSObject.Properties[$property.Name]) { return $null }
+                }
+            }
+            foreach ($property in $row.PSObject.Properties) {
+                if ($property.Name -notin $fields -and $property.Name -notin $dates -and
+                    (Get-GitCardValue $row $property.Name) -cne (Get-GitCardValue $old $property.Name)) { return $null }
+            }
+        }
+        $current = Get-GhPull $Setup.Gh ([int]$State['pendingNumber'])
+        if ($current.State -ne 'open' -or $current.Head -cne $Pending -or $current.HeadRef -cne $State['pendingBranch'] -or $current.BaseRef -cne $Setup.Branch) { return $null }
+        # Исходники PR сверены до байта. Пропускаем его ожидание, а живую базу заново сравнивает обычный импорт.
+        Write-RunLog ("git: в открытом PR #{0} подтверждён только прежний результат загрузки, сверяю temp с {1}" -f $State['pendingNumber'],$ancestor)
+        return @{Commit=$ancestor; Files=$prior}
+    }
+    finally { [IO.Directory]::Delete($dir, $true) }
+}
+
 function Invoke-GitExport {
     # Первая и последующие выгрузки идут одним путём: снимок в новой ветке и PR.
     param($Setup, $State)
     $head = Get-GhHead -Gh $Setup.Gh -Branch $Setup.Branch
     if (-not $head.Sha) { throw ("В {0} нет ветки {1} для PR. Создай её с начальным коммитом, настрой проверки PR и повтори выгрузку." -f $Setup.Repo, $Setup.Branch) }
-    $base = Get-GitComparisonBase $Setup $State $head.Sha
+    $openSnapshot = ''
+    $base = Get-GitComparisonBase $Setup $State $head.Sha ([ref]$openSnapshot)
     if (-not $base) { $base = $head.Sha }
     $baseFiles = Get-GhFiles -Gh $Setup.Gh -Commit $base
     $headFiles = $baseFiles
@@ -4617,6 +4675,8 @@ function Invoke-GitExport {
     # ** Хлебников С.Ю. 20261123 конец
     $snapshot = Get-TempSnapshot -Setup $Setup -Extensions $tracked.Extensions -WithProcessings:$tracked.HasProcessings
     foreach ($item in $snapshot.Missing) { Write-Line ("  в {0} нет: {1} - в git остаётся как есть" -f $script:TempBase, $item) 'Yellow' }
+    $reviewed = Get-GitOpenCardSnapshotBase $Setup $State $openSnapshot $head.Sha $snapshot $baseFiles $headFiles
+    if ($reviewed) { $base = $reviewed.Commit; $baseFiles = $reviewed.Files }
     $cards = Get-GitCardComparison $Setup $State $snapshot $baseFiles $headFiles
     $comparison = Get-GitSnapshotComparison $Setup $snapshot.Files $baseFiles $headFiles $base $head.Sha $State $snapshot
     $changes = Compare-GitSnapshot -Local $snapshot.Files -Remote $comparison.Known -Prefixes $snapshot.Prefixes -Ignore (Get-GitSkippedPaths $snapshot $baseFiles) -LocalShas $comparison.LocalShas
@@ -5418,8 +5478,9 @@ function Invoke-GitImport {
         return 0
     }
     $headFiles = Get-GhFiles -Gh $Setup.Gh -Commit $head.Sha
-    $known = Get-GitComparisonBase $Setup $State $head.Sha
-    $closedSnapshot = $known -and $known -cne [string]$State['commit']
+    $openSnapshot = ''
+    $known = Get-GitComparisonBase $Setup $State $head.Sha ([ref]$openSnapshot)
+    $supersededSnapshot = $known -and $known -cne [string]$State['commit']
     $knownFiles = $headFiles
     if ($known -and $known -ne $head.Sha) {
         try { $knownFiles = Get-GhFiles -Gh $Setup.Gh -Commit $known }
@@ -5435,6 +5496,8 @@ function Invoke-GitImport {
     Initialize-GitBinaryShas -Setup $Setup -FileSets @($knownFiles, $headFiles)
     $snapshot = Get-TempSnapshot -Setup $Setup -Extensions $tracked.Extensions -WithProcessings:$withProcessings
     Write-OperationEvent $script:GateOperation 'step' @{stage='compare';title='Сравнение выгрузки с Git';step=3;total=5}
+    $reviewed = Get-GitOpenCardSnapshotBase $Setup $State $openSnapshot $head.Sha $snapshot $knownFiles $headFiles
+    if ($reviewed) { $known = $reviewed.Commit; $knownFiles = $reviewed.Files; $knownName = Get-GitShort $known; $supersededSnapshot = $true }
     $cards = Get-GitCardComparison $Setup $State $snapshot $knownFiles $headFiles
     $skippedPaths = Get-GitSkippedPaths $snapshot $knownFiles
     # ** Хлебников С.Ю. 20261124 SHA и ссылка из снимка подтверждают исходный EPF поставщика, даже если выгрузка форм отличается.
@@ -5513,7 +5576,7 @@ function Invoke-GitImport {
         }
         Write-Line ("Загружаю {0} поверх правок {1}: так решили." -f $Setup.Branch, $script:TempBase) 'Yellow'
     }
-    elseif (-not $closedSnapshot -and (Test-GitPendingSourceChanges $Setup $State $head.Sha)) {
+    elseif (-not $supersededSnapshot -and (Test-GitPendingSourceChanges $Setup $State $head.Sha)) {
         if ($Unattended) {
             Write-Line ("Правки {0} из pull request #{1} ещё не в {2}: без человека {2} не гружу." -f $script:TempBase, $State['pendingNumber'], $Setup.Branch) 'Yellow'
             Save-GitImportResult -Setup $Setup -Ran $false -Run '' -Code 0 -Note ("pull request #{0} с правками temp не слит: main не грузил" -f $State['pendingNumber']) -Outcome 'pending' -Commit $head.Sha
