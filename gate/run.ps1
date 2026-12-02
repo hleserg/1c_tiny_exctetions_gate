@@ -143,6 +143,7 @@ param(
     # в тестовой базе после загрузки и канареечного входа. Без ключа - папка actions комплекта.
     [Parameter(ParameterSetName = 'Run')]
     [string]$ActionsDir = '',
+    [string]$GitCardWatchFile = '',
 
     # Папка канала интерфейса ci.exe: его задаёт сам ci.exe, руками не нужен.
     [Parameter(ParameterSetName = 'Run')]
@@ -3943,6 +3944,7 @@ function Set-ResumeKitFields {
             $proc.TargetFolder = [string](Get-UiField $old 'folder' $proc.TargetFolder)
             $proc.AppliedSha256 = [string](Get-UiField $old 'appliedSha256' '')
             $proc.LoadedSha256 = [string](Get-UiField $old 'loadedSha256' '')
+            $proc.RegisteredCard = [string](Get-UiField $old 'registeredCard' '')
             $proc | Add-Member -NotePropertyName KeepRoot -NotePropertyValue $true -Force
         }
         if ($script:ResumeRun.Reused.ContainsKey('load')) {
@@ -3967,7 +3969,7 @@ function Save-RunState {
             [ordered]@{
                 name = $_.Name; kind = $_.Kind; path = $_.Path; hash = [string]$_.Hash; inboxItem = [string]$_.InboxItem; file = [string]$_.File
                 fileName = [string]$_.FileName; objectName = [string]$_.ObjectName; ref = [string]$_.Ref; isNew = [string]$_.IsNew
-                targetRef = [string]$_.TargetRef; folder = [string]$_.TargetFolder; expectedTargetHash = [string]$_.ExpectedTargetHash; expectSha256 = [string]$_.ExpectSha256; appliedSha256 = [string]$_.AppliedSha256; loadedSha256 = [string]$_.LoadedSha256
+                targetRef = [string]$_.TargetRef; folder = [string]$_.TargetFolder; expectedTargetHash = [string]$_.ExpectedTargetHash; expectSha256 = [string]$_.ExpectSha256; appliedSha256 = [string]$_.AppliedSha256; registeredCard = [string]$_.RegisteredCard; loadedSha256 = [string]$_.LoadedSha256
                 oldVersion = [string]$_.OldVersion; newVersion = [string]$_.NewVersion; oldB64 = [string]$_.OldB64; oldFile = [string]$_.OldFile
                 tried = [bool]$_.Tried; touched = [bool]$_.Touched; loaded = [bool]$_.Loaded
             } })
@@ -5990,6 +5992,9 @@ function Invoke-GateActionsStep {
     $lines.Add(('kind=' + (Get-GateActionsKind)))
     $lines.Add(('items=' + $items))
     foreach ($action in $script:GateActions) { $lines.Add(('action=' + $action.Id)) }
+    if ($GitCardWatchFile) {
+        foreach ($ref in [IO.File]::ReadAllLines($GitCardWatchFile)) { $lines.Add(('watch-card=' + [guid]::Parse($ref).ToString())) }
+    }
     [System.IO.File]::WriteAllLines($paramsFile, [string[]]$lines, $Utf8Bom)
 
     $testedHash = (Get-FileHash -LiteralPath $script:GateActionsEpf -Algorithm SHA256).Hash
@@ -8214,7 +8219,7 @@ function New-KitProcessing {
         Name = $name; Kind = [string]$Entry.Kind; Path = $path; Xml = $xml; FileName = $fileName; File = $source
         IsReport = $isReport; What = $what; Tried = $false; Touched = $false; Loaded = $false; IsNew = 'unknown'; Ref = ''; ObjectName = ''
         OldVersion = ''; NewVersion = ''; OldB64 = ''; OldFile = ''; InboxItem = (Get-EntryInboxItem $Entry)
-        TargetRef = $targetRef; TargetFolder = $targetFolder; ExpectSha256 = $expectSha; ExpectedTargetHash = $expectedTargetHash; AppliedSha256 = ''; LoadedSha256 = ''; Registration = ''
+        TargetRef = $targetRef; TargetFolder = $targetFolder; ExpectSha256 = $expectSha; ExpectedTargetHash = $expectedTargetHash; AppliedSha256 = ''; LoadedSha256 = ''; RegisteredCard = ''; Registration = ''
     }
 }
 
@@ -9220,6 +9225,14 @@ for ($procIndex = 0; $procIndex -lt $kitProcessings.Count; $procIndex++) {
         Add-StepResult -Name $registerName -Status 'OK' -Detail ($detail + '; объект подключён, проверка завершена') -Log $session.ResultFile -Seconds $session.Seconds
         $proc.Loaded = $true
         $proc.LoadedSha256 = $actualSha
+        if ($values['cardjson']) {
+            $registered = ConvertFrom-Json -InputObject $values['cardjson']
+            $registered.targets = @($registered.targets | Where-Object { $_ } | Sort-Object -Unique)
+            foreach ($pair in @{ref=$proc.Ref; folder=$proc.TargetFolder; file=$proc.FileName; fileHash=('sha256:' + $actualSha)}.GetEnumerator()) {
+                $registered | Add-Member -NotePropertyName $pair.Key -NotePropertyValue $pair.Value
+            }
+            $proc.RegisteredCard = ConvertTo-Json -InputObject $registered -Compress -Depth 4
+        }
         Save-RunState
     }
 }
@@ -9769,7 +9782,7 @@ function Write-RunSummary {
         kit         = $Kit
         kitItems    = @($kitItems | ForEach-Object { [pscustomobject]@{ name = $_.Name; kind = $_.Kind; version = $_.Version; source = $_.Source; label = $_.Label; path = $_.Path; wasInBase = $_.WasInBase; loadTried = [bool]$_.LoadTried; touched = [bool]$_.Touched; loaded = [bool]$_.Loaded } })
         kitSource   = $KitSource
-        kitProcessings = @($kitProcessings | ForEach-Object { [pscustomobject]@{ name = $_.Name; kind = $_.Kind; fileName = $_.FileName; isReport = $_.IsReport; path = $_.Path; file = $_.File; objectName = $_.ObjectName; ref = $_.Ref; isNew = $_.IsNew; oldVersion = $_.OldVersion; newVersion = $_.NewVersion; oldB64 = $_.OldB64; oldFile = $_.OldFile; touched = $_.Touched; tried = [bool]$_.Tried; loaded = [bool]$_.Loaded; targetRef = [string](Get-UiField $_ 'TargetRef' ''); folder = [string](Get-UiField $_ 'TargetFolder' ''); expectSha256 = [string](Get-UiField $_ 'ExpectSha256' ''); loadedSha256 = [string](Get-UiField $_ 'LoadedSha256' ''); registration = [string](Get-UiField $_ 'Registration' '') } })
+        kitProcessings = @($kitProcessings | ForEach-Object { [pscustomobject]@{ name = $_.Name; kind = $_.Kind; fileName = $_.FileName; isReport = $_.IsReport; path = $_.Path; file = $_.File; objectName = $_.ObjectName; ref = $_.Ref; isNew = $_.IsNew; oldVersion = $_.OldVersion; newVersion = $_.NewVersion; oldB64 = $_.OldB64; oldFile = $_.OldFile; touched = $_.Touched; tried = [bool]$_.Tried; loaded = [bool]$_.Loaded; targetRef = [string](Get-UiField $_ 'TargetRef' ''); folder = [string](Get-UiField $_ 'TargetFolder' ''); expectSha256 = [string](Get-UiField $_ 'ExpectSha256' ''); registeredCard = [string](Get-UiField $_ 'RegisteredCard' ''); loadedSha256 = [string](Get-UiField $_ 'LoadedSha256' ''); registration = [string](Get-UiField $_ 'Registration' '') } })
         verdict     = $verdict
         failed      = $failed.Count
         warned      = $warned.Count

@@ -645,7 +645,7 @@ $gitBootstrapAnswers = @(
 
 # Заглушка run.ps1 для «Загрузить из git»: записывает, с каким комплектом её позвали, и итог прогона - всё загрузилось.
 $gitRunStub = @'
-param([string]$Kit = '', [string]$KitSource = '', [string]$KitBranch = '', [string]$ActionsDir = '', [string]$Config = '', [string]$UiChannel = '', [string]$OnNotGreen = '', [string]$OnSessions = '')
+param([string]$Kit = '', [string]$GitCardWatchFile = '', [string]$KitSource = '', [string]$KitBranch = '', [string]$ActionsDir = '', [string]$Config = '', [string]$UiChannel = '', [string]$OnNotGreen = '', [string]$OnSessions = '')
 $dir = Join-Path $PSScriptRoot ('runs\' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
 New-Item -ItemType Directory -Path $dir -Force | Out-Null
 $lines = @(('Kit=' + $Kit), ('KitSource=' + $KitSource), ('KitBranch=' + $KitBranch), ('ActionsFrom=' + $ActionsDir), ('OnNotGreen=' + $OnNotGreen), ('OnSessions=' + $OnSessions))
@@ -677,7 +677,7 @@ if ($actions) {
     }
 }
 [System.IO.File]::WriteAllLines((Join-Path $dir 'stub.txt'), [string[]]$lines, (New-Object System.Text.UTF8Encoding($true)))
-$verdict = @{ verdict = 'GREEN'; runId = (Split-Path -Leaf $dir); kitDecision = ''; kitItems = $items; kitProcessings = @() }
+$verdict = @{ baseKey = 'erp_temp_test'; verdict = 'GREEN'; runId = (Split-Path -Leaf $dir); kitDecision = ''; kitItems = $items; kitProcessings = @() }
 [System.IO.File]::WriteAllText((Join-Path $dir 'verdict.json'), (ConvertTo-Json -InputObject $verdict -Depth 4), (New-Object System.Text.UTF8Encoding($true)))
 Write-Host 'заглушка гейта: прогон записан'
 exit 0
@@ -1405,7 +1405,9 @@ function Original-Save-ProcessWindows {
             $xml = Add-InboxFile $sb 'Печать_выгрузка\Печать.xml' $epfDump
             $kitSub = Split-Path -Parent $xml
             [IO.File]::WriteAllText(($kitSub + '.gate.json'), '{"ref":"","folder":"Печать","sha256":""}', $utf8)
-            $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}"' -f $kitSub)
+            $savedCard = @{objectName='Печать'; title='Печать актов'; version='2'; kind='Печатная форма'; use='Используется'; deleted=$false; safeMode=$true; targets=@('Документ.Акт')}
+            $fake = @{regepf=@(@{status='done'; cardjson=(ConvertTo-Json -InputObject $savedCard -Compress)})}
+            $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}"' -f $kitSub) -Fake $fake
             Check-Common $r; Check-Verdict $r 'GREEN' 0
             Check-Step $r 'Собрать Печать из файлов' 'OK'
             Check-Step $r 'Записать в справочник Печать' 'OK'
@@ -1416,6 +1418,9 @@ function Original-Save-ProcessWindows {
             $resume = Get-Content -Raw -Encoding UTF8 (Join-Path $r.RunDir 'resume.json') | ConvertFrom-Json
             $rp = $resume.kit.processings[0]
             Check ($rp.folder -eq 'Печать' -and $rp.loadedSha256 -eq $expectedSha) 'в resume.json не сохранились folder и loadedSha256 собранной обработки'
+            $card = ConvertFrom-Json -InputObject $vp.registeredCard
+            Check ($rp.registeredCard -ceq $vp.registeredCard -and $card.ref -eq $vp.ref -and $card.fileHash -ceq ('sha256:' + $expectedSha) -and
+                ($card.targets -join ',') -ceq 'Документ.Акт') 'сохранённое назначение, ссылка или фактический SHA регистрации потерялись'
         }
     },
     @{
@@ -5187,8 +5192,12 @@ function Original-Save-ProcessWindows {
             $same = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{dumps=$dumps} -Com $com
             Check ($same.ExitCode -eq 0 -and ($same.Output -match 'выгружать нечего')) 'пустые даты или форматирование JSON вызвали новый PR'
             $com.bases.erp_temp_test.processings[0].version = '2'
-            $rebuilt = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{dumps=$dumps} -Com $com
-            Check ($rebuilt.ExitCode -eq 0 -and ($rebuilt.Output -match 'выгружать нечего')) 'версия сборки без изменения исходников предложила PR'
+            $versionOnly = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{dumps=$dumps} -Com $com -Answers @(
+                @{Kind='confirm'; Header='снимок карточек'; Yes=$true})
+            $versionHead = (Read-GitStateFile $sb).pendingCommit
+            $versionFiles = Get-GhFiles $gh $versionHead
+            $versionRows = $utf8.GetString((Get-GhBlob $gh $versionFiles[$manifest])) | ConvertFrom-Json
+            Check ($versionOnly.ExitCode -eq 0 -and $versionHead -ne $base -and $versionRows[0].version -ceq '2') 'версия карточки без подтверждения записи гейтом исчезла из PR'
             $com.bases.erp_temp_test.processings[0].title = 'Другое название'
             $save = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{dumps=$dumps} -Com $com -Answers @(
                 @{Kind='confirm'; Header='снимок карточек'; Yes=$true})
@@ -5196,7 +5205,9 @@ function Original-Save-ProcessWindows {
             $cards = $state.commit
             Check ($save.ExitCode -eq 0 -and $cards -ne $base) 'явная выгрузка пропустила переименование карточки'
             $same = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
-            Check ($same.ExitCode -eq 0 -and ($same.Output -match 'загружать нечего')) 'снимок карточек остановил импорт'
+            Check ($same.ExitCode -eq 0 -and ($same.Output -match 'ещё не в main')) 'импорт не дождался решения по переименованию карточки'
+            $com.bases.erp_temp_test.processings[0].title = $row.title
+            $com.bases.erp_temp_test.processings[0].version = $row.version
             $module = 'extensions/Доработки/CommonModules/Д/Ext/Module.bsl'
             $changes = @(
                 [pscustomobject]@{Path=$module; Bytes=$utf8.GetBytes('Изменённый модуль')},
@@ -5603,7 +5614,7 @@ $resume = @{
     phases = @{ load = @{ state = 'done'; from = (Split-Path -Leaf $dir) } }
     kit = @{
         items = @(@{ name = 'Адаптация'; loaded = $true; touched = $true })
-        processings = @(@{ name = 'Печать'; folder = 'Печать'; ref = '__REF__'; loaded = $true; touched = $true; loadedSha256 = '__SHA__' })
+        processings = @(@{ name = 'Печать'; folder = 'Печать'; ref = '__REF__'; newVersion = '2'; loaded = $true; touched = $true; loadedSha256 = '__SHA__' })
     }
 }
 [IO.File]::WriteAllText((Join-Path $dir 'resume.json'), (ConvertTo-Json -InputObject $resume -Depth 8), (New-Object System.Text.UTF8Encoding($true)))
@@ -5860,8 +5871,92 @@ exit 1
         }
     },
     @{
+        Name = 'git-import-retired-processing'
+        Text = 'Действие архивирует удалённую из Git обработку. Повтор загрузки и выгрузка пусты, ручные изменения сохраняются.'
+        Run = {
+            param($Name)
+            $sb = New-GitSandbox $Name
+            $gh = Get-FakeGh $sb
+            $card = New-PrintProcessing '1' $printOld
+            $card.ref = 'aabbaabb-0000-0000-0000-000000000001'
+            $card.use = 'Используется'
+            $card.deleted = $false
+            $other = New-PrintProcessing '2' 'Другой модуль'
+            $other.objName = 'Сверка'
+            $other.ref = 'ddccddcc-0000-0000-0000-000000000002'
+            $com = New-ComState -TempProcessings @($card,$other)
+            $git = @{ Sandbox=$sb; Script='deploy.ps1'; Fake=@{dumps=(New-GitDumps)} }
+            $boot = Invoke-Script @git -Arguments '-GitExport' -Com $com -Answers $gitBootstrapAnswers
+            Check-DeployCommon $boot -LocksExpected $false
+            $base = (Read-GitStateFile $sb).commit
+            Set-GhBranch $gh main $base
+            $files = Get-GhFiles $gh $base
+            $manifest = 'processings/manifest.json'
+            $rows = $utf8.GetString((Get-GhBlob $gh $files[$manifest])) | ConvertFrom-Json
+            $remaining = @($rows | Where-Object { $_.ref -ne $card.ref })
+            $changes = @($files.Keys | Where-Object { $_ -like 'processings/Печать/*' } | ForEach-Object { [pscustomobject]@{Path=$_; Bytes=$null} })
+            $changes += [pscustomobject]@{Path=$manifest; Bytes=$utf8.GetBytes((ConvertTo-Json -InputObject $remaining -Depth 5))}
+            $changes += [pscustomobject]@{Path='actions/01-Архив.bsl'; Bytes=$utf8.GetBytes('// @Действие Архивировать карточку')}
+            $head = New-GhCommit $gh $base $changes 'Снять обработку и архивировать её карточку'
+            Set-GhBranch $gh main $head
+            $archive = @'
+$com = [IO.File]::ReadAllText($env:CI_FAKE_COM) | ConvertFrom-Json
+$card = $com.bases.erp_temp_test.processings[0]
+if ([IO.File]::ReadAllLines($GitCardWatchFile) -contains $card.ref) {
+    [IO.File]::AppendAllText((Join-Path $dir 'actions.txt'), ('archived=01-Архив|' + $card.ref + '|' + $card.use + [Environment]::NewLine), (New-Object Text.UTF8Encoding($false)))
+}
+$card.deleted = $true
+$card.use = 'Отключена'
+[IO.File]::WriteAllText($env:CI_FAKE_COM, (ConvertTo-Json $com -Depth 10), (New-Object Text.UTF8Encoding($false)))
+'@
+            [IO.File]::WriteAllText((Join-Path $sb 'run.ps1'), $gitRunStub.Replace('exit 0', ($archive + [Environment]::NewLine + 'exit 0')), $utf8Bom)
+            $load = Invoke-Script @git -Arguments '-GitImport' -Answers @(@{Kind='confirm'; Header='Загрузить в erp_temp_test из main'; Yes=$true})
+            Check-DeployCommon $load -LocksExpected $false
+            Check ((Read-GitStateFile $sb).actionsDone -contains '01-Архив') 'импорт не выполнил действие'
+            foreach ($mode in '-GitImport -GitUnattended','-GitExport','-GitImport -GitUnattended') {
+                $same = Invoke-Script @git -Arguments $mode
+                Check ($same.ExitCode -eq 0 -and ($same.Output -match '(загружать|выгружать) нечего') -and -not (Read-GitStateFile $sb).pendingCommit) ("архивная карточка повторно попала в PR при " + $mode)
+            }
+            Copy-Item -LiteralPath (Join-Path $ciRoot 'run.ps1') -Destination (Join-Path $sb 'run.ps1') -Force
+            $menu = Invoke-Script -Sandbox $sb -Fake $git.Fake -Answers @(
+                @{Kind='one'; Header='Гейт расширений'; Item='^Загрузить из git'},
+                @{Kind='one'; Header='Посмотрел'; Item='Вернуться в меню'},
+                @{Kind='one'; Header='Гейт расширений'; Item='^Выход'})
+            Check-DeployCommon $menu -LocksExpected $false
+            Check ($menu.ExitCode -eq 0 -and ($menu.Output -match 'загружать нечего') -and -not (Read-GitStateFile $sb).pendingCommit) 'пункт главного меню создал повторный снимок'
+            # На старой установке в state.json мог остаться уже закрытый ложный PR с деревом архива.
+            $legacy = New-GhCommit $gh $head @([pscustomobject]@{Path='processings/Печать~aabbaabb/Печать.xml';Bytes=$utf8.GetBytes('<archive/>')}) 'Снимок до обновления'
+            Set-GhBranch $gh 'temp/legacy' $legacy -Create
+            $oldPr = New-GhPull -Gh $gh -Head 'temp/legacy' -Base main -Title 'Снимок' -Body ''
+            New-Item -ItemType File -Path (Join-Path $gh.FakeDir ('pulls/{0}.closed' -f $oldPr.Number)) | Out-Null
+            $state = Read-GitStateFile $sb
+            $state.commit = $legacy
+            $state.pendingCommit = $legacy
+            $state.pendingBranch = 'temp/legacy'
+            $state.pendingNumber = $oldPr.Number
+            [IO.File]::WriteAllText((Join-Path $sb 'git/ext/state.json'), (ConvertTo-Json $state -Depth 6), $utf8Bom)
+            $same = Invoke-Script @git -Arguments '-GitImport -GitUnattended'
+            Check ($same.ExitCode -eq 0 -and (Read-GitStateFile $sb).commit -eq $head -and -not (Read-GitStateFile $sb).pendingCommit) 'старый закрытый PR снова стал основой снимка'
+            $card.deleted = $true
+            $card.use = 'Отключена'
+            $other.title = 'Ручная настройка'
+            $manual = Invoke-Script @git -Arguments '-GitImport -GitUnattended' -Com $com
+            $pending = (Read-GitStateFile $sb).pendingCommit
+            Check ($manual.ExitCode -eq 0 -and $pending) 'ручное название карточки не сохранено'
+            if ($pending) {
+                $saved = Get-GhFiles $gh $pending
+                $json = $utf8.GetString((Get-GhBlob $gh $saved[$manifest]))
+                Check ($json.Contains('Ручная настройка') -and -not $json.Contains($card.ref) -and -not @($saved.Keys -like 'processings/Печать*').Count) 'мусор попал в PR с настоящей правкой'
+            }
+            $card.content = $printNew
+            $changed = Invoke-Script @git -Arguments '-GitImport -GitUnattended' -Com $com
+            $saved = Get-GhFiles $gh (Read-GitStateFile $sb).pendingCommit
+            Check ($changed.ExitCode -eq 0 -and @($saved.Keys -like 'processings/Печать~aabbaabb/*').Count -gt 0) 'ручная замена файла архивной карточки потерялась'
+        }
+    },
+    @{
         Name = 'git-processings-all'
-        Text = 'обработки в git - все элементы справочника: два элемента с одним именем объекта - основной в <имя>/, помеченный на удаление в <имя>~<ссылка>/, элемент без файла - только в manifest.json (вид, публикация, безопасный режим, пометка, ссылка, хеш, назначение); повторная выгрузка - без конфигуратора; загрузка: правка в <имя>~<ссылка> не грузится, другой manifest в temp - не правка temp'
+        Text = 'обработки в git - все элементы справочника: два элемента с одним именем объекта - основной в <имя>/, помеченный на удаление в <имя>~<ссылка>/, элемент без файла - только в manifest.json (вид, публикация, безопасный режим, пометка, ссылка, хеш, назначение); повторная выгрузка - без конфигуратора; загрузка: правка в <имя>~<ссылка> не грузится, ручная правка карточки требует решения'
         Run = {
             param($Name)
             $sb = New-GitSandbox $Name
@@ -5919,9 +6014,10 @@ exit 1
             [System.IO.File]::WriteAllText((Join-Path $sb 'run.ps1'), $gitRunStub, $utf8Bom)
             Reset-FakeState $sb
             $imp = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport' -Fake @{ dumps = (New-GitDumps) } -Com $com2 -Answers @(
+                @{ Kind = 'one'; Header = 'правки после прошлой загрузки'; Item = 'Загрузить main всё равно' },
                 @{ Kind = 'confirm'; Header = 'Загрузить в erp_temp_test из main'; Yes = $true })
             Check-DeployCommon $imp -LocksExpected $false
-            Check ($imp.Unexpected.Count -eq 0) ("при загрузке неожиданные вопросы (manifest.json - правка temp?): " + ($imp.Unexpected -join ' | '))
+            Check ($imp.Unexpected.Count -eq 0) ("при загрузке неожиданные вопросы: " + ($imp.Unexpected -join ' | '))
             Check (@($imp.Output | Where-Object { $_ -match 'Печать~aaaaaaaa.*не основной элемент' }).Count -eq 1) 'не сказано, что правка не основного элемента не грузится'
             $stubs = @(Get-ChildItem -LiteralPath (Join-Path $sb 'runs') -Recurse -Filter 'stub.txt' -ErrorAction SilentlyContinue)
             Check ($stubs.Count -eq 1) 'загрузки не было'
