@@ -117,10 +117,16 @@ jobs:
   gate:
     name: Скрипты, тесты без 1С, сборка
     needs: [build, tests]
+    if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Итог сборки и 8 шардов тестов
-        run: echo "Сборка, проверки Go/PowerShell и все 8 шардов tests.ps1 пройдены."
+        run: |
+          if [ "${{ needs.build.result }}" != "success" ] || [ "${{ needs.tests.result }}" != "success" ]; then
+            echo "Сборка (${{ needs.build.result }}) или шарды тестов (${{ needs.tests.result }}) не прошли."
+            exit 1
+          fi
+          echo "Сборка, проверки Go/PowerShell и все 8 шардов tests.ps1 пройдены."
 
   bsl:
     name: BSL Language Server
