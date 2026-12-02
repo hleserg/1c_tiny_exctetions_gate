@@ -3060,7 +3060,7 @@ function Get-GateActionsStamp {
     # Отпечаток папки действий (имена и содержимое файлов): по нему продолжение видит, что действия поменялись.
     param([string]$Dir)
     if (-not $Dir -or -not (Test-Path -LiteralPath $Dir -PathType Container)) { return 'нет действий' }
-    $parts = @(Get-ChildItem -LiteralPath $Dir -File | Where-Object { $_.Extension -ieq '.bsl' } | Sort-Object Name | ForEach-Object {
+    $parts = @(Get-ChildItem -LiteralPath $Dir -File | Where-Object { $_.Extension -ieq '.bsl' -or $_.Name -ieq 'dependencies.json' } | Sort-Object Name | ForEach-Object {
             '{0}={1}' -f $_.Name, (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash })
     if ($parts.Count -eq 0) { return 'нет действий' }
     $sha = [System.Security.Cryptography.SHA256]::Create()
@@ -5664,6 +5664,11 @@ function Initialize-GateActions {
     $script:GateActionsDir = $dir
     if ($null -ne $script:RunState) { $script:RunState['actionsDir'] = $dir }
     $script:GateActions = Get-GateActions $dir
+    $script:GateActionDependencies = $null
+    if ($dir -and (Test-Path -LiteralPath (Join-Path $dir 'dependencies.json'))) {
+        $script:GateActionDependencies = [IO.File]::ReadAllText((Join-Path $dir 'dependencies.json')) | ConvertFrom-Json
+        Assert-GateActionDependencies $script:GateActionDependencies @($script:GateActions | ForEach-Object { $_.Id })
+    }
     $historyRegister = [string](Get-Setting $cfg 'HistoryRegister' '')
     $script:GateActionsNeeded = ($script:GateActions.Count -gt 0 -or (($kitItems.Count + $kitProcessings.Count) -gt 0 -and [bool]$historyRegister))
     if (-not $script:GateActionsNeeded) { return }
@@ -5838,7 +5843,10 @@ function Invoke-GateActionsStep {
                 done = [string](Get-Setting $cfg 'ActionsRegister' ''); history = [string](Get-Setting $cfg 'HistoryRegister' '')
                 commit = $commit; branch = $KitBranch }
             $proofFile = Join-Path $RunDir 'actions\verified.json'
-            [IO.File]::WriteAllText($proofFile, ($script:VerifiedActionPackage | ConvertTo-Json -Depth 3), $Utf8Bom)
+            if ($null -ne $script:GateActionDependencies) {
+                $script:VerifiedActionPackage | Add-Member -NotePropertyName dependencies -NotePropertyValue $script:GateActionDependencies
+            }
+            [IO.File]::WriteAllText($proofFile, ($script:VerifiedActionPackage | ConvertTo-Json -Depth 6), $Utf8Bom)
         } catch { $script:VerifiedActionPackage = $null; $stepStatus = 'FAIL'; $parts.Add($_.Exception.Message) }
     }
     if ($stepStatus -eq 'FAIL') { $parts.Add('Перед повтором сверь идентификаторы из actions.txt с регистром выполненных действий.') }
@@ -9218,6 +9226,39 @@ Save-FullCheckCounter -WasFullAll ($checkOnly.Count -eq 0)
 
 #region Вердикт
 
+Complete-CheckedStateSnapshot
+$dependencies = Get-UiField $script:VerifiedActionPackage 'dependencies' $null
+if ($null -ne $dependencies -and (Get-Setting $cfg 'ProdBase' '')) {
+    try {
+        if (-not (Get-UiField $script:CheckedState 'ok' $false)) { throw 'нет снимка базы после проверки' }
+        foreach ($row in $dependencies.PSObject.Properties) {
+            foreach ($dep in $row.Value) {
+                $kind,$name = $dep.Split('/',2)
+                if ($kind -eq 'after') { continue }
+                if ($kind -eq 'extension') {
+                    $item = Get-UiField $script:CheckedState.extensions $name $null
+                    if (-not (Get-UiField $item 'hash' '')) { throw ("{0}: в снимке нет расширения {1}" -f $row.Name,$name) }
+                } else {
+                    $cards = @($script:CheckedState.processingCards.PSObject.Properties | Where-Object { $_.Value.name -eq $name -and $_.Value.hash })
+                    if ($cards.Count -gt 1) {
+                        $kitCard = @($kitProcessings | Where-Object { $_.ObjectName -eq $name })
+                        if ($kitCard.Count -eq 1) {
+                            $ref = [string](Get-UiField $kitCard[0] 'TargetRef' '')
+                            if (-not $ref) { $ref = [string]$kitCard[0].Ref }
+                            $cards = @($cards | Where-Object Name -eq $ref)
+                        }
+                    }
+                    if ($cards.Count -ne 1) { throw ("{0}: в снимке требуется одна проверенная карточка {1}" -f $row.Name,$name) }
+                }
+            }
+        }
+    } catch {
+        $script:VerifiedActionPackage = $null
+        $proofFile = Join-Path $RunDir 'actions\verified.json'
+        if (Test-Path -LiteralPath $proofFile) { Remove-Item -LiteralPath $proofFile -ErrorAction Stop }
+        Add-StepResult -Name 'Зависимости действий' -Status 'FAIL' -Detail $_.Exception.Message
+    }
+}
 $failed = @($script:Steps | Where-Object { $_.status -eq 'FAIL' })
 $warned = @($script:Steps | Where-Object { $_.status -eq 'WARN' })
 $skipped = @($script:Steps | Where-Object { $_.status -eq 'SKIP' })
@@ -9285,11 +9326,6 @@ function Write-RunSummary {
     [System.IO.File]::WriteAllLines((Join-Path $RunDir 'summary.txt'), $text.ToArray(), $Utf8Bom)
     Save-RunState
 }
-
-# ** Хлебников С.Ю. 20261120 Снимок «что проверено» (#27): хеш-суммы расширений и обработок temp сразу после проверок,
-# до вопроса про комплект - по нему обновление рабочей сверяет, что выпускает то, что проверено.
-Complete-CheckedStateSnapshot
-# ** Хлебников С.Ю. 20261120 конец
 
 # Итог пишется сразу: вопрос про комплект может ждать ответа сколько угодно.
 Write-RunLog ('Вердикт: ' + [string]$verdict) # ** Хлебников С.Ю. 20261120 отметка времени вердикта для разбора времени (timeline.ps1)

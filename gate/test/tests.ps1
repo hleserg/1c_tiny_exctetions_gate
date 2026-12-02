@@ -664,6 +664,11 @@ if ($actions) {
     }
     $result += ('status=' + $status)
     [System.IO.File]::WriteAllLines((Join-Path $dir 'actions.txt'), [string[]]$result, (New-Object System.Text.UTF8Encoding($true)))
+    if ($status -eq 'ok' -and (Test-Path (Join-Path $actions 'dependencies.json'))) {
+        $out = New-Item -ItemType Directory -Path (Join-Path $dir 'actions') -Force
+        $proof = @{ dependencies = ([IO.File]::ReadAllText((Join-Path $actions 'dependencies.json')) | ConvertFrom-Json) }
+        [IO.File]::WriteAllText((Join-Path $out.FullName 'verified.json'), ($proof | ConvertTo-Json -Depth 5))
+    }
 }
 [System.IO.File]::WriteAllLines((Join-Path $dir 'stub.txt'), [string[]]$lines, (New-Object System.Text.UTF8Encoding($true)))
 $verdict = @{ verdict = 'GREEN'; runId = (Split-Path -Leaf $dir); kitDecision = ''; kitItems = $items; kitProcessings = @() }
@@ -5751,7 +5756,11 @@ exit 1
             $first = '20261120-01-Первое'
             $second = '20261120-02-Второе'
             $third = '20261121-01-Падает'
+            $dependencies = @{}
+            $dependencies[$first] = @()
+            $dependencies[$second] = @("after/$first")
             $withActions = New-GhCommit -Gh $gh -Parent $head -Changes @(
+                [pscustomobject]@{ Path = 'actions/dependencies.json'; Bytes = $utf8.GetBytes(($dependencies | ConvertTo-Json)) },
                 [pscustomobject]@{ Path = ('actions/{0}.bsl' -f $first); Bytes = (& $action 'Первое' 'Журнал.Добавить("1");') },
                 [pscustomobject]@{ Path = ('actions/{0}.bsl' -f $second); Bytes = (& $action 'Второе' 'Журнал.Добавить("2");') },
                 [pscustomobject]@{ Path = 'actions/README.md'; Bytes = $utf8.GetBytes('Действия после обновления') }) -Message 'действия'
@@ -5778,6 +5787,9 @@ exit 1
             $state = Read-GitStateFile $sb
             Check ((@($state.actionsDone) -contains $first) -and (@($state.actionsDone) -contains $second)) ('state.json: выполненные действия не записаны: ' + (@($state.actionsDone) -join ', '))
             Check ($state.commit -eq $withActions) 'после прогона действий state.json не на main'
+            Check ([bool]$state.actionDependenciesBlob) 'в состоянии отсутствует версия проверенных зависимостей'
+            $copied = @(Get-ChildItem (Join-Path $sb 'git') -Recurse -Filter dependencies.json)
+            Check (@($copied | Where-Object { ([IO.File]::ReadAllText($_.FullName) | ConvertFrom-Json).$second -contains "after/$first" }).Count -gt 0) 'зависимости из Git не переданы в прогон'
             Check (@($only.Output | Where-Object { $_ -match 'действия после обновления выполнены' }).Count -eq 1) 'не сказано, что действия выполнены'
 
             # Повтор: всё выполнено - прогона нет.
@@ -5792,6 +5804,7 @@ exit 1
             # Модуль - байт в байт как его выгрузит подставная 1С (BOM): после загрузки temp на этом коммите.
             $moduleBytes = [byte[]](@([byte]0xEF, [byte]0xBB, [byte]0xBF) + @($utf8.GetBytes('Процедура Д3() КонецПроцедуры')))
             $mixed = New-GhCommit -Gh $gh -Parent $withActions -Changes @(
+                [pscustomobject]@{ Path = 'actions/dependencies.json'; Bytes = $utf8.GetBytes((@{$first=@();$second=@("after/$first");$third=@()} | ConvertTo-Json)) },
                 [pscustomobject]@{ Path = 'extensions/Доработки/CommonModules/Д/Ext/Module.bsl'; Bytes = $moduleBytes },
                 [pscustomobject]@{ Path = ('actions/{0}.bsl' -f $third); Bytes = (& $action 'Падает' 'ВызватьИсключение "УПАДИ";') }) -Message 'расширение и действие'
             Set-GhBranch -Gh $gh -Branch 'main' -Sha $mixed
@@ -6695,6 +6708,7 @@ exit 1
 # песочница, запуск скрипта и проверки отсюда.
 $tests = @($tests) + @(. (Join-Path $here 'deploy-contract.tests.ps1'))
 $tests = @($tests) + @(. (Join-Path $here 'action-file-preflight.tests.ps1'))
+$tests = @($tests) + @(. (Join-Path $here 'deploy-optional-file.tests.ps1'))
 # Приёмка поставок подрядчика (раздел 5.26).
 $tests = @($tests) + @(. (Join-Path $here 'delivery.tests.ps1'))
 $tests = @($tests) + @(. (Join-Path $here 'operation-report.tests.ps1'))
