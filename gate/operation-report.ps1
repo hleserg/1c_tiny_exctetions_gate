@@ -132,14 +132,47 @@ function Protect-GateReportText {
     return $safe
 }
 
+function Read-GateReportText {
+    # Читаем один снимок. Windows должна разрешить замену имени файла, пока старый
+    # дескриптор открыт. Ошибка совместного доступа при самой замене кратковременна.
+    param([string]$Path)
+    for ($attempt = 0; ; $attempt++) {
+        try {
+            $stream = [IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite,Delete')
+            try {
+                $reader = [IO.StreamReader]::new($stream, [Text.Encoding]::UTF8, $true)
+                try { return $reader.ReadToEnd().TrimStart([char]0xFEFF) } finally { $reader.Dispose() }
+            } finally { $stream.Dispose() }
+        } catch [IO.FileNotFoundException] { return '' }
+        catch [IO.DirectoryNotFoundException] { return '' }
+        catch [IO.IOException] {
+            # ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION; EAGAIN на Unix.
+            $code = $_.Exception.GetBaseException().HResult -band 65535
+            if ($code -notin @(32,33,11) -or $attempt -ge 6) { throw }
+            Start-Sleep -Milliseconds (10 -shl $attempt)
+        }
+    }
+}
+
 function Save-GateReportJson {
     # Состояние меняется целиком: при обрыве остаётся предыдущая либо следующая версия.
     param([string]$Path, $Value)
     $tmp = $Path + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
     try {
         [IO.File]::WriteAllText($tmp, (ConvertTo-Json -InputObject $Value -Depth 8 -Compress), [Text.UTF8Encoding]::new($true))
-        if ([IO.File]::Exists($Path)) { [IO.File]::Replace($tmp, $Path, [System.Management.Automation.Language.NullString]::Value) }
-        else { [IO.File]::Move($tmp, $Path) }
+        for ($attempt = 0; ; $attempt++) {
+            try {
+                if ([IO.File]::Exists($Path)) { [IO.File]::Replace($tmp, $Path, [System.Management.Automation.Language.NullString]::Value) }
+                else { [IO.File]::Move($tmp, $Path) }
+                return
+            } catch [IO.IOException] {
+                # Внешний читатель может открыть без FileShare.Delete; другой писатель
+                # мог создать файл между Exists и Move. Подготовленные байты остаются теми же.
+                $code = $_.Exception.GetBaseException().HResult -band 65535
+                if ($code -notin @(32,33,11,80,183,17,2) -or $attempt -ge 6 -or -not [IO.File]::Exists($tmp)) { throw }
+                Start-Sleep -Milliseconds (10 -shl $attempt)
+            }
+        }
     } finally { if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) } }
 }
 

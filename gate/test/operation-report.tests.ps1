@@ -3,6 +3,55 @@
 
 @(
     @{
+        Name = 'operation-report-state-sharing'
+        Text = 'временная блокировка чтения и замена отчёта при открытом снимке'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name
+            . (Join-Path $sb 'operation-report.ps1')
+            $path = Join-Path $sb 'publish.json'
+            Save-GateReportJson $path @{sent='verdict'}
+            $job = Start-Job -ArgumentList $path -ScriptBlock {
+                param($Path)
+                foreach ($mode in @('None','Read')) {
+                    $held = [IO.File]::Open($Path, 'Open', 'Read', $mode)
+                    try {
+                        [IO.File]::WriteAllText("$Path.$mode.ready", '')
+                        $deadline = [datetime]::UtcNow.AddSeconds(15)
+                        while (-not [IO.File]::Exists("$Path.$mode.go")) {
+                            if ([datetime]::UtcNow -ge $deadline) { throw 'Нет сигнала от читателя отчёта' }
+                            Start-Sleep -Milliseconds 10
+                        }
+                        Start-Sleep -Milliseconds 120
+                    } finally { $held.Dispose() }
+                }
+            }
+            try {
+                foreach ($mode in @('None','Read')) {
+                    $deadline = [datetime]::UtcNow.AddSeconds(15)
+                    while (-not [IO.File]::Exists("$path.$mode.ready")) {
+                        if ([datetime]::UtcNow -ge $deadline) { throw 'Не дождались блокировки отчёта' }
+                        Start-Sleep -Milliseconds 10
+                    }
+                    [IO.File]::WriteAllText("$path.$mode.go", '')
+                    if ($mode -eq 'None') {
+                        Check (((Read-GateReportText $path) | ConvertFrom-Json).sent -eq 'verdict') 'читатель потерял состояние во время блокировки'
+                    } else { Save-GateReportJson $path @{sent='final'} }
+                }
+                $null = Wait-Job $job -Timeout 15
+                Receive-Job $job -ErrorAction Stop
+            } finally { Remove-Job $job -Force }
+            $opened = [IO.File]::Open($path, 'Open', 'Read', 'ReadWrite,Delete')
+            try {
+                Save-GateReportJson $path @{sent='next'}
+                $reader = [IO.StreamReader]::new($opened)
+                try { Check (($reader.ReadToEnd() | ConvertFrom-Json).sent -eq 'final') 'старый открытый снимок изменился' }
+                finally { $reader.Dispose() }
+            } finally { $opened.Dispose() }
+            Check (((Read-GateReportText $path) | ConvertFrom-Json).sent -eq 'next') 'новый читатель не получил последний снимок'
+        }
+    }
+    @{
         Name = 'operation-report-isolate-local-errors'
         Text = 'повреждённый запрос, чужой профиль и занятая папка пропускаются; при общей недоступности GitHub отправляется один запрос'
         Run = {
@@ -82,8 +131,7 @@
                 $limit = [datetime]::UtcNow.AddSeconds(30)
                 do {
                     Start-Sleep -Milliseconds 100
-                    $state = $null
-                    if ([IO.File]::Exists($stateFile)) { $state = [IO.File]::ReadAllText($stateFile) | ConvertFrom-Json }
+                    $state = (Read-GateReportText $stateFile) | ConvertFrom-Json
                 } until (($state -and $state.error) -or [datetime]::UtcNow -ge $limit)
                 Check ($state -and $state.wanted -eq 'verdict' -and $state.error) 'сбой не сохранил очередь вердикта'
                 $reason = [IO.File]::ReadAllText((Join-Path $dir 'dispatch/end.pending'))
@@ -103,8 +151,7 @@
                 $statePath = Join-Path $op.Dir 'publish.json'
                 do {
                     Start-Sleep -Milliseconds 100
-                    $state = $null
-                    if ([IO.File]::Exists($statePath)) { $state = [IO.File]::ReadAllText($statePath) | ConvertFrom-Json }
+                    $state = (Read-GateReportText $statePath) | ConvertFrom-Json
                 } until (($state -and $state.sent -eq 'final') -or [datetime]::UtcNow -ge $limit)
                 $event = ([IO.File]::ReadAllText($last) | ConvertFrom-Json).client_payload
                 Check ($event.operation -eq 'update-gate' -and $event.outcome -eq 'updated') 'замена скриптов при откате сорвала отправку'

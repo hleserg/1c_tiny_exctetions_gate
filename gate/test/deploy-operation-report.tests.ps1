@@ -2,6 +2,48 @@
 
 @(
     @{
+        Name = 'deploy-prepare-apply-history-flush'
+        Text = 'Быстрое применение после первого обхода истории попадает в ветку до выхода отправителя'
+        Run = {
+            param($Name)
+            $sb = New-GitSandbox $Name -Extra @{PublishOperations=$true;RunFilesRepo='owner/ext'}
+            $profile = Join-Path $sb 'config.psd1'
+            $settings = Import-PowerShellDataFile $profile
+            $gh = Get-FakeGh $sb
+            . (Join-Path $sb 'publish.ps1') -Config (Join-Path $sb 'unused')
+            . (Join-Path $sb 'operations.ps1')
+            $op = Start-GateOperation $settings $profile 'ApplyPrepared' -LocalOnly
+            $id = '20010102-030405'
+            $dir = Join-Path (Split-Path -Parent (Get-OperationRoot $settings)) $id
+            [void][IO.Directory]::CreateDirectory($dir)
+            Set-OperationHistoryRoute $dir $settings
+            Write-OperationEvent $op 'step' @{run=$id}
+            $oldFake = $env:CI_FAKE_GITHUB
+            try {
+                $env:CI_FAKE_GITHUB = Join-Path $sb 'fake-github'
+                & {
+                    function Start-Sleep {
+                        param($Seconds)
+                        $file = Join-Path $dir 'deploy.json'
+                        if (-not [IO.File]::Exists($file)) {
+                            $deploy = @{mode='prepared';outcome='updated';time=[datetime]::UtcNow.ToString('o')}
+                            [IO.File]::WriteAllText($file, (ConvertTo-Json $deploy))
+                            Write-OperationEvent $op 'finish' @{status='completed';exitCode=0}
+                        }
+                    }
+                    Watch-GateOperations $settings
+                }
+            } finally { $env:CI_FAKE_GITHUB = $oldFake }
+            $tree = Get-GhFiles $gh (Get-GhHead $gh 'gate-runs').Sha
+            $path = 'operations/history-' + $id + '/00000-release.json'
+            Check ($tree.ContainsKey($path)) 'отправитель завершился до публикации записанного deploy.json'
+            if ($tree.ContainsKey($path)) {
+                $sent = $utf8.GetString((Get-GhBlob $gh $tree[$path])) | ConvertFrom-Json
+                Check ($sent.mode -eq 'prepared' -and $sent.outcome -eq 'updated') 'искажён фактический результат применения'
+            }
+        }
+    }
+    @{
         Name = 'operation-report-deploy-commands'
         Text = 'команды deploy с одним профилем: точный вид операции, полный итог, отмена выбора и отказ до записи'
         Run = {

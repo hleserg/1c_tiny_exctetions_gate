@@ -87,8 +87,7 @@ function Get-PublishToken {
 function Read-TextFile {
     # Текст файла (UTF-8, с BOM или без); нет файла - пусто.
     param([string]$Path)
-    if (-not (Test-Path -LiteralPath $Path)) { return '' }
-    return [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF)
+    return (Read-GateReportText $Path)
 }
 
 function Get-PublishState {

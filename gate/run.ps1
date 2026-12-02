@@ -282,7 +282,7 @@ function Complete-RunTelemetry {
         $receipt = Join-Path $script:PublishRunDir 'publish.json'
         if ([IO.File]::Exists($receipt)) {
             try {
-                $state = [IO.File]::ReadAllText($receipt) | ConvertFrom-Json
+                $state = (Read-GateReportText $receipt) | ConvertFrom-Json
                 $delivered = [bool]($state.PSObject.Properties['filesSent'] -and $state.filesSent)
             } catch { }
         }

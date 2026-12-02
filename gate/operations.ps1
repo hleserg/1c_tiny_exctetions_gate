@@ -615,7 +615,9 @@ function Watch-GateOperations {
                     if ($batch.Changes.Count) { Send-OperationBatch $gh $branch $batch }
                     $failures = 0
                     $delay = 2
-                    if ($Settings['PublishOperations'] -and [DateTime]::UtcNow -ge $historyDue) {
+                    # deploy.json и итог подготовки появляются перед finish, иногда сразу после планового обхода.
+                    # Досылаем историю до выхода отправителя даже при коротком запуске.
+                    if ($Settings['PublishOperations'] -and ([DateTime]::UtcNow -ge $historyDue -or ($batch.Files -like '*-finish.json'))) {
                         Get-OperationHistory $spoolPath $route $legacyRoute
                         $historyDue = [DateTime]::UtcNow.AddSeconds(60)
                         continue

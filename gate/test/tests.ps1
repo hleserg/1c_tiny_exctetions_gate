@@ -4856,6 +4856,7 @@ function Original-Save-ProcessWindows {
         Run = {
             param($Name)
             $sb = New-Sandbox $Name -Config @{ RunReportRepo = 'owner/repo'; RunFilesRepo = 'owner/ext'; GitHubTokenPassFile = 'secrets\github.txt'; UnlockCode = '307' }
+            . (Join-Path $sb 'operation-report.ps1')
             New-Item -ItemType Directory -Path (Join-Path $sb 'secrets') -Force | Out-Null
             $secret = 'tok-файлы-прогона-321'
             [System.IO.File]::WriteAllText((Join-Path $sb 'secrets\github.txt'), (ConvertFrom-SecureString -SecureString (ConvertTo-SecureString $secret -AsPlainText -Force)))
@@ -4909,7 +4910,7 @@ function Original-Save-ProcessWindows {
                     $sentState = Join-Path $r.RunDir 'publish.json'
                     $tree = (Read-GhFakeCommit $gh $head).Files
                     if ($tree.ContainsKey(('live/{0}.txt' -f $id)) -and [IO.File]::Exists($sentState)) {
-                        $published = [IO.File]::ReadAllText($sentState) | ConvertFrom-Json
+                        $published = (Read-GateReportText $sentState) | ConvertFrom-Json
                         if ($published.sent -eq 'final' -and $published.filesSent -eq 'final') { break }
                     }
                 }
