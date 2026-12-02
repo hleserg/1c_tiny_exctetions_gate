@@ -87,6 +87,10 @@ param(
     [Parameter(ParameterSetName = 'Run')]
     [switch]$FreshBefore,
 
+    # ** Хлебников С.Ю. 20261202 Принудительная полная проверка всех расширений (-AllExtensions), даже если задан CheckOnly.
+    [Parameter(ParameterSetName = 'Run')]
+    [switch]$FullCheckConfig,
+
     [Parameter(ParameterSetName = 'Run')]
     [ValidateSet('Ask', 'Keep', 'Rollback')]
     [string]$OnNotGreen = '',
@@ -175,7 +179,10 @@ $script:JobsLockRelease = $false
 $script:BackgroundCheck = $null
 $script:ProcessingBuild = $null
 # Что запустить параллельной проверкой, когда основному ходу конфигуратор больше не нужен (Start-PendingBackgroundCheck).
-$script:BackgroundCheckPending = $null
+$script:BackgroundCheckQueue = New-Object System.Collections.Generic.List[hashtable]
+$script:CheckedStateTask = $null
+$script:EmptyBuildIbPath = $null
+$script:KnownExtensionHashes = @{}
 $script:RunPlanExpected = [ordered]@{}
 # Регулярное выражение замечаний проверки конфигурации по модулям тестовых расширений (Get-UtCheckIgnorePattern).
 $script:UtCheckIgnore = ''
@@ -208,6 +215,7 @@ trap {
     Write-Host ("Остановлено: {0}" -f $reason) -ForegroundColor Red
     # Проверка конфигурации, запущенная параллельно (ParallelCheckConfig), не должна пережить скрипт.
     if ($null -ne $script:BackgroundCheck) { try { Stop-Process -Id $script:BackgroundCheck.Process.Id -Force -ErrorAction Stop } catch { } }
+    if ($null -ne $script:CheckedStateTask -and $null -ne $script:CheckedStateTask.Process -and -not $script:CheckedStateTask.Process.HasExited) { try { Stop-Process -Id $script:CheckedStateTask.Process.Id -Force -ErrorAction Stop } catch { } }
     if ([string]$_.FullyQualifiedErrorId -ne [string]$_.Exception.Message -and $null -ne $_.InvocationInfo) {
         Write-Host ("  {0}" -f ($_.InvocationInfo.PositionMessage -split "`r?`n")[0]) -ForegroundColor DarkGray
     }
@@ -1498,6 +1506,20 @@ function Write-CoverageFile {
     [System.IO.File]::WriteAllLines($Path, [string[]]$lines, $Utf8Bom)
 }
 
+function Sync-ExtensionDumpFromSource {
+    # ** Хлебников С.Ю. 20261202 Копирует уже загруженную XML-выгрузку комплекта в папку дампа без лишнего вызова конфигуратора.
+    param([string]$SourceDir, [string]$TargetDir)
+    $srcNorm = [System.IO.Path]::GetFullPath($SourceDir).TrimEnd('\', '/')
+    $dstNorm = [System.IO.Path]::GetFullPath($TargetDir).TrimEnd('\', '/')
+    if ($srcNorm -ine $dstNorm) {
+        if (Test-Path -LiteralPath $TargetDir) { Remove-Item -LiteralPath $TargetDir -Recurse -Force }
+        New-Item -ItemType Directory -Path $TargetDir -Force | Out-Null
+        Copy-Item -Path (Join-Path $SourceDir '*') -Destination $TargetDir -Recurse -Force
+    }
+    $hashMarker = Join-Path $TargetDir 'dump-hash.txt'
+    if (Test-Path -LiteralPath $hashMarker) { Remove-Item -LiteralPath $hashMarker -Force -ErrorAction SilentlyContinue }
+}
+
 function Invoke-ExtensionDumps {
     # Расширения из Extensions выгружаются в файлы: постоянная папка baseline\<база>\dump, повторно - только изменения
     # (-update). Выгрузку берут карта покрытия и проверка правил обмена. Итог: Dirs - расширение -> папка
@@ -1505,9 +1527,34 @@ function Invoke-ExtensionDumps {
     $dumpRoot = Join-Path $baselineDir 'dump'
     $dirs = [ordered]@{}
     $problems = New-Object System.Collections.Generic.List[string]
+    # ** Хлебников С.Ю. 20261202 Расширение, только что загруженное из XML-файлов комплекта, уже лежит на диске;
+    # неизменившиеся расширения с совпавшей хеш-суммой в базе повторно конфигуратором не выгружаем.
+    $xmlLoaded = @{}
+    foreach ($kitItem in @($kitItems)) {
+        if ($kitItem.Kind -eq 'files' -and $kitItem.Loaded -and $kitItem.Path -and (Test-Path -LiteralPath (Join-Path $kitItem.Path 'Configuration.xml'))) {
+            $xmlLoaded[[string]$kitItem.Name] = [string]$kitItem.Path
+        }
+    }
     foreach ($extension in $knownExtensions) {
         $extension = [string]$extension
         $dir = Join-Path $dumpRoot $extension
+        $hashMarker = Join-Path $dir 'dump-hash.txt'
+        if ($xmlLoaded.ContainsKey($extension)) {
+            Sync-ExtensionDumpFromSource -SourceDir $xmlLoaded[$extension] -TargetDir $dir
+            Write-RunLog ("Выгрузка {0}: взята из XML комплекта без конфигуратора" -f $extension)
+            $dirs[$extension] = $dir
+            continue
+        }
+        $knownHash = ''
+        if ($script:KnownExtensionHashes.ContainsKey($extension)) { $knownHash = [string]$script:KnownExtensionHashes[$extension] }
+        if ($knownHash -and (Test-Path -LiteralPath (Join-Path $dir 'Configuration.xml')) -and (Test-Path -LiteralPath $hashMarker)) {
+            $savedHash = ([System.IO.File]::ReadAllText($hashMarker)).Trim()
+            if ($savedHash -eq $knownHash) {
+                Write-RunLog ("Выгрузка {0}: хеш-сумма в базе не изменилась, переиспользован прошлый дамп" -f $extension)
+                $dirs[$extension] = $dir
+                continue
+            }
+        }
         $hasDump = Test-Path -LiteralPath (Join-Path $dir 'ConfigDumpInfo.xml')
         $command = @('/DumpConfigToFiles', ('"{0}"' -f $dir), '-Extension', $extension)
         if ($hasDump) { $command += '-update' } else { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
@@ -1525,6 +1572,10 @@ function Invoke-ExtensionDumps {
             $problems.Add(("{0} не выгрузилось: {1}" -f $extension, $logText))
             continue
         }
+        if ($knownHash) {
+            try { [System.IO.File]::WriteAllText($hashMarker, $knownHash, (New-Object System.Text.UTF8Encoding($false))) } catch { }
+        }
+        elseif (Test-Path -LiteralPath $hashMarker) { Remove-Item -LiteralPath $hashMarker -Force -ErrorAction SilentlyContinue }
         $dirs[$extension] = $dir
     }
     return [pscustomobject]@{ Dirs = $dirs; Problems = $problems.ToArray() }
@@ -3917,15 +3968,30 @@ function Get-UtTempDir {
 }
 
 function Invoke-UtDump {
-    # Выгрузить тестовое расширение тестовой базы в файлы, папка - заново целиком. Missing - расширения в базе нет.
+    # ** Хлебников С.Ю. 20261202 Выгрузить тестовое расширение тестовой базы в файлы: повторно - через -update
+    # (при ошибке -убьём папку и выгрузим целиком). Missing - расширения в базе нет.
     param([string]$Extension, [string]$Dir, [string]$LogName)
-    if (Test-Path -LiteralPath $Dir) { Remove-Item -LiteralPath $Dir -Recurse -Force }
-    New-Item -ItemType Directory -Path $Dir -Force | Out-Null
-    $result = Invoke-Designer -Command @('/DumpConfigToFiles', ('"{0}"' -f $Dir), '-Extension', $Extension) -LogName $LogName `
+    $hasDump = Test-Path -LiteralPath (Join-Path $Dir 'ConfigDumpInfo.xml')
+    if (-not $hasDump) {
+        if (Test-Path -LiteralPath $Dir) { Remove-Item -LiteralPath $Dir -Recurse -Force }
+        New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+    }
+    $command = @('/DumpConfigToFiles', ('"{0}"' -f $Dir), '-Extension', $Extension)
+    if ($hasDump) { $command += '-update' }
+    $result = Invoke-Designer -Command $command -LogName $LogName `
         -TimeoutSec $timeoutLoadSec -Title ("Выгрузить {0} из {1}" -f $Extension, $baseKey)
     $text = (@($result.Lines | Where-Object { $_ }) -join ' ')
     $ok = ($result.ExitCode -eq 0 -and (Test-Path -LiteralPath (Join-Path $Dir 'Configuration.xml')))
     $missing = (-not $ok -and -not $result.TimedOut -and $text -match 'не найден')
+    if (-not $ok -and $hasDump -and -not $missing -and -not $result.TimedOut) {
+        Remove-Item -LiteralPath $Dir -Recurse -Force -ErrorAction SilentlyContinue
+        New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+        $result = Invoke-Designer -Command @('/DumpConfigToFiles', ('"{0}"' -f $Dir), '-Extension', $Extension) -LogName $LogName `
+            -TimeoutSec $timeoutLoadSec -Title ("Выгрузить {0} из {1}" -f $Extension, $baseKey)
+        $text = (@($result.Lines | Where-Object { $_ }) -join ' ')
+        $ok = ($result.ExitCode -eq 0 -and (Test-Path -LiteralPath (Join-Path $Dir 'Configuration.xml')))
+        $missing = (-not $ok -and -not $result.TimedOut -and $text -match 'не найден')
+    }
     if (-not $ok) { Remove-Item -LiteralPath $Dir -Recurse -Force -ErrorAction SilentlyContinue }
     return [pscustomobject]@{ Ok = $ok; Missing = $missing; Text = $text; Result = $result }
 }
@@ -4211,6 +4277,7 @@ function Invoke-UtSession {
                 try { $detail = 'тесты идут, лог движка {0} КБ' -f [int]((Get-Item -LiteralPath $logFile -ErrorAction Stop).Length / 1024) } catch { }
             }
             Write-UiProgress -Title $Title -Elapsed $watch.Elapsed.TotalSeconds -Expected $expected -Detail $detail
+            Step-BackgroundCheckQueue
             if ($consoleRead -and $consoleRead.Next -and $consoleRead.Next.IsCompleted) { continue }
             Start-Sleep -Milliseconds 500
         }
@@ -5090,6 +5157,9 @@ if ($Resume) {
 }
 elseif ($FromStep) { throw '-FromStep - только вместе с -Resume.' }
 $checkOnly = @(Get-Setting $cfg 'CheckOnly' @() | Where-Object { $_ })
+if ($FullCheckConfig) { $checkOnly = @() }
+$fastEpfBuild = [bool](Get-Setting $cfg 'FastEpfBuild' $true)
+$fullCheckRemindRuns = [int](Get-Setting $cfg 'FullCheckRemindRuns' 10)
 
 $timeoutLoadSec = 60 * [int](Get-Setting $cfg 'TimeoutLoadMin' 30)
 $timeoutUpdateSec = 60 * [int](Get-Setting $cfg 'TimeoutUpdateMin' 120)
@@ -5351,16 +5421,81 @@ function Get-ToolSourceHash {
     return [System.BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes(($lines -join "`n")))).Replace('-', '')
 }
 
+# ** Хлебников С.Ю. 20261202 Локальная пустая файловая база для быстрой сборки EPF/ERF (~1 с вместо ~45-60 с на сервере).
+function Get-EmptyBuildIb {
+    if (-not $fastEpfBuild) { return '' }
+    if ($null -ne $script:EmptyBuildIbPath) { return [string]$script:EmptyBuildIbPath }
+    $ibDir = Resolve-RootPath 'tools\empty-ib'
+    if ((Test-Path -LiteralPath (Join-Path $ibDir '1Cv8.1CD')) -or (Test-Path -LiteralPath (Join-Path $ibDir 'fake1c-created.txt'))) {
+        $script:EmptyBuildIbPath = $ibDir
+        return $ibDir
+    }
+    try {
+        New-Item -ItemType Directory -Path $ibDir -Force | Out-Null
+        $createLog = Join-Path $RunDir 'empty_ib_create.log'
+        $created = Invoke-V8 -Exe $v8 -Arguments @('CREATEINFOBASE', ('File="{0}"' -f $ibDir), '/DisableStartupDialogs', '/Out', ('"{0}"' -f $createLog)) `
+            -TimeoutSec 120 -Title 'Создать локальную базу для сборки обработок'
+        if ($created.ExitCode -eq 0 -and ((Test-Path -LiteralPath (Join-Path $ibDir '1Cv8.1CD')) -or (Test-Path -LiteralPath (Join-Path $ibDir 'fake1c-created.txt')))) {
+            $script:EmptyBuildIbPath = $ibDir
+            return $ibDir
+        }
+        Write-RunLog ("Локальная база сборки не создана (код {0}), сборка пойдёт через основную базу" -f $created.ExitCode)
+    }
+    catch {
+        Write-RunLog ("Локальная база сборки недоступна ({0}), сборка пойдёт через основную базу" -f $_.Exception.Message)
+    }
+    $script:EmptyBuildIbPath = ''
+    return ''
+}
+
+function Test-EpfXmlNeedsConfigMetadata {
+    # ** Хлебников С.Ю. 20261202 Если XML выгрузки обработки ссылается на типы основной конфигурации (cfg:), сборка
+    # должна идти через основную базу; иначе обработка гарантированно собирается в локальной пустой базе за ~1 с.
+    param([string]$Xml)
+    if (-not $Xml -or -not (Test-Path -LiteralPath $Xml -PathType Leaf)) { return $true }
+    $files = @(Get-Item -LiteralPath $Xml)
+    $dir = Join-Path (Split-Path -Parent $Xml) ([System.IO.Path]::GetFileNameWithoutExtension($Xml))
+    if (Test-Path -LiteralPath $dir -PathType Container) {
+        $files += @(Get-ChildItem -LiteralPath $dir -Recurse -File -Filter '*.xml')
+    }
+    foreach ($file in $files) {
+        try {
+            if ([System.IO.File]::ReadAllText($file.FullName, [System.Text.Encoding]::UTF8).Contains('cfg:')) { return $true }
+        }
+        catch { return $true }
+    }
+    return $false
+}
+
+function Invoke-EmptyIbDesigner {
+    param([string[]]$Command, [string]$LogName, [int]$TimeoutSec, [string]$Title = '')
+    $ibDir = Get-EmptyBuildIb
+    if (-not $ibDir) { return $null }
+    $logPath = Join-Path $RunDir $LogName
+    $argList = @('DESIGNER', ('/F"{0}"' -f $ibDir), '/DisableStartupDialogs', '/DisableStartupMessages') + $Command + @('/Out', ('"{0}"' -f $logPath))
+    $result = Invoke-V8 -Exe $v8 -Arguments $argList -TimeoutSec $TimeoutSec -Title $Title
+    return [pscustomobject]@{
+        ExitCode = $result.ExitCode
+        TimedOut = $result.TimedOut
+        Seconds  = $result.Seconds
+        Log      = $logPath
+        Lines    = @(Read-V8Log $logPath)
+    }
+}
+# ** Хлебников С.Ю. 20261202 конец
+
 function Update-GateTools {
     # Обработки гейта (самопроверка, канарейка) - из исходников поставки tools\src (их кладёт install.ps1): собраны
-    # не из них (отпечаток в <обработка>.source.txt другой или его нет) - сборка конфигуратором тестовой базы,
-    # прежняя - в <обработка>.old. Не собралась - прогон со старой и предупреждение.
+    # не из них (отпечаток в <обработка>.source.txt другой или его нет) - сборка конфигуратором (сначала в локальной
+    # пустой файловой базе, при неудаче - через тестовую базу), прежняя - в <обработка>.old.
+    param([bool]$SkipCanaryTool = $false)
     $sourceDir = Resolve-RootPath 'tools\src'
     if (-not (Test-Path -LiteralPath $sourceDir)) { return }
     $tools = @(
-        @{ Xml = 'ВыполнитьПослеОбновления.xml'; Epf = $selfCheckEpf; Title = 'самопроверки' },
-        @{ Xml = 'Канарейка.xml'; Epf = (Resolve-RootPath ([string](Get-Setting $cfg 'CanaryEpf' 'tools\Канарейка.epf'))); Title = 'канарейки' })
+        @{ Xml = 'ВыполнитьПослеОбновления.xml'; Epf = $selfCheckEpf; Title = 'самопроверки'; IsCanary = $false },
+        @{ Xml = 'Канарейка.xml'; Epf = (Resolve-RootPath ([string](Get-Setting $cfg 'CanaryEpf' 'tools\Канарейка.epf'))); Title = 'канарейки'; IsCanary = $true })
     foreach ($tool in $tools) {
+        if ($SkipCanaryTool -and $tool.IsCanary) { continue }
         $xml = Join-Path $sourceDir $tool.Xml
         if (-not (Test-Path -LiteralPath $xml)) { continue }
         $hash = Get-ToolSourceHash $xml
@@ -5371,8 +5506,14 @@ function Update-GateTools {
         $newFile = [System.IO.Path]::ChangeExtension($tool.Epf, '.new.epf')
         if (Test-Path -LiteralPath $newFile) { Remove-Item -LiteralPath $newFile -Force }
         New-Item -ItemType Directory -Path (Split-Path -Parent $tool.Epf) -Force | Out-Null
-        $result = Invoke-Designer -Command @('/LoadExternalDataProcessorOrReportFromFiles', ('"{0}"' -f $xml), ('"{0}"' -f $newFile)) `
-            -LogName ('build_tool_{0}.log' -f [System.IO.Path]::GetFileNameWithoutExtension($tool.Xml)) -TimeoutSec $timeoutLoadSec -Title ("Собрать обработку {0} из поставки" -f $tool.Title)
+        $buildCmd = @('/LoadExternalDataProcessorOrReportFromFiles', ('"{0}"' -f $xml), ('"{0}"' -f $newFile))
+        $logName = 'build_tool_{0}.log' -f [System.IO.Path]::GetFileNameWithoutExtension($tool.Xml)
+        $buildTitle = "Собрать обработку {0} из поставки" -f $tool.Title
+        $result = Invoke-EmptyIbDesigner -Command $buildCmd -LogName $logName -TimeoutSec $timeoutLoadSec -Title $buildTitle
+        if ($null -eq $result -or $result.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $newFile)) {
+            if (Test-Path -LiteralPath $newFile) { Remove-Item -LiteralPath $newFile -Force -ErrorAction SilentlyContinue }
+            $result = Invoke-Designer -Command $buildCmd -LogName $logName -TimeoutSec $timeoutLoadSec -Title $buildTitle
+        }
         if ($result.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $newFile)) {
             $why = (@($result.Lines | Where-Object { $_ }) | Select-Object -First 2) -join ' | '
             if ($why) { $why = ': ' + $why }
@@ -5454,7 +5595,7 @@ function New-GateActionsSource {
     if ($from -lt 0 -or $to -lt $from) { throw 'в модуле объекта обработки «Действия после обновления» нет меток @@ДЕЙСТВИЯ' }
     $code = New-Object System.Collections.Generic.List[string]
     $code.Add($begin)
-    $code.Add(('// Вставлено гейтом {0} в прогоне {1}: действий {2}. Руками не править.' -f $script:GateVersion, $runId, @($List).Count))
+    $code.Add(('// Вставлено гейтом {0}: действий {1}. Руками не править.' -f $script:GateVersion, @($List).Count))
     $code.Add('')
     $code.Add('Функция СписокДействий()')
     $code.Add('')
@@ -5532,14 +5673,33 @@ function Initialize-GateActions {
     try {
         $xml = New-GateActionsSource -List $script:GateActions -Target (Join-Path $RunDir 'actions\src')
         $epf = Join-Path $RunDir 'actions\ДействияПослеОбновления.epf'
-        $result = Invoke-Designer -Command @('/LoadExternalDataProcessorOrReportFromFiles', ('"{0}"' -f $xml), ('"{0}"' -f $epf)) `
-            -LogName 'actions_build.log' -TimeoutSec $timeoutLoadSec -Title 'Собрать обработку действий после обновления'
-        if ($result.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $epf)) {
-            $why = (@($result.Lines | Where-Object { $_ }) | Select-Object -First 3) -join ' | '
-            throw ('обработка не собралась (код {0}): {1}' -f $result.ExitCode, $why)
+        # ** Хлебников С.Ю. 20261202 Кэшируем собранный EPF по отпечатку шаблона и списка действий (и собираем в пустой локальной базе).
+        $actionsHash = Get-ToolSourceHash $xml
+        $cacheDir = Resolve-RootPath 'tools\cache'
+        $cachedEpf = Join-Path $cacheDir ('actions-' + $actionsHash.Substring(0, 16) + '.epf')
+        if (Test-Path -LiteralPath $cachedEpf -PathType Leaf) {
+            Copy-Item -LiteralPath $cachedEpf -Destination $epf -Force
+            $script:GateActionsEpf = $epf
+            Write-RunLog ("Действия после обновления: обработка взята из кэша {0}, действий {1}" -f $cachedEpf, $script:GateActions.Count)
         }
-        $script:GateActionsEpf = $epf
-        Write-RunLog ("Действия после обновления: обработка собрана, {0}, действий {1}" -f $epf, $script:GateActions.Count)
+        else {
+            $buildCmd = @('/LoadExternalDataProcessorOrReportFromFiles', ('"{0}"' -f $xml), ('"{0}"' -f $epf))
+            $result = Invoke-EmptyIbDesigner -Command $buildCmd -LogName 'actions_build.log' -TimeoutSec $timeoutLoadSec -Title 'Собрать обработку действий после обновления'
+            if ($null -eq $result -or $result.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $epf)) {
+                if (Test-Path -LiteralPath $epf) { Remove-Item -LiteralPath $epf -Force -ErrorAction SilentlyContinue }
+                $result = Invoke-Designer -Command $buildCmd -LogName 'actions_build.log' -TimeoutSec $timeoutLoadSec -Title 'Собрать обработку действий после обновления'
+            }
+            if ($result.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $epf)) {
+                $why = (@($result.Lines | Where-Object { $_ }) | Select-Object -First 3) -join ' | '
+                throw ('обработка не собралась (код {0}): {1}' -f $result.ExitCode, $why)
+            }
+            try {
+                New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null
+                Copy-Item -LiteralPath $epf -Destination $cachedEpf -Force
+            } catch { }
+            $script:GateActionsEpf = $epf
+            Write-RunLog ("Действия после обновления: обработка собрана, {0}, действий {1}" -f $epf, $script:GateActions.Count)
+        }
     }
     catch { $script:GateActionsProblem = 'обработка «Действия после обновления» не собрана: ' + $_.Exception.Message }
 }
@@ -5684,9 +5844,18 @@ function Invoke-GateActionsStep {
 function Start-DesignerBackground {
     # Конфигуратор с командой - без ожидания: процесс идёт параллельно со следующими шагами.
     # Итог берёт Complete-BackgroundCheck. Тот же журнал вызова и маскировка паролей, что у Invoke-V8.
-    param([string[]]$Command, [string]$LogName, [int]$TimeoutSec, [string]$Title, [string]$FileKey)
+    param([string[]]$Command, [string]$LogName, [int]$TimeoutSec, [string]$Title, [string]$FileKey = '', [bool]$UseEmptyIb = $false)
     $logPath = Join-Path $RunDir $LogName
-    $argLine = ($designerBase + $Command + @('/Out', ('"{0}"' -f $logPath))) -join ' '
+    $baseArgs = $designerBase
+    $usedEmptyIb = $false
+    if ($UseEmptyIb) {
+        $ibDir = Get-EmptyBuildIb
+        if ($ibDir) {
+            $baseArgs = @('DESIGNER', ('/F"{0}"' -f $ibDir), '/DisableStartupDialogs', '/DisableStartupMessages')
+            $usedEmptyIb = $true
+        }
+    }
+    $argLine = ($baseArgs + $Command + @('/Out', ('"{0}"' -f $logPath))) -join ' '
     $marker = '(параллельно)'
     if (-not $FileKey) { $marker = '(фоновая сборка)' }
     Write-RunLog ("> {0} {1} {2}" -f (Split-Path -Leaf $v8), [regex]::Replace([regex]::Replace($argLine, '/P"[^"]*"', '/P"***"'), '/UC"[^"]*"', '/UC"***"'), $marker)
@@ -5698,39 +5867,44 @@ function Start-DesignerBackground {
     $null = $process.Handle
     return [pscustomobject]@{
         Process = $process; Watch = $watch; Log = $logPath; TimeoutSec = $TimeoutSec; Title = $Title; FileKey = $FileKey; TimedOut = $false
-        StartedUtc = $startedUtc; Expected = $expected; Command = $Command; LogName = $LogName
+        StartedUtc = $startedUtc; Expected = $expected; Command = $Command; LogName = $LogName; UsedEmptyIb = $usedEmptyIb
     }
 }
 
 function Start-PendingBackgroundCheck {
-    # Запускает отложенную параллельную проверку конфигурации - когда основному ходу конфигуратор больше не нужен:
-    # после выгрузки расширений в файлы, перед самопроверкой и тестами (они идут тонким клиентом). К базе
-    # подключается один конфигуратор: проверка, запущенная раньше, занимала его, выгрузка упиралась в «конфигуратор
-    # занят» и ждала всю проверку - параллельно с ней успевала пройти только канарейка.
-    if ($null -eq $script:BackgroundCheckPending -or $null -ne $script:BackgroundCheck) { return }
-    $pending = $script:BackgroundCheckPending
-    $script:BackgroundCheckPending = $null
+    # ** Хлебников С.Ю. 20261202 Запускает следующую параллельную проверку конфигурации из очереди, когда основному
+    # ходу конфигуратор больше не нужен (самопроверка и тесты идут тонким клиентом). Очередь позволяет проверять
+    # несколько расширений из CheckOnly параллельно в фоне по одному (у базы один конфигуратор).
+    if ($null -ne $script:BackgroundCheck -or $script:BackgroundCheckQueue.Count -eq 0) { return }
     if ($script:StopRun) {
         $phaseBefore = $script:StepPhase
         $script:StepPhase = 'checks'
-        Add-StepResult -Name $pending.Title -Status 'SKIP' -Detail 'пропущено: прогон остановлен'
+        while ($script:BackgroundCheckQueue.Count -gt 0) {
+            $pending = $script:BackgroundCheckQueue[0]
+            $script:BackgroundCheckQueue.RemoveAt(0)
+            Add-StepResult -Name $pending.Title -Status 'SKIP' -Detail 'пропущено: прогон остановлен'
+        }
         Set-PhaseState 'checks' 'skipped'
         $script:StepPhase = $phaseBefore
         return
     }
-    $script:BackgroundCheck = Start-DesignerBackground -Command $pending.Command -LogName $pending.LogName -TimeoutSec $pending.TimeoutSec -Title $pending.Title -FileKey $pending.FileKey
+    $next = $script:BackgroundCheckQueue[0]
+    $script:BackgroundCheckQueue.RemoveAt(0)
+    $script:BackgroundCheck = Start-DesignerBackground -Command $next.Command -LogName $next.LogName -TimeoutSec $next.TimeoutSec -Title $next.Title -FileKey $next.FileKey
 }
 
-function Complete-BackgroundCheck {
-    # Ждёт параллельную проверку конфигурации (в пределах её таймаута от начала) и оценивает её, как Add-CheckStep.
-    # Шаг - этапа «Проверки конфигуратором»: этап кончается здесь.
+function Complete-CurrentBackgroundCheck {
+    # Ждёт текущую параллельную проверку конфигурации (или забирает уже завершившуюся) и оценивает её.
+    if ($null -eq $script:BackgroundCheck) { return }
     $phaseBefore = $script:StepPhase
     $script:StepPhase = 'checks'
     $background = $script:BackgroundCheck
     # ** Хлебников С.Ю. 20261120 Сколько основной ход простоял, дожидаясь параллельной проверки: это время прогона,
     # которое она не спрятала за другими шагами (разбор времени прогона, timeline.ps1).
     $waitWatch = [System.Diagnostics.Stopwatch]::StartNew()
-    Write-RunLog ("  {0}: жду её перед вердиктом, она идёт уже {1} с" -f $background.Title, [int]$background.Watch.Elapsed.TotalSeconds)
+    if (-not $background.Process.HasExited) {
+        Write-RunLog ("  {0}: жду её перед вердиктом, она идёт уже {1} с" -f $background.Title, [int]$background.Watch.Elapsed.TotalSeconds)
+    }
     # ** Хлебников С.Ю. 20261120 конец
     $finished = Wait-UiProcess -Process $background.Process -Watch $background.Watch -TimeoutSec $background.TimeoutSec -Title $background.Title -Expected $background.Expected
     $exitCode = $null
@@ -5755,24 +5929,78 @@ function Complete-BackgroundCheck {
         Add-StatFact -Title $background.Title -Seconds $background.Watch.Elapsed.TotalSeconds -Status $statStatus
     }
     Add-CheckStep -Name $background.Title -Result $result -FileKey $background.FileKey -Blocking $true
-    Set-PhaseState 'checks' 'done'
+    if ($script:BackgroundCheckQueue.Count -eq 0) { Set-PhaseState 'checks' 'done' }
     $script:StepPhase = $phaseBefore
+}
+
+function Step-BackgroundCheckQueue {
+    # Неблокирующий опрос: если текущая фоновая проверка завершилась, забираем её итог и сразу запускаем следующую из очереди.
+    if ($null -ne $script:BackgroundCheck -and $script:BackgroundCheck.Process.HasExited) {
+        Complete-CurrentBackgroundCheck
+        Start-PendingBackgroundCheck
+    }
+    elseif ($null -eq $script:BackgroundCheck -and $script:BackgroundCheckQueue.Count -gt 0 -and $script:StepPhase -in @('selfcheck', 'unittests')) {
+        Start-PendingBackgroundCheck
+    }
+}
+
+function Complete-BackgroundCheck {
+    # Дождаться текущей параллельной проверки и выполнить оставшиеся в очереди (если ещё есть).
+    while ($true) {
+        if ($null -eq $script:BackgroundCheck) { Start-PendingBackgroundCheck }
+        if ($null -eq $script:BackgroundCheck) { break }
+        Complete-CurrentBackgroundCheck
+    }
+}
+
+function Get-FullCheckStatePath {
+    return (Join-Path $baselineDir 'checkconfig.full.txt')
+}
+
+function Show-FullCheckReminder {
+    # ** Хлебников С.Ю. 20261202 Неблокирующая подсказка на старте, если CheckOnly гоняется уже N прогонов без -FullCheckConfig.
+    if ($fullCheckRemindRuns -le 0 -or $FullCheckConfig -or $checkOnly.Count -eq 0 -or $processingOnly -or $SkipChecks) { return }
+    $statePath = Get-FullCheckStatePath
+    $state = Read-KeyValueFile $statePath
+    $since = 0
+    if ($state.ContainsKey('runs_since_full')) { [void][int]::TryParse([string]$state['runs_since_full'], [ref]$since) }
+    if ($since -lt $fullCheckRemindRuns) { return }
+    $lastFull = [string](Get-Setting $state 'last_full' 'ещё не выполнялась')
+    $msg = "Совет: полная проверка всех расширений (-FullCheckConfig) не выполнялась уже {0} прогонов (последняя: {1}). Прогон идёт дальше с CheckOnly без остановки." -f $since, $lastFull
+    Write-Host $msg -ForegroundColor Yellow
+    Write-RunLog $msg
+}
+
+function Save-FullCheckCounter {
+    param([bool]$WasFullAll)
+    if ($processingOnly -or $SkipChecks -or -not [bool](Get-Setting $cfg 'RunCheckConfig' $true)) { return }
+    try {
+        New-Item -ItemType Directory -Path $baselineDir -Force | Out-Null
+        $statePath = Get-FullCheckStatePath
+        $state = Read-KeyValueFile $statePath
+        $since = 0
+        if ($state.ContainsKey('runs_since_full')) { [void][int]::TryParse([string]$state['runs_since_full'], [ref]$since) }
+        $lastFull = [string](Get-Setting $state 'last_full' '')
+        if ($WasFullAll) { $since = 0; $lastFull = $runId }
+        else { $since++ }
+        [System.IO.File]::WriteAllLines($statePath, @(('runs_since_full=' + $since), ('last_full=' + $lastFull)), $Utf8Bom)
+    } catch { }
 }
 
 function Get-RunRemainingSeconds {
     # Сколько ещё идти прогону: ожидаемое время шагов плана, которых ещё нет в итогах, минус то, что текущий шаг
-    # уже прошёл. Параллельная проверка конфигурации считается отдельно: осталось - большее из двух.
+    # уже прошёл. Параллельная проверка конфигурации (и её очередь) считается отдельно: осталось - большее из двух.
     # Unknown - сколько оставшихся шагов без статистики (их время в оценку не входит).
     param([string]$Title, [double]$Elapsed, [double]$Expected)
     $doneNames = @($script:Steps | ForEach-Object { [string]$_.name })
     $sequential = 0.0
     $unknown = 0
     $currentSeen = $false
-    $backgroundTitle = ''
-    if ($null -ne $script:BackgroundCheck) { $backgroundTitle = [string]$script:BackgroundCheck.Title }
-    elseif ($null -ne $script:BackgroundCheckPending) { $backgroundTitle = [string]$script:BackgroundCheckPending.Title }
+    $bgTitles = New-Object System.Collections.Generic.List[string]
+    if ($null -ne $script:BackgroundCheck) { $bgTitles.Add([string]$script:BackgroundCheck.Title) }
+    foreach ($queued in @($script:BackgroundCheckQueue)) { $bgTitles.Add([string]$queued.Title) }
     foreach ($name in @($script:RunPlanExpected.Keys)) {
-        if ($name -eq $backgroundTitle -or $name.StartsWith('Подготовка')) { continue }
+        if ($bgTitles.Contains($name) -or $name.StartsWith('Подготовка')) { continue }
         $isDone = $false
         foreach ($doneName in $doneNames) {
             if ($doneName.StartsWith($name, [System.StringComparison]::OrdinalIgnoreCase) -or $name.StartsWith($doneName, [System.StringComparison]::OrdinalIgnoreCase)) { $isDone = $true; break }
@@ -5788,15 +6016,15 @@ function Get-RunRemainingSeconds {
         if ($planned -gt 0) { $sequential += $planned } else { $unknown++ }
     }
     $total = $sequential
+    $bgLeft = 0.0
     if ($null -ne $script:BackgroundCheck) {
-        $backgroundLeft = [Math]::Max(0, $script:BackgroundCheck.Expected - $script:BackgroundCheck.Watch.Elapsed.TotalSeconds)
-        if ($Title -eq $backgroundTitle) { $backgroundLeft = [Math]::Max(0, [Math]::Max($script:BackgroundCheck.Expected, $Expected) - $Elapsed) }
-        $total = [Math]::Max($sequential, $backgroundLeft)
+        $bgLeft += [Math]::Max(0, $script:BackgroundCheck.Expected - $script:BackgroundCheck.Watch.Elapsed.TotalSeconds)
+        if ($Title -eq [string]$script:BackgroundCheck.Title) { $bgLeft = [Math]::Max(0, [Math]::Max($script:BackgroundCheck.Expected, $Expected) - $Elapsed) }
     }
-    elseif ($null -ne $script:BackgroundCheckPending -and $script:RunPlanExpected.Contains($backgroundTitle)) {
-        # Ещё не стартовала (ждёт, пока основному ходу нужен конфигуратор): пойдёт параллельно с остальным - целиком.
-        $total = [Math]::Max($sequential, [double]$script:RunPlanExpected[$backgroundTitle])
+    foreach ($queued in @($script:BackgroundCheckQueue)) {
+        if ($script:RunPlanExpected.Contains([string]$queued.Title)) { $bgLeft += [double]$script:RunPlanExpected[[string]$queued.Title] }
     }
+    if ($bgLeft -gt 0) { $total = [Math]::Max($sequential, $bgLeft) }
     return [pscustomobject]@{ Seconds = [int]$total; Unknown = $unknown }
 }
 
@@ -5978,7 +6206,7 @@ function Save-SelfCheckLastState {
 
 # ** Хлебников С.Ю. 20261120 Состав отпечатка самопроверки: строки info.txt, из которых обработка его считает.
 # selfchecksrc - хеш кода обработки (обработка прежней версии его не пишет, у неё в отпечатке номер сборки selfcheck).
-$SelfCheckFingerprintKeys = @('selfcheck', 'selfchecksrc', 'config', 'params', 'docsboundary', 'pack', 'ext')
+$SelfCheckFingerprintKeys = @('selfcheck', 'selfchecksrc', 'config', 'params', 'docsboundary', 'pack', 'ignoreext', 'ext')
 
 function Get-SelfCheckFingerprintParts {
     # Строки состава отпечатка из info.txt сеанса, в порядке файла. Файла нет - пустой массив.
@@ -6053,7 +6281,19 @@ function Get-SelfCheckFingerprintChanges {
         $now = [string](Get-Setting $tables.new $key '')
         if ($was -ne $now) { $changes.Add(("{0}: {1} -> {2}" -f $named[$key], $was, $now)) }
     }
+    $ignoredExtSet = @{}
+    foreach ($cfgIgnore in (@($unitTestExtensions) + @($unitTestEngine) + @($excludedExtensions))) {
+        $n = [string]$cfgIgnore
+        if ($n.Trim()) { $ignoredExtSet[$n.Trim().ToLowerInvariant()] = $true }
+    }
+    foreach ($sideKey in @('old', 'new')) {
+        $igText = [string](Get-Setting $tables[$sideKey] 'ignoreext' '')
+        if ($igText) {
+            foreach ($igName in @($igText.Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ })) { $ignoredExtSet[$igName.ToLowerInvariant()] = $true }
+        }
+    }
     foreach ($name in @($extensions.new.Keys)) {
+        if ($ignoredExtSet.ContainsKey(([string]$name).ToLowerInvariant())) { continue }
         if (-not $extensions.old.Contains($name)) { $changes.Add(("расширение {0}: появилось" -f $name)); continue }
         $was = [string[]]$extensions.old[$name]
         $now = [string[]]$extensions.new[$name]
@@ -6064,6 +6304,7 @@ function Get-SelfCheckFingerprintChanges {
         if ($what.Count -gt 0) { $changes.Add(("расширение {0}: {1}" -f $name, ($what.ToArray() -join ', '))) }
     }
     foreach ($name in @($extensions.old.Keys)) {
+        if ($ignoredExtSet.ContainsKey(([string]$name).ToLowerInvariant())) { continue }
         if (-not $extensions.new.Contains($name)) { $changes.Add(("расширение {0}: удалено" -f $name)) }
     }
     return $changes.ToArray()
@@ -6134,6 +6375,9 @@ function Start-SelfCheckSession {
     if ($selfCheckSkipDocs) { $launch.Add(("skip={0}" -f $selfCheckSkipDocs)) }
     if ($selfCheckNotOlder) { $launch.Add(("notolder={0}" -f $selfCheckNotOlder)) }
     if ($Known) { $launch.Add(("known={0}" -f $Known)) }
+    # ** Хлебников С.Ю. 20261202 Тестовые и исключённые расширения не сбрасывают эталон «до загрузки».
+    $ignoreExtList = @(@($unitTestExtensions) + @($unitTestEngine) + @($excludedExtensions) | Where-Object { $_ } | ForEach-Object { ([string]$_).Trim() } | Sort-Object -Unique)
+    if ($ignoreExtList.Count -gt 0) { $launch.Add(("ignoreext={0}" -f ($ignoreExtList -join ','))) }
     # Что из найденного уже в эталоне - для экранов хода: шаг красится только по новому (Add-SelfCheckKnownCounts).
     # ci.exe получает это событием subplan, обработка (её экран в окне 1С) - файлом known.txt: читать его просит
     # часть tiles=1; обработка, которая этой части не знает, её пропускает.
@@ -6312,6 +6556,7 @@ function Invoke-SelfCheckSession {
     $session = Start-SelfCheckSession -OutDir $OutDir -Known $Known -StartFrom $StartFrom -Title $Title -ExchangeSetFile $ExchangeSetFile -Extra $Extra
     $progressShown = $false
     while ($true) {
+        Step-BackgroundCheckQueue
         Update-SelfCheckSession $session
         if ($session.State) { break }
         # 3 секунды до следующей проверки файлов - анимация строки хода.
@@ -6387,6 +6632,7 @@ function Invoke-SelfCheckLanes {
     $secondStarted = $false
     $progressShown = $false
     while ($true) {
+        Step-BackgroundCheckQueue
         # Второй - только когда первый записал список заданий: значит, обработка умеет делить группу.
         if (-not $secondStarted -and -not $second.Finished -and $null -ne $first.Current -and (Test-Path -LiteralPath (Join-Path $first.Current.OutDir 'plan.txt'))) {
             Start-SelfCheckLane -Lane $second -BaseDir $BaseDir -Title $Title -ExchangeSetFile $ExchangeSetFile
@@ -6784,6 +7030,29 @@ function Test-KitBackupFile {
     return ((Get-Item -LiteralPath $Path -ErrorAction Stop).Length -gt 0)
 }
 
+function Get-ExtensionHashesFromInfo {
+    # ** Хлебников С.Ю. 20261202 Хеш-суммы расширений из info.txt самопроверки: позволяют пропустить лишний /DumpConfigToFiles.
+    param([string]$InfoFile)
+    $hashes = @{}
+    if (-not $InfoFile -or -not (Test-Path -LiteralPath $InfoFile)) { return $hashes }
+    $lines = @()
+    try { $lines = @([System.IO.File]::ReadAllLines($InfoFile, [System.Text.Encoding]::UTF8)) } catch { return $hashes }
+    $complete = $false
+    foreach ($line in $lines) {
+        if ($null -eq $line) { continue }
+        $clean = $line.TrimStart([char]0xFEFF)
+        if ($clean.StartsWith('fingerprint=', [System.StringComparison]::Ordinal)) { $complete = $true }
+        if ($clean.StartsWith('ext=', [System.StringComparison]::Ordinal)) {
+            $parts = $clean.Substring(4).Split('|')
+            if ($parts.Count -ge 4 -and $parts[0].Trim() -and $parts[3].Trim()) {
+                $hashes[$parts[0].Trim()] = $parts[3].Trim()
+            }
+        }
+    }
+    if (-not $complete) { return @{} }
+    return $hashes
+}
+
 function Get-ExtensionNamesBefore {
     # Имена расширений, которые стояли в базе до загрузки: строки «ext=Имя|...» из сведений самопроверки «до».
     # $null - узнать не удалось: самопроверка до загрузки не выполнялась или обработка не открылась.
@@ -7161,11 +7430,14 @@ function Get-ProcessingBuildArgs {
     $dir = Get-ProcessingDirectory $Processing
     New-Item -ItemType Directory -Path $dir -Force | Out-Null
     $file = Join-Path $dir $Processing.FileName
+    $useEmpty = ($fastEpfBuild -and -not (Test-EpfXmlNeedsConfigMetadata -Xml $Processing.Xml))
     return @{
-        Command = @('/LoadExternalDataProcessorOrReportFromFiles', ('"{0}"' -f $Processing.Xml), ('"{0}"' -f $file))
-        LogName = ("build_{0}.log" -f (Split-Path -Leaf $dir))
+        Command    = @('/LoadExternalDataProcessorOrReportFromFiles', ('"{0}"' -f $Processing.Xml), ('"{0}"' -f $file))
+        LogName    = ("build_{0}.log" -f (Split-Path -Leaf $dir))
         TimeoutSec = $timeoutLoadSec
-        Title = ("Собрать {0} из файлов" -f $Processing.Name)
+        Title      = ("Собрать {0} из файлов" -f $Processing.Name)
+        UseEmptyIb = $useEmpty
+        OutputFile = $file
     }
 }
 
@@ -7177,10 +7449,107 @@ function Stop-ProcessingBuild {
     }
 }
 
+# ** Хлебников С.Ю. 20261202 Фоновый снимок temp для обновления рабочей (deploy.ps1 -SnapshotTemp).
+# Запускается после самопроверки перед модульными тестами, чтобы не превышать лимит 3 одновременных сеансов
+# на комьюнити-лицензии разработчика (1 YAxUnit + 1 COM + максимум 1 фоновый конфигуратор).
+function Start-CheckedStateSnapshot {
+    if ($null -ne $script:CheckedStateTask) { return }
+    if (-not [string](Get-Setting $cfg 'ProdBase' '') -or -not (Test-Path -LiteralPath (Join-Path $Root 'deploy.ps1'))) { return }
+    $checkedFile = Join-Path $RunDir 'checked-state.json'
+    $snapshotLog = Join-Path $RunDir 'checked-state.log'
+    $snapshotArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f (Join-Path $Root 'deploy.ps1')), '-SnapshotTemp', ('"{0}"' -f $checkedFile))
+    if ($Config) { $snapshotArgs += @('-Config', ('"{0}"' -f $Config)) }
+    try {
+        Test-UiStop
+        $snapshotProcess = Start-Process -FilePath 'powershell.exe' -ArgumentList ($snapshotArgs -join ' ') -NoNewWindow -PassThru -RedirectStandardOutput $snapshotLog -RedirectStandardError ($snapshotLog + '.err')
+        Register-UiProcess $snapshotProcess
+        $script:CheckedStateTask = [pscustomobject]@{
+            Process     = $snapshotProcess
+            CheckedFile = $checkedFile
+            Deadline    = (Get-Date).AddSeconds([int](Get-Setting $cfg 'ComTimeoutSec' 300) * 4 + 60)
+        }
+    }
+    catch {
+        if ([string]$_.Exception.Message -eq 'остановлено из интерфейса ci.exe') { throw }
+        $script:CheckedStateTask = [pscustomobject]@{ Process = $null; CheckedFile = $checkedFile; Deadline = (Get-Date); StartError = [string]$_.Exception.Message }
+    }
+}
+
+function Stop-CheckedStateSnapshot {
+    if ($null -eq $script:CheckedStateTask) { return }
+    $proc = $script:CheckedStateTask.Process
+    if ($null -ne $proc) {
+        if (-not $proc.HasExited) { try { $proc.Kill() } catch { } }
+        try { $null = $UiStopState.Children.Remove($proc); $proc.Dispose() } catch { }
+    }
+    $script:CheckedStateTask = $null
+}
+
+function Complete-CheckedStateSnapshot {
+    $script:CheckedState = $null
+    if (-not [string](Get-Setting $cfg 'ProdBase' '') -or -not (Test-Path -LiteralPath (Join-Path $Root 'deploy.ps1'))) { return }
+    if ($null -eq $script:CheckedStateTask) {
+        Write-Host 'Снимок temp для обновления рабочей (хеш-суммы расширений и обработок, только чтение)...' -ForegroundColor DarkGray
+        Start-CheckedStateSnapshot
+    }
+    $task = $script:CheckedStateTask
+    if ($null -eq $task) { return }
+    try {
+        if ($null -ne $task.PSObject.Properties['StartError'] -and $task.StartError) { throw $task.StartError }
+        $snapshotProcess = $task.Process
+        if (-not $snapshotProcess.HasExited) {
+            Write-Host 'Снимок temp для обновления рабочей (дожидаюсь фонового снимка)...' -ForegroundColor DarkGray
+        }
+        while (-not $snapshotProcess.WaitForExit(250)) {
+            Test-UiStop
+            if ((Get-Date) -gt $task.Deadline) { try { $snapshotProcess.Kill() } catch { }; throw 'не уложился в срок' }
+        }
+        if (-not (Test-Path -LiteralPath $task.CheckedFile)) { throw ('файла снимка нет (код {0}), см. checked-state.log' -f $snapshotProcess.ExitCode) }
+        $script:CheckedState = [System.IO.File]::ReadAllText($task.CheckedFile, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF) | ConvertFrom-Json
+    }
+    catch {
+        if ([string]$_.Exception.Message -eq 'остановлено из интерфейса ci.exe') { throw }
+        $script:CheckedState = [pscustomobject]@{ ok = $false; error = [string]$_.Exception.Message }
+    }
+    finally {
+        Stop-CheckedStateSnapshot
+    }
+    if ([bool](Get-UiField $script:CheckedState 'ok' $false)) { Write-RunLog 'Снимок temp для обновления рабочей снят' }
+    else { Write-RunLog ('Снимок temp для обновления рабочей не снят: ' + [string](Get-UiField $script:CheckedState 'error' '')) }
+}
+# ** Хлебников С.Ю. 20261202 конец
+
+function Test-EmptyIbBuildNeedsFallback {
+    # ** Хлебников С.Ю. 20261202 Повтор в основной базе, если локальная пустая ИБ не создала файл,
+    # оказалась недоступна или не хватило метаданных конфигурации.
+    param([int]$ExitCode, [bool]$TimedOut, [string[]]$Lines, [string]$OutputFile)
+    if ($TimedOut) { return $false }
+    if ($ExitCode -eq 0) {
+        return ([bool]$OutputFile -and -not (Test-Path -LiteralPath $OutputFile))
+    }
+    $text = (@($Lines) -join ' ')
+    if ([string]::IsNullOrWhiteSpace($text)) { return $true }
+    return ($text -match 'метадан|конфигурац|Тип не определен|Неизвестный тип|информационн\w+ баз|1Cv8\.1CD|Каталог базы|не обнаружен|Не удалось загрузить|Ошибка при загрузке|cfg:')
+}
+
 function Complete-ProcessingBuild {
     param([hashtable]$BuildArgs)
     $build = $script:ProcessingBuild
-    if ($null -eq $build) { return (Invoke-Designer @BuildArgs) }
+    $outFile = [string](Get-Setting $BuildArgs 'OutputFile' '')
+    if ($null -eq $build) {
+        $useEmpty = [bool](Get-Setting $BuildArgs 'UseEmptyIb' $false)
+        $designerArgs = @{ Command = $BuildArgs.Command; LogName = $BuildArgs.LogName; TimeoutSec = $BuildArgs.TimeoutSec; Title = $BuildArgs.Title }
+        if ($useEmpty) {
+            $fast = Invoke-EmptyIbDesigner @designerArgs
+            if ($null -ne $fast) {
+                if (-not (Test-EmptyIbBuildNeedsFallback -ExitCode $fast.ExitCode -TimedOut $fast.TimedOut -Lines $fast.Lines -OutputFile $outFile)) {
+                    return $fast
+                }
+                Write-RunLog ("{0}: сборка в локальной базе не удалась, повторяю через основную базу" -f $BuildArgs.Title)
+            }
+        }
+        return (Invoke-Designer @designerArgs)
+    }
     $wait = [System.Diagnostics.Stopwatch]::StartNew()
     $finished = Wait-UiProcess -Process $build.Process -Watch $build.Watch -TimeoutSec $build.TimeoutSec -Title $build.Title -Expected $build.Expected
     if (-not $finished) { $build.TimedOut = $true; Stop-ProcessingBuild }
@@ -7189,14 +7558,19 @@ function Complete-ProcessingBuild {
     $timedOut = $build.TimedOut -or ($seconds -gt $build.TimeoutSec)
     $wait.Stop()
     $code = $build.Process.ExitCode
+    $usedEmptyIb = [bool](Get-UiField $build 'UsedEmptyIb' $false)
     $null = $UiStopState.Children.Remove($build.Process)
     $build.Process.Dispose()
     $script:ProcessingBuild = $null
     Write-RunLog ("  Фоновая сборка {0}: секунд={1} ждали={2} код={3} таймаут={4}" -f $build.Title, [int]$seconds, [int]$wait.Elapsed.TotalSeconds, $code, $timedOut)
     $lines = @(Read-V8Log $build.Log)
+    if ($usedEmptyIb -and (Test-EmptyIbBuildNeedsFallback -ExitCode $code -TimedOut $timedOut -Lines $lines -OutputFile $outFile)) {
+        Write-RunLog ("{0}: фоновая сборка в локальной базе не удалась, повторяю через основную базу" -f $build.Title)
+        return (Invoke-Designer -Command $BuildArgs.Command -LogName $BuildArgs.LogName -TimeoutSec $BuildArgs.TimeoutSec -Title $BuildArgs.Title)
+    }
     if (-not $timedOut -and $code -ne 0 -and (Test-DesignerBusy $lines)) {
         Write-RunLog ("{0}: конфигуратор был занят, повтор после записи карточки" -f $build.Title)
-        return (Invoke-Designer @BuildArgs)
+        return (Invoke-Designer -Command $BuildArgs.Command -LogName $BuildArgs.LogName -TimeoutSec $BuildArgs.TimeoutSec -Title $BuildArgs.Title)
     }
     $status = 'FAIL'
     if ($timedOut) { $status = 'TIMEOUT' } elseif ($code -eq 0) { $status = 'OK' }
@@ -7736,14 +8110,16 @@ Set-StatRun $runId
 $processingOnly = ($kitItems.Count -eq 0 -and $kitProcessings.Count -gt 0)
 $processingOnlyText = 'комплект только из внешних обработок: конфигурация и расширения не менялись, обработку проверила запись в справочник'
 
-# Проверка конфигурации одним проходом (без CheckOnly на несколько расширений) идёт параллельно с остальными
-# шагами после загрузки: она самая долгая (около 27 минут на temp), а канарейка, самопроверка и выгрузка
-# расширений от неё не зависят. Итог берётся перед вердиктом. $false - как раньше, по очереди.
-$parallelCheckConfig = ([bool](Get-Setting $cfg 'ParallelCheckConfig' $true) -and $checkOnly.Count -le 1 -and [bool](Get-Setting $cfg 'RunCheckConfig' $true) -and -not [bool](Get-Setting $cfg 'RunCheckModules' $false))
+# ** Хлебников С.Ю. 20261202 Проверка конфигурации (все расширения или очередь CheckOnly) идёт параллельно с остальными
+# шагами после загрузки: самопроверка и модульные тесты от неё не зависят. Итог берётся перед вердиктом.
+$parallelCheckConfig = ([bool](Get-Setting $cfg 'ParallelCheckConfig' $true) -and [bool](Get-Setting $cfg 'RunCheckConfig' $true) -and -not [bool](Get-Setting $cfg 'RunCheckModules' $false))
+
+# Неблокирующая подсказка на старте, если CheckOnly гоняется уже N прогонов без -FullCheckConfig.
+Show-FullCheckReminder
 
 # Обработки гейта собраны не из этой поставки (обновление из GitHub их не собирает) - собрать сейчас, до первого
-# запуска самопроверки и канарейки.
-Update-GateTools
+# запуска самопроверки и канарейки. На комплекте из одних обработок канарейка не запускается и не пересобирается.
+Update-GateTools -SkipCanaryTool $processingOnly
 # Действия после обновления (раздел 5.24): обработка с ними собирается сейчас, пока конфигуратор ничем не занят.
 Initialize-GateActions -KitActionsDir $script:KitActionsDir
 if ($selfCheckOff -like 'нет обработки*' -and (Test-Path -LiteralPath $selfCheckEpf)) {
@@ -8082,7 +8458,10 @@ if (Restore-Phase 'backup') {
 elseif ($kitItems.Count -gt 0) {
     # Какие расширения были в базе до загрузки. Без самопроверки «до» это неизвестно; тогда про расширение
     # понятно только одно: если его удалось выгрузить, значит, оно было.
-    $extensionsBefore = Get-ExtensionNamesBefore (Join-Path $RunDir 'selfcheck-before\try1\info.txt')
+    $beforeInfoPath = Join-Path $RunDir 'selfcheck-before\try1\info.txt'
+    if (-not (Test-Path -LiteralPath $beforeInfoPath)) { $beforeInfoPath = Join-Path $RunDir 'selfcheck-before\w1-try1\info.txt' }
+    $extensionsBefore = Get-ExtensionNamesBefore $beforeInfoPath
+    $script:KnownExtensionHashes = Get-ExtensionHashesFromInfo $beforeInfoPath
 
     New-Item -ItemType Directory -Path $referenceSnapshotDir -Force | Out-Null
     foreach ($file in @($selfCheckReferenceFile, $selfCheckReferenceInfoFile, $selfCheckLastFile, $selfCheckSnapshotsFile, $selfCheckExchangeFile, $coverageReferenceFile, $exchangeRulesStateFile, $exchangeRulesFindingsFile, $unitBaselineFile)) {
@@ -8148,7 +8527,10 @@ foreach ($item in $kitItems) {
     $result = Invoke-Designer -Command $command -LogName ("load_{0}.log" -f $item.Name) -TimeoutSec $timeoutLoadSec -Title ("Загрузить {0}" -f $item.Name)
     $item.LoadTried = $true
     # С этого места расширение в базе уже не прежнее: при откате его надо возвращать.
-    if ($result.ExitCode -eq 0 -or $result.TimedOut) { $item.Touched = $true }
+    if ($result.ExitCode -eq 0 -or $result.TimedOut) {
+        $item.Touched = $true
+        if ($script:KnownExtensionHashes.ContainsKey([string]$item.Name)) { $script:KnownExtensionHashes.Remove([string]$item.Name) }
+    }
     $proceed = Add-SimpleStep -Name ("Загрузить {0}" -f $item.Name) -Result $result -Blocking $true
     if (-not $proceed) { continue }
 
@@ -8437,10 +8819,10 @@ else {
     # (прогон 19.11: применимость захватила базу первой). Итог - в Complete-BackgroundCheck перед вердиктом.
     if ($runCheckConfig -and -not $script:StopRun -and $parallelCheckConfig) {
         foreach ($target in $targets) {
-            $script:BackgroundCheckPending = @{
+            $script:BackgroundCheckQueue.Add(@{
                 Command = (@('/CheckConfig', $checkConfigFlags) + $target.Selector); LogName = ("checkconfig_{0}.log" -f $target.Key)
                 TimeoutSec = $timeoutCheckSec; Title = ("Проверка конфигурации ({0})" -f $target.Key); FileKey = ("checkconfig_{0}" -f $target.Key)
-            }
+            })
         }
     }
 
@@ -8449,7 +8831,7 @@ else {
         $checksState = 'skipped'
     }
 }
-if ($checksState -and ($null -ne $script:BackgroundCheck -or $null -ne $script:BackgroundCheckPending)) { $checksState = '' }
+if ($checksState -and ($null -ne $script:BackgroundCheck -or $script:BackgroundCheckQueue.Count -gt 0)) { $checksState = '' }
 if ($checksState) { Set-PhaseState 'checks' $checksState }
 
 # 5. Канареечный вход: сеанс стартует, сервер отвечает, расширения применились.
@@ -8786,6 +9168,7 @@ if ($selfCheckState) { Set-PhaseState 'selfcheck' $selfCheckState }
 #endregion
 
 # 7. Модульные тесты YAxUnit: после самопроверки, пока проверка конфигурации ещё идёт параллельно.
+Step-BackgroundCheckQueue
 $script:StepPhase = 'unittests'
 if (Restore-Phase 'unittests') {
     # Взяты готовыми из прежнего прогона.
@@ -8796,7 +9179,12 @@ elseif ($runUnitTests -and -not $processingOnly) {
     if (-not $proceed) { Add-StepResult -Name 'Модульные тесты' -Status 'SKIP' -Detail 'пропущено: загрузка не прошла' }
     elseif ($script:StopRun) { Add-StepResult -Name 'Модульные тесты' -Status 'SKIP' -Detail 'пропущено: прогон остановлен' }
     elseif ($canaryBroken) { Add-StepResult -Name 'Модульные тесты' -Status 'SKIP' -Detail 'пропущено: канареечный вход не прошёл, сеанс не запускается' }
-    else { Invoke-UtStep; $unitState = 'done' }
+    else {
+        # Запускаем снимок temp параллельно с YAxUnit (не более 2-3 сеансов одновременно).
+        Start-CheckedStateSnapshot
+        Invoke-UtStep
+        $unitState = 'done'
+    }
     Set-PhaseState 'unittests' $unitState
 }
 else { Set-PhaseState 'unittests' 'na' }
@@ -8811,9 +9199,10 @@ if ($null -ne $script:CoveragePending) {
     }
 }
 
-# Проверка конфигурации, которая шла параллельно: дождаться и оценить, как обычно.
+# Проверка конфигурации, которая шла параллельно (одна или очередь CheckOnly): дождаться и оценить, как обычно.
 Start-PendingBackgroundCheck
-if ($null -ne $script:BackgroundCheck) { Complete-BackgroundCheck }
+if ($null -ne $script:BackgroundCheck -or $script:BackgroundCheckQueue.Count -gt 0) { Complete-BackgroundCheck }
+Save-FullCheckCounter -WasFullAll ($checkOnly.Count -eq 0)
 
 #region Вердикт
 
@@ -8886,37 +9275,8 @@ function Write-RunSummary {
 }
 
 # ** Хлебников С.Ю. 20261120 Снимок «что проверено» (#27): хеш-суммы расширений и обработок temp сразу после проверок,
-# до вопроса про комплект - по нему обновление рабочей сверяет, что выпускает то, что проверено. Только если
-# рабочая настроена (ProdBase); отдельным процессом deploy.ps1 -SnapshotTemp (внешнее соединение, только чтение).
-# Не снялся - в verdict.json так и записано, на вердикт не влияет.
-$script:CheckedState = $null
-if ([string](Get-Setting $cfg 'ProdBase' '') -and (Test-Path -LiteralPath (Join-Path $Root 'deploy.ps1'))) {
-    $checkedFile = Join-Path $RunDir 'checked-state.json'
-    $snapshotLog = Join-Path $RunDir 'checked-state.log'
-    $snapshotArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f (Join-Path $Root 'deploy.ps1')), '-SnapshotTemp', ('"{0}"' -f $checkedFile))
-    if ($Config) { $snapshotArgs += @('-Config', ('"{0}"' -f $Config)) }
-    Write-Host 'Снимок temp для обновления рабочей (хеш-суммы расширений и обработок, только чтение)...' -ForegroundColor DarkGray
-    try {
-        Test-UiStop
-        $snapshotProcess = Start-Process -FilePath 'powershell.exe' -ArgumentList ($snapshotArgs -join ' ') -NoNewWindow -PassThru -RedirectStandardOutput $snapshotLog -RedirectStandardError ($snapshotLog + '.err')
-        Register-UiProcess $snapshotProcess
-        # Ждём по секунде: остановка из ci.exe (файл stop) снимает процесс снимка и идёт дальше как обычная остановка.
-        $snapshotDeadline = (Get-Date).AddSeconds([int](Get-Setting $cfg 'ComTimeoutSec' 300) * 4 + 60)
-        while (-not $snapshotProcess.WaitForExit(250)) {
-            Test-UiStop
-            if ((Get-Date) -gt $snapshotDeadline) { try { $snapshotProcess.Kill() } catch { }; throw 'не уложился в срок' }
-        }
-        if (-not (Test-Path -LiteralPath $checkedFile)) { throw ('файла снимка нет (код {0}), см. checked-state.log' -f $snapshotProcess.ExitCode) }
-        $script:CheckedState = [System.IO.File]::ReadAllText($checkedFile, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF) | ConvertFrom-Json
-    }
-    catch {
-        # Остановка из ci.exe - не ошибка снимка: дальше её обрабатывают trap и finally прогона.
-        if ([string]$_.Exception.Message -eq 'остановлено из интерфейса ci.exe') { throw }
-        $script:CheckedState = [pscustomobject]@{ ok = $false; error = [string]$_.Exception.Message }
-    }
-    if ([bool](Get-UiField $script:CheckedState 'ok' $false)) { Write-RunLog 'Снимок temp для обновления рабочей снят' }
-    else { Write-RunLog ('Снимок temp для обновления рабочей не снят: ' + [string](Get-UiField $script:CheckedState 'error' '')) }
-}
+# до вопроса про комплект - по нему обновление рабочей сверяет, что выпускает то, что проверено.
+Complete-CheckedStateSnapshot
 # ** Хлебников С.Ю. 20261120 конец
 
 # Итог пишется сразу: вопрос про комплект может ждать ответа сколько угодно.
@@ -9188,7 +9548,7 @@ if ($decision -ne 'rolledBack' -and $decision -ne 'rollbackFailed') {
 
 }
 finally {
-    try { Stop-ProcessingBuild } finally { Clear-TestBaseLocks }
+    try { Stop-ProcessingBuild } finally { try { Stop-CheckedStateSnapshot } finally { Clear-TestBaseLocks } }
 }
 Invoke-RunPublish -Stage 'final'
 
