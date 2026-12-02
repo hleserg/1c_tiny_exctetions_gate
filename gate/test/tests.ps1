@@ -5926,8 +5926,10 @@ $card.use = 'Отключена'
             Check ($menu.ExitCode -eq 0 -and ($menu.Output -match 'загружать нечего') -and -not (Read-GitStateFile $sb).pendingCommit) 'пункт главного меню создал повторный снимок'
             # Старая установка могла уже записать в state.json открытый PR со всей выгрузкой архива.
             $work = Join-Path $sb 'git/ext/work'
-            $legacyFiles = @(Get-ChildItem -LiteralPath (Join-Path $work 'processings/Печать~aabbaabb') -File -Recurse | ForEach-Object {
-                [pscustomobject]@{Path=$_.FullName.Substring($work.Length + 1).Replace('\','/'); Bytes=[IO.File]::ReadAllBytes($_.FullName)}
+            $archiveFolder = 'processings/Печать~aabbaabb/'
+            $legacyFiles = @(foreach ($relative in 'Печать.xml','Печать/Ext/ObjectModule.bsl') {
+                $path = $archiveFolder + $relative
+                [pscustomobject]@{Path=$path; Bytes=[IO.File]::ReadAllBytes((Join-Path $work $path))}
             })
             $legacyFiles += [pscustomobject]@{Path=$manifest;Bytes=[IO.File]::ReadAllBytes((Join-Path $work $manifest))}
             $snapshotCommit = New-GhCommit $gh $head $legacyFiles 'Полный снимок прежнего гейта'
