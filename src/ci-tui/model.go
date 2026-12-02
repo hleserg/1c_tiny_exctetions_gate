@@ -513,6 +513,9 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.arcade.openOverlay(m.width, m.height)
 		}
 		if isGateSquished(m.width, m.height) {
+			if !m.running && (key == "ctrl+c" || key == "q") {
+				return m.handleKey(msg)
+			}
 			return m, nil
 		}
 		if m.dialog != nil && m.dialog.docked() {

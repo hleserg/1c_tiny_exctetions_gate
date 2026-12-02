@@ -383,6 +383,16 @@ func TestArcadeResponsiveLayoutAndMouseButtons(t *testing.T) {
 		}
 		assertFitsWindow(t, "playing", m)
 
+		// Высокий счёт + длинное звание и активные бонусы не должны переполнять узкое окно 58×20.
+		m.arcade.score = 3500
+		m.arcade.wave = 12
+		assertFitsWindow(t, "playing-high-rank", m)
+		m.arcade.shieldTicks = 150
+		m.arcade.rapidTicks = 120
+		m.arcade.combo = 14
+		assertFitsWindow(t, "playing-buffs", m)
+		m.arcade.shieldTicks, m.arcade.rapidTicks, m.arcade.combo = 0, 0, 0
+
 		// Волна с боссом + пауза + алерт вердикта.
 		m.arcade.spawnWave(3)
 		m.arcade.paused = true
@@ -445,6 +455,16 @@ func TestSquishedGateClaustrophobiaAndSafety(t *testing.T) {
 	m = next.(model)
 	if !strings.Contains(ansi.Strip(m.View()), "Оставить?") {
 		t.Fatal("после растягивания окна вопрос должен снова показаться")
+	}
+
+	// После завершения скрипта Ctrl+C и q должны выходить даже на сжатом экране.
+	for _, k := range []tea.KeyMsg{{Type: tea.KeyCtrlC}, runeKey('q')} {
+		done := arcadeTestModel(t, 24, 7)
+		done.running = false
+		_, quitCmd := sendKey(done, k)
+		if quitCmd == nil {
+			t.Fatalf("на сжатом экране после прогона %q не закрыл ci.exe", k.String())
+		}
 	}
 }
 

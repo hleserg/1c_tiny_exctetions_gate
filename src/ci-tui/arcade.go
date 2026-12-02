@@ -1586,8 +1586,18 @@ func (g *arcadeGame) renderPlaying(m model) string {
 	if statsRight == "" {
 		statsRight = styleDim.Render(arcadeRank(g.score))
 	}
-	gap := max(1, innerW-lipgloss.Width(statsLeft)-lipgloss.Width(statsRight))
-	out = append(out, statsLeft+strings.Repeat(" ", gap)+statsRight)
+	availRight := innerW - lipgloss.Width(statsLeft) - 1
+	if availRight < 4 {
+		statsRight = ""
+	} else if lipgloss.Width(statsRight) > availRight {
+		statsRight = ansi.Truncate(statsRight, availRight, "…")
+	}
+	if statsRight == "" {
+		out = append(out, ansi.Truncate(statsLeft, innerW, ""))
+	} else {
+		gap := max(1, innerW-lipgloss.Width(statsLeft)-lipgloss.Width(statsRight))
+		out = append(out, statsLeft+strings.Repeat(" ", gap)+statsRight)
+	}
 
 	// Поле игры в матрице ячеек.
 	grid := make([][]cell, g.arenaH)
