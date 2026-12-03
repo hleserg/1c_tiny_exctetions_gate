@@ -98,10 +98,11 @@ function New-ActionsKit {
 }
 
 @(
+    # Собственная область скрипта изолирует часы и состояние остановки UI от последующих тестов.
     @{
         Name = 'deploy-pipeline-overrun-and-downtime'
         Text = 'Ночной выпуск: исчерпанный прогноз, сигнал внимания и простой базы'
-        Run = {
+        Run = (New-Module {}).NewBoundScriptBlock({
             . (Join-Path $ciRoot 'stats.ps1')
             . (Join-Path $ciRoot 'ui.ps1')
             . (Join-Path $ciRoot 'deploy-pipeline.ps1')
@@ -171,12 +172,12 @@ function New-ActionsKit {
                 Check ($script:overrunEvents.Count -eq 3 -and @($script:overrunEvents | Where-Object stage -ne 'DeployEstimateOverrun').Count -eq 0 -and
                     $end.done -eq 4 -and $end.phase -eq 'finished') 'Сигналы о времени не повторяются и не превращают успешные этапы в ошибку'
             } finally { if (Test-Path $dir) { Remove-Item -LiteralPath $dir -Recurse -Force } }
-        }
+        })
     }
     @{
         Name = 'deploy-pipeline-clock-history'
         Text = 'Две фазы, история, календарное время и вложенные ожидания выпуска'
-        Run = {
+        Run = (New-Module {}).NewBoundScriptBlock({
             . (Join-Path $ciRoot 'stats.ps1')
             . (Join-Path $ciRoot 'ui.ps1')
             . (Join-Path $ciRoot 'deploy-pipeline.ps1')
@@ -231,7 +232,7 @@ function New-ActionsKit {
                     $script:lastPipelineEvent.confidence -eq 'low' -and $script:lastPipelineEvent.done -eq 0) 'Следующий выпуск использует длительность стабильного ID и исключает ожидание имени'
                 Close-DeployPipeline cancelled
             } finally { if (Test-Path $dir) { Remove-Item -LiteralPath $dir -Recurse -Force } }
-        }
+        })
     }
     @{
         Name = 'deploy-contract-cluster-alias'
