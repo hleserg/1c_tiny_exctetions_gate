@@ -5886,6 +5886,163 @@ exit $LASTEXITCODE
         }
     },
     @{
+        Name = 'git-drift-rights-order'
+        Text = 'Перестановка блоков object/right/restrictionTemplate, отступов и перевода строки в Rights.xml при повторной выгрузке Конфигуратором не создаёт ложный PR и снимает старый pending PR. Реальные изменения прав и RLS сохраняются в PR.'
+        Run = {
+            param($Name)
+            $sb = New-GitSandbox $Name
+            $gh = Get-FakeGh $sb
+            $com = New-ComState -TempProcessings @((New-PrintProcessing '1' $printOld))
+            $dumps = New-GitDumps
+            $xmlRel = 'Roles/ПросмотрОстатков/Ext/Rights.xml'
+            $path = 'extensions/Адаптация/' + $xmlRel
+            $rightsBase = @"
+<?xml version="1.0" encoding="UTF-8"?>
+<Rights xmlns="http://v8.1c.ru/8.2/roles" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="Rights" version="2.20">
+	<setForNewObjects>false</setForNewObjects>
+	<setForAttributesByDefault>true</setForAttributesByDefault>
+	<independentRightsOfChildObjects>false</independentRightsOfChildObjects>
+	<object>
+		<name>DataProcessor.ОбеспечениеЗаказа</name>
+		<right>
+			<name>Use</name>
+			<value>true</value>
+		</right>
+		<right>
+			<name>View</name>
+			<value>true</value>
+		</right>
+	</object>
+</Rights>
+"@
+            $rightsMain = @"
+<?xml version="1.0" encoding="utf-8"?>
+<Rights xmlns="http://v8.1c.ru/8.2/roles" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="Rights" version="2.20">
+	<setForNewObjects>false</setForNewObjects>
+	<setForAttributesByDefault>true</setForAttributesByDefault>
+	<independentRightsOfChildObjects>false</independentRightsOfChildObjects>
+	<object>
+		<name>DataProcessor.ОбеспечениеЗаказа</name>
+		<right>
+			<name>View</name>
+			<value>true</value>
+		</right>
+		<right>
+			<name>Use</name>
+			<value>true</value>
+		</right>
+	</object>
+	<object>
+		<name>InformationRegister.ОстаткиПоставщиков</name>
+		<right>
+			<name>Read</name>
+			<value>true</value>
+			<restrictionByCondition>
+				<condition>ГДЕ Разрешено = ИСТИНА</condition>
+			</restrictionByCondition>
+		</right>
+	</object>
+	<restrictionTemplate>
+		<name>ШаблонБ</name>
+		<condition>#Параметр(1)</condition>
+	</restrictionTemplate>
+	<restrictionTemplate>
+		<name>ШаблонА</name>
+		<condition>#Параметр(2)</condition>
+	</restrictionTemplate>
+</Rights>
+"@ + "`r`n"
+            $rightsDump = @"
+<?xml version="1.0" encoding="UTF-8"?>
+<Rights xmlns="http://v8.1c.ru/8.2/roles" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="Rights" version="2.20">
+	<setForNewObjects>false</setForNewObjects>
+	<setForAttributesByDefault>true</setForAttributesByDefault>
+	<independentRightsOfChildObjects>false</independentRightsOfChildObjects>
+	<object>
+		<name>InformationRegister.ОстаткиПоставщиков</name>
+		<right>
+			<name>Read</name>
+			<value>true</value>
+			<restrictionByCondition>
+				<condition>ГДЕ Разрешено = ИСТИНА</condition>
+			</restrictionByCondition>
+		</right>
+	</object>
+	<object>
+		<name>DataProcessor.ОбеспечениеЗаказа</name>
+		<right>
+			<name>Use</name>
+			<value>true</value>
+		</right>
+		<right>
+			<name>View</name>
+			<value>true</value>
+		</right>
+	</object>
+	<restrictionTemplate>
+		<name>ШаблонА</name>
+		<condition>#Параметр(2)</condition>
+	</restrictionTemplate>
+	<restrictionTemplate>
+		<name>ШаблонБ</name>
+		<condition>#Параметр(1)</condition>
+	</restrictionTemplate>
+</Rights>
+"@
+            $dumps['Адаптация'][$xmlRel] = $rightsBase.Replace("`r`n", "`n")
+            $boot = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{dumps=$dumps} -Com $com -Answers $gitBootstrapAnswers
+            Check-DeployCommon $boot -LocksExpected $false
+            $base = (Read-GitStateFile $sb).pendingCommit
+            Set-GhBranch -Gh $gh -Branch 'main' -Sha $base
+            $head = New-GhCommit -Gh $gh -Parent $base -Changes @(
+                [pscustomobject]@{Path=$path; Bytes=$utf8.GetBytes(([string][char]0xFEFF) + $rightsMain)}) -Message 'Добавить право чтения регистра'
+            Set-GhBranch -Gh $gh -Branch 'main' -Sha $head
+            $stateFile = Join-Path $sb 'git/ext/state.json'
+            $clearPending = {
+                param([string]$Commit)
+                $st = Read-GitStateFile $sb
+                $st.commit = $Commit; $st.pendingBranch = ''; $st.pendingCommit = ''; $st.pendingUrl = ''; $st.pendingNumber = 0
+                [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $st -Depth 6), $utf8Bom)
+            }
+            # 1. Выгрузка с переставленными object/right/restrictionTemplate совпадает с main (импорт и ручная выгрузка).
+            $dumps['Адаптация'][$xmlRel] = $rightsDump.Replace("`r`n", "`n")
+            & $clearPending $head
+            $same = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
+            Check-DeployCommon $same -LocksExpected $false
+            Check ($same.ExitCode -eq 0 -and ($same.Output -match 'загружать нечего') -and -not (Read-GitStateFile $sb).pendingCommit) 'перестановка object/right/restrictionTemplate в Rights.xml создала ложный PR'
+            $exp = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{dumps=$dumps} -Com $com
+            Check-DeployCommon $exp -LocksExpected $false
+            Check ($exp.ExitCode -eq 0 -and ($exp.Output -match 'выгружать нечего')) 'ручная выгрузка посчитала перестановку в Rights.xml правкой'
+            # 2. Старый открытый PR с переставленным Rights.xml поверх прежней основы (как после старого гейта) не блокирует загрузку main.
+            $staleSha = New-GhCommit -Gh $gh -Parent $base -Changes @(
+                [pscustomobject]@{Path=$path; Bytes=$utf8.GetBytes(([string][char]0xFEFF) + $rightsDump)}) -Message 'Правки temp со старым гейтом'
+            Set-GhBranch -Gh $gh -Branch 'temp/stale-rights' -Sha $staleSha -Create
+            $st = Read-GitStateFile $sb
+            $st.commit = $staleSha; $st.pendingBranch = 'temp/stale-rights'; $st.pendingCommit = $staleSha; $st.pendingNumber = 99; $st.pendingUrl = 'https://example.invalid/pr/99'
+            [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $st -Depth 6), $utf8Bom)
+            $unblocked = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
+            Check-DeployCommon $unblocked -LocksExpected $false
+            Check ($unblocked.ExitCode -eq 0 -and ($unblocked.Output -match 'загружать нечего') -and (Read-GitStateFile $sb).commit -eq $head) 'старый pending PR с переставленным Rights.xml заблокировал загрузку main'
+            # 3. Контроль реальных изменений Rights.xml: все обязаны создавать PR.
+            $cases = @(
+                @{ Label = 'смена значения права true->false'; Xml = $rightsDump.Replace('<value>true</value>', '<value>false</value>') },
+                @{ Label = 'удаление блока object'; Xml = $rightsBase },
+                @{ Label = 'добавление права'; Xml = $rightsDump.Replace("<name>Read</name>`r`n`t`t`t<value>true</value>", "<name>Read</name>`r`n`t`t`t<value>true</value>`r`n`t`t</right>`r`n`t`t<right>`r`n`t`t`t<name>View</name>`r`n`t`t`t<value>true</value>") },
+                @{ Label = 'правка текста условия RLS'; Xml = $rightsDump.Replace('Разрешено = ИСТИНА', 'Разрешено = ЛОЖЬ') },
+                @{ Label = 'правка setForNewObjects'; Xml = $rightsDump.Replace('<setForNewObjects>false</setForNewObjects>', '<setForNewObjects>true</setForNewObjects>') },
+                @{ Label = 'дубликат имени object'; Xml = $rightsDump.Replace('</Rights>', "`t<object>`r`n`t`t<name>DataProcessor.ОбеспечениеЗаказа</name>`r`n`t</object>`r`n</Rights>") }
+            )
+            foreach ($tc in $cases) {
+                & $clearPending $head
+                $dumps['Адаптация'][$xmlRel] = $tc.Xml.Replace("`r`n", "`n")
+                $res = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
+                Check-DeployCommon $res -LocksExpected $false
+                $afterSt = Read-GitStateFile $sb
+                Check ($res.ExitCode -eq 0 -and $afterSt.pendingCommit -and ($res.Output -match 'Rights\.xml')) ("реальная правка Rights.xml была пропущена: " + $tc.Label)
+            }
+        }
+    },
+    @{
         Name = 'git-loaded-state-after-abort'
         Text = 'После обрыва прогона без verdict.json загруженные гейтом объекты запоминаются пообъектно (для обработок по SHA-256 файла). Повторный импорт не создаёт мусорный PR, обновляет новое и ловит реальную правку в базе; откат состояние не записывает.'
         Run = {
