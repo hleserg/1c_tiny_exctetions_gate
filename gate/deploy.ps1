@@ -1000,6 +1000,16 @@ function Read-DeployConfig {
     if (Test-Path -LiteralPath $sitePath) {
         $site = Import-PowerShellDataFile -LiteralPath $sitePath
         foreach ($siteKey in @($site.Keys)) {
+            # ** Хлебников С.Ю. 20261203 Установленный профиль может содержать прежнюю таблицу условий. Сохраняем условия обеих сторон.
+            if ($siteKey -eq 'DeployActionTargets' -and $read[$siteKey] -is [hashtable]) {
+                foreach ($id in $site[$siteKey].Keys) {
+                    if ($read[$siteKey].ContainsKey($id)) {
+                        $read[$siteKey][$id] = @($site[$siteKey][$id]) + @($read[$siteKey][$id])
+                    } else { $read[$siteKey][$id] = $site[$siteKey][$id] }
+                }
+                continue
+            }
+            # ** Хлебников С.Ю. 20261203 конец
             $ownEmpty = $false
             if ($read.ContainsKey($siteKey)) {
                 $own = $read[$siteKey]
@@ -8175,17 +8185,22 @@ if ($null -ne $lastRun -and $null -ne $lastVerdict -and -not $Rollback) {
 # ** Хлебников С.Ю. 20261124 Чтение до подготовки, блокировок, завершения сеансов и обновления.
 if ($null -ne $actionsWithTargets -and $mode -notin @('asis','epf','rollback')) {
     $targetRules = Get-Setting $cfg 'DeployActionTargets' @{}
-    $targetIds = @($actionsWithTargets.ids | Where-Object { $targetRules.ContainsKey($_) })
+    $pins = @{}
+    $checkedPins = Get-JsonValue $actionsWithTargets 'targetRuleHashes' $null
+    if ($null -ne $checkedPins) {
+        foreach ($entry in $checkedPins.PSObject.Properties) { $pins[$entry.Name] = $entry.Value }
+    }
+    $targetIds = @($actionsWithTargets.ids | Where-Object { $targetRules.ContainsKey($_) -or $pins.ContainsKey($_) })
     if ($targetIds.Count) {
         $checkTargets = {
-            param($Line, $Register, $Rules, $Ids, $Library, $FakeScript, $FakeFile)
+            param($Line, $Register, $Rules, $Ids, $Library, $FakeScript, $FakeFile, $TargetServer, $TargetBase, $Pins)
             . $Library
             if ($FakeScript) { . $FakeScript; $connector = New-FakeComConnector $FakeFile }
             else { $connector = New-Object -ComObject V83.COMConnector }
             $connection = $null
             try {
                 $connection = $connector.Connect($Line)
-                Assert-GateActionTargets $connection $Register $Rules $Ids
+                Assert-GateActionTargets $connection $Register $Rules $Ids $TargetServer $TargetBase $Pins
             } finally {
                 foreach ($obj in @($connection, $connector)) {
                     if ($null -ne $obj -and [Runtime.InteropServices.Marshal]::IsComObject($obj)) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($obj) }
@@ -8195,7 +8210,7 @@ if ($null -ne $actionsWithTargets -and $mode -notin @('asis','epf','rollback')) 
             }
         }
         $argsForCheck = @((Get-ComConnectionLine $script:ProdBase $script:ProdUser $script:ProdPassword), [string](Get-Setting $cfg 'ActionsRegister' ''),
-            $targetRules, $targetIds, (Join-Path $Root 'post-update.ps1'), $script:FakeComScript, [string]$env:CI_FAKE_COM)
+            $targetRules, $targetIds, (Join-Path $Root 'post-update.ps1'), $script:FakeComScript, [string]$env:CI_FAKE_COM, $script:Server, $script:ProdBase, $pins)
         $precheck = Invoke-UiBackground -Script $checkTargets -Arguments $argsForCheck -Title 'Проверить условия действий в рабочей базе' -TimeoutSec $comTimeoutSec
         if (-not $precheck.Ok) {
             $problem = Get-ActionErrorSummary (Get-MaskedLine $precheck.Error)

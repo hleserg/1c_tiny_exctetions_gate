@@ -603,9 +603,10 @@ function New-ActionsKit {
             param($Name)
             $sb = New-Sandbox $Name -Config @{ ActionsRegister = 'ВыполненныеДействия'; HistoryRegister = 'ИсторияЗагрузок' }
             New-ActionsTemplate $sb
+            $targetHash = '6a' * 32
             $kit = New-ActionsKit $sb 'kit' -Cfe -Actions @{
                 '20261121-02-второе' = (New-ActionText 'Второе' "Журнал.Добавить(""второе сделано"");")
-                '20261121-01-первое' = (New-ActionText 'Первое' "Значение = 1;")
+                '20261121-01-первое' = (New-ActionText 'Первое' ("// @УсловияВыпуска " + $targetHash + "`r`nЗначение = 1;"))
             }
             $deps = '{"20261121-01-первое":[],"20261121-02-второе":["after/20261121-01-первое"]}'
             [IO.File]::WriteAllText((Join-Path $kit 'actions\dependencies.json'), $deps, $utf8)
@@ -618,6 +619,7 @@ function New-ActionsKit {
                 Check ($verdict.verifiedActions.sha256 -eq $hash) 'в вердикте указан другой исполнитель действий'
                 $proof = [IO.File]::ReadAllText((Join-Path $r.RunDir 'actions\verified.json')) | ConvertFrom-Json
                 foreach ($entry in @($proof,$verdict.verifiedActions)) {
+                    Check ($entry.targetRuleHashes.'20261121-01-первое' -ceq $targetHash) 'в доказательстве нет хеша адресатов из проверенного действия'
                     Check ($entry.dependencies.'20261121-02-второе'[0] -ceq 'after/20261121-01-первое') 'в проверенном пакете потеряна зависимость действия'
                 }
                 Check (($verdict.verifiedActions.ids -join ',') -ceq '20261121-01-первое,20261121-02-второе') 'не зафиксирован порядок действий'

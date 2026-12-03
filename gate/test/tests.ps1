@@ -2795,7 +2795,10 @@ function Original-Save-ProcessWindows {
             # ** Хлебников С.Ю. 20261124 Частичный выпуск возвращает ошибку также через обёртку журнала.
             $config['DeployActionTargets'] = @{
                 '20261117-01-Первое' = @{Catalog='Профили';NameContains='Продажи'}
-                '20261117-02-Второе' = @{Catalog='Профили';NameEquals='Кладовщик';ParentName='2026';Unique=$true}
+                '20261117-02-Второе' = @(
+                    @{Catalog='Профили';NameEquals='Кладовщик';ParentName='2026';Unique=$true}
+                    @{Catalog='Группы';LookupName='Склад';ExpectedRef='10000000-0000-0000-0000-000000000003'}
+                )
             }
             $config['PublishOperations'] = $true
             $config['RunFilesRepo'] = 'owner/ext'
@@ -2817,7 +2820,10 @@ function Original-Save-ProcessWindows {
             $com = New-ComState -ProdHash 'h2'
             $sales = @{ name='Опт ПРОДАЖИ'; parent=''; deleted=$false; folder=$false }
             $keeper = @{ name='Кладовщик'; parent='2026'; deleted=$false; folder=$false }
-            $com.bases.erp_base.actionTargets = @($sales,$keeper) # ** Хлебников С.Ю. 20261124
+            $source = @{name='Склад';parent='';deleted=$false;folder=$false;ref='10000000-0000-0000-0000-000000000003'}
+            $com.bases.erp_temp_test.doneActions = $ids
+            [IO.File]::WriteAllLines((Join-Path $runDir 'actions.txt'),@("action=$($ids[0])|already","action=$($ids[1])|already",'status=ok'),$utf8)
+            $com.bases.erp_base.actionTargets = @($sales,$keeper,$source) # ** Хлебников С.Ю. 20261124
             $failedRun = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Com $com -Answers $answers -Fake @{ actions = @(@{ fail = $ids[1] }) }
             Check-DeployCommon $failedRun
             Check ($failedRun.ExitCode -ne 0) 'частичное выполнение вернуло успех'
@@ -2849,17 +2855,107 @@ function Original-Save-ProcessWindows {
             $com.bases.erp_base.actionTargets = @($sales,$keeper,$keeper)
             $many = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Com $com -Answers @($answers[0])
             Check ($many.ExitCode -ne 0 -and ($many.Output -join ' ') -match 'вместо одного') 'неоднозначный точный отбор прошёл'
+            # Данные temp уже обработаны. До записи в рабочую обязательны обе карточки из второго условия.
+            $com.bases.erp_base.actionTargets = @($sales,$keeper)
+            Reset-FakeState $sb
+            $missingSecond = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Com $com -Answers @($answers[0])
+            Check ($missingSecond.ExitCode -ne 0 -and ($missingSecond.Output -join ' ') -match 'Склад') 'пропущена вторая зависимость после already в temp'
+            Check (@($missingSecond.Calls | Where-Object { $_.Line -match 'actions;in=|/UpdateDBCfg|/LoadCfg' }).Count -eq 0) 'после отсутствующей второй зависимости запущена запись'
+            Check ((@($missingSecond.ComLog | Select-Object -Skip @($many.ComLog).Count) -join ' ') -notmatch 'UpdateInfoBase|TerminateSession') 'до проверки менялись блокировки или сеансы'
+            $deletedSource = @{name='Склад';parent='';deleted=$true;folder=$false}
+            $com.bases.erp_base.actionTargets = @($sales,$keeper,$source,$deletedSource)
+            $collision = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Com $com -Answers @($answers[0])
+            Check ($collision.ExitCode -ne 0 -and ($collision.Output -join ' ') -match 'несколько.*Склад') 'помеченный одноимённый элемент прошёл точный поиск'
+            $replacement = $source.Clone()
+            $replacement.ref = '10000000-0000-0000-0000-000000000004'
+            $com.bases.erp_base.actionTargets = @($sales,$keeper,$replacement)
+            $wrongRef = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Com $com -Answers @($answers[0])
+            Check ($wrongRef.ExitCode -ne 0 -and ($wrongRef.Output -join ' ') -match 'другая ссылка') 'подмена UUID при прежнем имени прошла'
+            $proof['targetRuleHashes'] = @{$ids[0] = ('ab' * 32)}
+            [IO.File]::WriteAllText((Join-Path $runDir 'verdict.json'), ($verdict | ConvertTo-Json -Depth 8), $utf8)
+            $missingPolicy = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Com $com -Answers @($answers[0])
+            Check ($missingPolicy.ExitCode -ne 0 -and ($missingPolicy.Output -join ' ') -match 'отсутствует контракт адресатов') 'подготовка без закреплённой карты адресатов разрешена'
+            $proof.Remove('targetRuleHashes')
+            [IO.File]::WriteAllText((Join-Path $runDir 'verdict.json'), ($verdict | ConvertTo-Json -Depth 8), $utf8)
+            [IO.File]::WriteAllText((Join-Path $sb 'config.site.psd1'),(ConvertTo-Psd1 @{DeployActionTargets=@{
+                '20261117-01-Первое'=@{RetiredBy='20261117-01-ПервоеВ2'}
+            }}),$utf8Bom)
+            $retired = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Com $com -Answers @($answers[0])
+            Check ($retired.ExitCode -ne 0 -and ($retired.Output -join ' ') -match 'комплект с действием 20261117-01-ПервоеВ2') ("старый локальный профиль скрыл замену действия: " + (($retired.Output | Select-Object -Last 12) -join " | "))
             $com.bases.erp_base.doneActions = $ids
             $com.bases.erp_base.actionTargets = @()
             $skipped = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Com $com -Answers $answers -Fake @{ actions = @(@{ already = $ids }) }
-            Check ($skipped.ExitCode -eq 0) 'условие ранее выполненного действия помешало выпуску'
+            Check ($skipped.ExitCode -eq 0) ("условие ранее выполненного действия помешало выпуску: " + (($skipped.Output | Select-Object -Last 12) -join " | "))
             # ** Хлебников С.Ю. 20261124 конец
             [IO.File]::WriteAllBytes($epf, [byte[]]@(67))
             Reset-FakeState $sb
             $changed = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Com $com -Answers @($answers[0])
-            Check ($changed.ExitCode -ne 0 -and ($changed.Output -join ' ') -match 'отличается от проверенной') 'подмена EPF прошла до подтверждения рабочей'
+            Check ($changed.ExitCode -ne 0 -and ($changed.Output -join ' ') -match 'отличается от проверенной') ("подмена EPF прошла до подтверждения рабочей: " + (($changed.Output | Select-Object -Last 12) -join " | "))
             Check (@($changed.Calls | Where-Object { $_.Line -match 'actions;in=' }).Count -eq 0) 'запущен другой исполнитель'
 
+        }
+    },
+    @{
+        Name = 'deploy-target-absence'
+        Text = 'Выполнить только проверенные действия: целевые условия перед записью даже после already в тестовой, пропуск по собственной квитанции рабочей базы.'
+        Run = {
+            param($Name)
+            $id = '20261201-02-Замена'
+            $old = '20261201-01-Исходное'
+            $groupRef = '10000000-0000-4000-8000-000000000001'
+            $profileRef = '20000000-0000-4000-8000-000000000002'
+            $rules = @(
+                @{Expectation='NoDirectMember';Catalog='Groups';LookupName='Source';ExpectedRef=$groupRef
+                    Link=@{Field='Profile';Catalog='Profiles';LookupName='Source';ExpectedRef=$profileRef}
+                    Member=@{Table='Users';Field='User';Catalog='Users';LookupName='Person'}}
+                @{Expectation='Absent';Catalog='Groups';LookupName='New'}
+            )
+            foreach ($rule in $rules) { $rule.WhenPending=$old; $rule.TargetServer=$deployConfig.Server; $rule.TargetBase=$deployConfig.ProdBase }
+            $json = ConvertTo-Json -InputObject $rules -Depth 5 -Compress
+            $config = $deployConfig.Clone()
+            $config.ActionsRegister = 'ВыполненныеДействия'
+            $config.DeployActionTargets = @{$id=@{ContractJson=$json};$old=@{RetiredBy=$id}}
+            $sb = New-Sandbox $Name -Config $config
+            $runDir = Join-Path $sb 'runs\20261201-090000'
+            $actions = New-Item -ItemType Directory -Path (Join-Path $runDir 'actions') -Force
+            $epf = Join-Path $actions.FullName 'ДействияПослеОбновления.epf'
+            [IO.File]::WriteAllBytes($epf,[byte[]]@(65,66))
+            $proof = @{ ids=@($id);sha256=(Get-FileHash -LiteralPath $epf).Hash;commit='';branch=''
+                done=$config.ActionsRegister;history='';targetRuleHashes=@{$id=(Get-TestTargetContractHash $json)} }
+            $checked = @{ok=$true;extensions=@{'Адаптация'=@{hash='h2'};'Доработки'=@{hash='hd'}};processings=@{}}
+            $verdict = @{baseKey='erp_temp_test';verdict='GREEN';kit='';steps=@();kitDecision='';gateVersion='test'
+                checkedState=$checked;requestedActionIds=@($id);verifiedActions=$proof;kitProcessings=@()}
+            [IO.File]::WriteAllText((Join-Path $runDir 'verdict.json'),($verdict | ConvertTo-Json -Depth 8),$utf8)
+            [IO.File]::WriteAllLines((Join-Path $runDir 'actions.txt'),@("action=$id|already",'status=ok'),$utf8)
+            $choice = @{Kind='one';Header='Обновление erp_base';Item='^Выполнить только проверенные действия'}
+            $com = New-ComState -ProdHash 'h2'
+            $com.bases.erp_temp_test.doneActions = @($old,$id)
+            $target = $com.bases.erp_base
+            $target.actionTargetCatalogs = @('Groups','Profiles','Users')
+            $person = @{catalog='Users';name='Person';ref='member-id';deleted=$false;folder=$false}
+            $renamed = @{catalog='Groups';name='Renamed';ref=$groupRef;deleted=$false;folder=$false
+                links=@{Profile=$profileRef};members=@{Users=@{User=@('member-id')}}}
+            $collision = @{catalog='Groups';name='New';ref='other-group';deleted=$true;folder=$false}
+            foreach ($case in @(
+                @{Cards=@($person,$renamed);Error='прямое членство'}
+                @{Cards=@($person,$collision);Error='уже есть запись'}
+            )) {
+                $target.actionTargets = $case.Cards
+                $blocked = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Com $com -Answers @($choice)
+                Check ($blocked.ExitCode -ne 0 -and ($blocked.Output -join ' ') -match $case.Error) ("Пропущено условие целевой базы: " + ($blocked.Output | Select-Object -Last 6))
+                Check (@($blocked.Calls | Where-Object { $_.Line -match 'actions;in=|/LoadCfg|/UpdateDBCfg' }).Count -eq 0) 'началась запись после провала условия'
+                Check (($blocked.ComLog -join ' ') -notmatch 'UpdateInfoBase|TerminateSession') 'до проверки менялись блокировки или сеансы'
+            }
+            $target.actionTargets = @($person)
+            $allowed = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Com $com -Answers @($choice,$deployNameAnswer)
+            Check-DeployCommon $allowed
+            Check ($allowed.ExitCode -eq 0 -and @($allowed.Calls | Where-Object { $_.Line -match 'actions;in=' }).Count -gt 0) ("Не выполнены проверенные действия: " + ($allowed.Output | Select-Object -Last 6))
+            $target.actionTargets = @($person,$renamed,$collision)
+            $target.doneActions = @($old)
+            Reset-FakeState $sb
+            $prior = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Com $com -Answers @($choice,$deployNameAnswer)
+            Check-DeployCommon $prior
+            Check ($prior.ExitCode -eq 0) ("Пропущена квитанция предшественника в целевой базе: " + ($prior.Output | Select-Object -Last 6))
         }
     },
     @{
@@ -7065,6 +7161,7 @@ $card.use = 'Отключена'
 # песочница, запуск скрипта и проверки отсюда.
 $tests = @($tests) + @(. (Join-Path $here 'deploy-contract.tests.ps1'))
 $tests = @($tests) + @(. (Join-Path $here 'action-file-preflight.tests.ps1'))
+$tests = @($tests) + @(. (Join-Path $here 'action-target-contract.tests.ps1'))
 $tests = @($tests) + @(. (Join-Path $here 'deploy-optional-file.tests.ps1'))
 # Приёмка поставок подрядчика (раздел 5.26).
 $tests = @($tests) + @(. (Join-Path $here 'delivery.tests.ps1'))

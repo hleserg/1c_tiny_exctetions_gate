@@ -5812,7 +5812,16 @@ function Get-GateActions {
         if ($text -match '(?i)(НачатьТранзакцию|ЗафиксироватьТранзакцию|ОтменитьТранзакцию|BeginTransaction|CommitTransaction|RollbackTransaction)\s*\(') {
             $problems.Add('в файле управление транзакцией: каждое действие и так идёт в своей транзакции')
         }
+        # ** Хлебников С.Ю. 20261203 Действие закрепляет хеш своих условий для целевой базы при сборке EPF.
+        $pins = @([regex]::Matches($text, '(?m)^\s*//\s*@УсловияВыпуска\b([^\r\n]*)'))
+        $targetHash = ''
+        if ($pins.Count) {
+            $targetHash = $pins[0].Groups[1].Value.Trim()
+            if ($pins.Count -ne 1 -or $targetHash -notmatch '^[0-9a-f]{64}$') { $problems.Add('для @УсловияВыпуска нужен один SHA-256') }
+        }
+        # ** Хлебников С.Ю. 20261203 конец
         $list.Add([pscustomobject]@{
+                TargetHash = $targetHash
                 Id = $id; File = $file.FullName; Title = [string]$head['Действие']; Why = [string]$head['Зачем']
                 Author = [string]$head['Автор']; Task = [string]$head['Задача']; Body = $text; Problems = $problems.ToArray()
             })
@@ -6090,6 +6099,9 @@ function Invoke-GateActionsStep {
             $script:VerifiedActionPackage = [pscustomobject]@{ ids = $ids; sha256 = $testedHash
                 done = [string](Get-Setting $cfg 'ActionsRegister' ''); history = [string](Get-Setting $cfg 'HistoryRegister' '')
                 commit = $commit; branch = $KitBranch }
+            $pins = @{}
+            foreach ($action in $script:GateActions) { if ($action.PSObject.Properties['TargetHash'] -and $action.TargetHash) { $pins[$action.Id] = $action.TargetHash } }
+            if ($pins.Count) { $script:VerifiedActionPackage | Add-Member -NotePropertyName targetRuleHashes -NotePropertyValue $pins }
             $proofFile = Join-Path $RunDir 'actions\verified.json'
             if ($null -ne $script:GateActionDependencies) {
                 $script:VerifiedActionPackage | Add-Member -NotePropertyName dependencies -NotePropertyValue $script:GateActionDependencies
