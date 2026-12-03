@@ -1043,9 +1043,13 @@ function Write-DeployCancellation {
 }
 # ** Хлебников С.Ю. 20261124 конец
 
-if ($PSBoundParameters.ContainsKey('GitImportMenuTarget') -and
-    (-not $GitImport -or $GitUnattended -or $MyInvocation.ScriptName -ne (Join-Path $Root 'run.ps1'))) {
-    throw 'Выбор загрузки из Git передаёт только интерактивное главное меню.'
+if ($PSBoundParameters.ContainsKey('GitImportMenuTarget')) {
+    $fromMenu = $MyInvocation.ScriptName -eq (Join-Path $Root 'run.ps1')
+    # После открытия журнала операций deploy.ps1 повторно вызывает себя с теми же параметрами.
+    $fromOperation = $OperationContext -and $MyInvocation.ScriptName -eq $PSCommandPath
+    if (-not $GitImport -or $GitUnattended -or -not ($fromMenu -or $fromOperation)) {
+        throw 'Выбор загрузки из Git передаёт только интерактивное главное меню.'
+    }
 }
 if ($Resume) {
     $otherModes = @($PSBoundParameters.Keys | Where-Object { $_ -notin @('Config','Resume','UiChannel','OperationContext','ParentOperationId') -and
