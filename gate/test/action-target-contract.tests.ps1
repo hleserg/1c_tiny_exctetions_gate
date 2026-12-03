@@ -167,3 +167,105 @@ function Get-TestTargetContractHash {
         } finally { Remove-Item -LiteralPath $file -Force }
     }
 }
+@{
+    Name = 'action-target-bsp-value'
+    Text = 'Право на значение БСП подтверждается одной рассчитанной строкой для точной группы, вида и значения.'
+    Run = {
+        param($Name)
+        . (Join-Path (Split-Path -Parent $here) 'post-update.ps1')
+        . (Join-Path $here 'fakecom.ps1')
+        $file = [IO.Path]::GetTempFileName()
+        $groupRef = '10000000-0000-4000-8000-000000000001'
+        $group = @{catalog='Groups';name='Source';ref=$groupRef;deleted=$false;folder=$false}
+        $rule = @{Expectation='BspValueAllowed';Catalog='Groups';LookupName='Source';ExpectedRef=$groupRef;
+            Value=@{Enumeration='Kinds';Name='First'};TargetServer='server';TargetBase='target';WhenPending='prior'}
+        $basis = @{group=$groupRef;enumeration='Kinds';allowed=$true}
+        $exception = @{group=$groupRef;enumeration='Kinds';value='First';allowed=$true}
+        $deny = $basis.Clone()
+        $deny.allowed = $false
+        $exDeny = $exception.Clone()
+        $exDeny.allowed = $false
+        $fixture = @{actionTargets=@($group);actionTargetEnums=@{Kinds=@('First','Second');OtherKinds=@('First')};doneActions=@()}
+        $testCase = {
+            param([array]$Defaults,[array]$Exceptions,[string]$Expected,[switch]$Tamper,[switch]$Unpinned)
+            $fixture.actionTargetDefaults = $Defaults
+            $fixture.actionTargetExceptions = $Exceptions
+            [IO.File]::WriteAllText($file,(@{bases=@{target=$fixture}} | ConvertTo-Json -Depth 10))
+            $connection = New-FakeComConnection $file 'target'
+            $json = ConvertTo-Json -InputObject @($rule) -Depth 8 -Compress
+            $pins = @{current=(Get-TestTargetContractHash $json)}
+            if ($Tamper) { $json += ' ' }
+            $rules = @{current=@{ContractJson=$json};prior=@{RetiredBy='current'}}
+            if ($Unpinned) { $rules.current=$rule; $pins=@{} }
+            $problem = ''
+            try { Assert-GateActionTargets $connection 'Done' $rules @('current') 'server' 'target' $pins }
+            catch { $problem = $_.Exception.Message }
+            if ($Expected) { Check ($problem -match $Expected) ("Ожидали «{0}», получили «{1}»." -f $Expected,$problem) }
+            else { Check (-not $problem) ("Не принято подтверждённое право: " + $problem) }
+        }
+        try {
+            & $testCase @($basis) @() ''
+            & $testCase @($deny) @($exception) ''
+            & $testCase @($deny) @() 'значение запрещено'
+            & $testCase @($basis) @($exDeny) 'значение запрещено'
+            & $testCase @() @() 'отсутствует строка'
+            & $testCase @() @($exception) 'отсутствует строка'
+            & $testCase @($basis,$basis) @() 'несколько строк'
+            & $testCase @($basis) @($exception,$exDeny) 'несколько строк'
+            $wrongGroup = $basis.Clone()
+            $wrongGroup.group = '10000000-0000-4000-8000-000000000002'
+            $wrongKind = $basis.Clone()
+            $wrongKind.enumeration = 'OtherKinds'
+            & $testCase @($wrongGroup,$wrongKind) @() 'отсутствует строка'
+            $other = $exception.Clone()
+            $other.value = 'Second'
+            $otherKind = $exception.Clone()
+            $otherKind.enumeration = 'OtherKinds'
+            $otherGroup = $exception.Clone()
+            $otherGroup.group = $wrongGroup.group
+            & $testCase @($deny) @($other,$otherKind,$otherGroup) 'значение запрещено'
+            $bad = $basis.Clone()
+            $bad.allowed = 'true'
+            & $testCase @($bad) @() 'не булев'
+            & $testCase @($bad) @($exception) 'не булев'
+            $bad = $exception.Clone()
+            $bad.allowed = 1
+            & $testCase @($basis) @($bad) 'не булев'
+            $fixture.failBspValueQuery = $true
+            & $testCase @($basis) @() 'Нет доступа'
+            $fixture.failBspValueQuery = $false
+            & $testCase @($basis) @() 'SHA-256' -Tamper
+            & $testCase @($basis) @() 'SHA-256' -Unpinned
+            $fixture.doneActions = @('prior')
+            & $testCase @() @() ''
+            & $testCase @() @() 'SHA-256' -Tamper
+            $fixture.doneActions = @('current')
+            & $testCase @() @() ''
+            $fixture.doneActions = @()
+            $group.ref = $wrongGroup.group
+            & $testCase @($basis) @() 'другая ссылка'
+            $group.ref = $groupRef
+            $rule.ExpectedRef = [guid]::Empty.ToString()
+            & $testCase @($basis) @() 'UUID'
+            $rule.Remove('ExpectedRef')
+            & $testCase @($basis) @() 'UUID'
+            $rule.ExpectedRef = $groupRef
+            $rule.Value.Name = 'Unknown'
+            & $testCase @($basis) @() 'нет значения'
+            $rule.Value.Enumeration = 'Missing'
+            & $testCase @($basis) @() 'нет перечисления'
+            $rule.Value = @{Enumeration='Kinds';Name='First';Query='ВЫБРАТЬ 1'}
+            & $testCase @($basis) @() 'идентификаторы'
+            $rule.Value = @{Enumeration='Kinds';Name='First()'}
+            & $testCase @($basis) @() 'идентификаторы'
+            $rule.Value = @{Enumeration='Kinds'}
+            & $testCase @($basis) @() 'требует Enumeration'
+            $rule.Value = @{Enumeration='Kinds';Name='First'}
+            $rule.Expectation = 'Absent'
+            & $testCase @($basis) @() 'Value допускается только'
+            $rule.Expectation = 'BspValueAllowed'
+            $rule.Remove('Value')
+            & $testCase @($basis) @() 'требует Catalog'
+        } finally { Remove-Item -LiteralPath $file -Force }
+    }
+}

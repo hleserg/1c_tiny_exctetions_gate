@@ -192,6 +192,45 @@ function Assert-GateNoDirectMember {
 }
 # ** Хлебников С.Ю. 20261203 конец
 
+# ** Хлебников С.Ю. 20261203 Сверяем рассчитанное БСП право по тем же регистрам, которые читает действие.
+function Assert-GateBspValueAllowed {
+    param($Connection,$Member,$Metadata,$Rule,$Card,[string]$Id)
+    $enumName = $Rule.Value.Enumeration
+    $valueName = $Rule.Value.Name
+    $enumerations = & $Member $Metadata 'Enums'
+    $description = & $Member $enumerations 'Find' @($enumName)
+    if ($null -eq $description) { throw ("Действие {0}: в целевой базе нет перечисления {1}." -f $Id,$enumName) }
+    $values = & $Member $description 'EnumValues'
+    if ($null -eq (& $Member $values 'Find' @($valueName))) {
+        throw ("Действие {0}: в перечислении {1} нет значения {2}." -f $Id,$enumName,$valueName)
+    }
+    $managers = & $Member $Connection 'Enums'
+    $manager = & $Member $managers $enumName
+    $kind = & $Member $manager 'EmptyRef' @()
+    $value = & $Member $manager $valueName
+    if ($null -eq $kind -or $null -eq $value) { throw ("Действие {0}: не получены ссылки перечисления {1}." -f $Id,$enumName) }
+    $text = 'ВЫБРАТЬ ПЕРВЫЕ 2 Умолчания.ВсеРазрешены КАК ВсеРазрешены,
+        ЕСТЬNULL(Особые.ЗначениеРазрешено, Умолчания.ВсеРазрешены) КАК Разрешено
+        ИЗ РегистрСведений.ЗначенияГруппДоступаПоУмолчанию КАК Умолчания
+        ЛЕВОЕ СОЕДИНЕНИЕ РегистрСведений.ЗначенияГруппДоступа КАК Особые
+        ПО Особые.ГруппаДоступа = Умолчания.ГруппаДоступа И Особые.ЗначениеДоступа = &Значение
+        ГДЕ Умолчания.ГруппаДоступа = &Группа И Умолчания.ТипЗначенийДоступа = &Вид'
+    $query = & $Member $Connection 'NewObject' @('Query',$text)
+    $null = & $Member $query 'SetParameter' @('Группа',$Card)
+    $null = & $Member $query 'SetParameter' @('Вид',$kind)
+    $null = & $Member $query 'SetParameter' @('Значение',$value)
+    $result = & $Member $query 'Execute' @()
+    $rows = & $Member $result 'Select' @()
+    $reason = "Действие {0}: не подтверждено право БСП для «{1}» на {2}.{3}" -f $Id,$Rule.LookupName,$enumName,$valueName
+    if (-not (& $Member $rows 'Next' @())) { throw ("{0}: отсутствует строка расчёта." -f $reason) }
+    $byDefault = & $Member $rows 'ВсеРазрешены'
+    $allowed = & $Member $rows 'Разрешено'
+    if (& $Member $rows 'Next' @()) { throw ("{0}: найдено несколько строк расчёта." -f $reason) }
+    if ($byDefault -isnot [bool] -or $allowed -isnot [bool]) { throw ("{0}: результат расчёта не булев." -f $reason) }
+    if (-not $allowed) { throw ("{0}: значение запрещено." -f $reason) }
+}
+# ** Хлебников С.Ю. 20261203 конец
+
 function Get-GatePinnedTargets {
     param([string]$Id,[string]$Hash,[string]$Json)
     if (-not $Json) { throw ("Действие {0}: в профиле отсутствует контракт адресатов проверенного действия." -f $Id) }
@@ -206,7 +245,19 @@ function Get-GatePinnedTargets {
         if ($item -isnot [pscustomobject]) { throw ("Действие {0}: неверная структура адресата." -f $Id) }
         $rule = @{}
         foreach ($prop in $item.PSObject.Properties) {
-            if ($prop.Name -in @('Link','Member')) {
+            if ($prop.Name -ceq 'Value') {
+                if ($prop.Value -isnot [pscustomobject]) { throw ("Действие {0}: Value должен быть объектом." -f $Id) }
+                $value = @{}
+                foreach ($field in $prop.Value.PSObject.Properties) {
+                    if ($field.Name -cnotin @('Enumeration','Name') -or $field.Value -isnot [string] -or
+                        $field.Value -cnotmatch '\A[\p{L}_][\p{L}\p{Nd}_]*\z') {
+                        throw ("Действие {0}: Value требует идентификаторы Enumeration и Name." -f $Id)
+                    }
+                    $value[$field.Name] = $field.Value
+                }
+                if ($value.Count -ne 2) { throw ("Действие {0}: Value требует Enumeration и Name." -f $Id) }
+                $rule.Value = $value
+            } elseif ($prop.Name -in @('Link','Member')) {
                 if ($prop.Value -isnot [pscustomobject]) { throw ("Действие {0}: неверная структура связи {1}." -f $Id,$prop.Name) }
                 $fields = @('Catalog','LookupName','ExpectedRef','Field')
                 if ($prop.Name -eq 'Member') { $fields += 'Table' }
@@ -224,8 +275,18 @@ function Get-GatePinnedTargets {
             }
         }
         if (-not $rule['Catalog'] -or -not $rule['LookupName']) { throw ("Действие {0}: контракту нужны Catalog и LookupName." -f $Id) }
+        if ($rule.Contains('Value') -and $rule['Expectation'] -cne 'BspValueAllowed') {
+            throw ("Действие {0}: Value допускается только в BspValueAllowed." -f $Id)
+        }
         if ($rule.Contains('Expectation')) {
             switch -CaseSensitive ($rule.Expectation) {
+                'BspValueAllowed' {
+                    if (-not $rule.Contains('Value') -or $rule.Contains('Link') -or $rule.Contains('Member') -or
+                        $rule.Catalog -cnotmatch '\A[\p{L}_][\p{L}\p{Nd}_]*\z' -or [string]::IsNullOrWhiteSpace($rule.LookupName)) {
+                        throw ("Действие {0}: BspValueAllowed требует Catalog, LookupName, ExpectedRef и Value." -f $Id)
+                    }
+                    $null = Get-GateExpectedUuid $rule $Id
+                }
                 'NoDirectMember' {
                     if (-not $rule.Contains('Link') -or -not $rule.Contains('Member')) {
                         throw ("Действие {0}: NoDirectMember требует Link и Member." -f $Id)
@@ -279,7 +340,7 @@ function Assert-GateActionTargets {
         if ((-not $Rules.ContainsKey($id) -and -not $Pins.ContainsKey($id)) -or (& $completed $id)) { continue }
         $targets = @($Rules[$id] | Where-Object { $null -ne $_ })
         foreach ($localRule in $targets) {
-            if ($localRule -is [System.Collections.IDictionary] -and $localRule.Contains('Expectation')) {
+            if ($localRule -is [System.Collections.IDictionary] -and ($localRule.Contains('Expectation') -or $localRule.Contains('Value'))) {
                 throw ("Действие {0}: Expectation допускается только в закреплённом по SHA-256 ContractJson." -f $id)
             }
         }
@@ -326,6 +387,10 @@ function Assert-GateActionTargets {
                     continue
                 }
                 $card = Get-GateTargetCard $Connection $member $metadata $rule $id
+                if ($rule['Expectation'] -ceq 'BspValueAllowed') {
+                    Assert-GateBspValueAllowed $Connection $member $metadata $rule $card $id
+                    continue
+                }
                 foreach ($kind in @('Link','Member')) {
                     if ($rule.Contains($kind)) { Assert-GateTargetRelation $Connection $member $metadata $rule $card $id $kind }
                 }

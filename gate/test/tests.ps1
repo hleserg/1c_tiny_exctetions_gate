@@ -2904,11 +2904,14 @@ function Original-Save-ProcessWindows {
             $old = '20261201-01-Исходное'
             $groupRef = '10000000-0000-4000-8000-000000000001'
             $profileRef = '20000000-0000-4000-8000-000000000002'
+            $basisRef = '10000000-0000-4000-8000-000000000005'
             $rules = @(
                 @{Expectation='NoDirectMember';Catalog='Groups';LookupName='Source';ExpectedRef=$groupRef
                     Link=@{Field='Profile';Catalog='Profiles';LookupName='Source';ExpectedRef=$profileRef}
                     Member=@{Table='Users';Field='User';Catalog='Users';LookupName='Person'}}
                 @{Expectation='Absent';Catalog='Groups';LookupName='New'}
+                @{Expectation='BspValueAllowed';Catalog='Groups';LookupName='Existing';ExpectedRef=$basisRef
+                    Value=@{Enumeration='Kinds';Name='First'}}
             )
             foreach ($rule in $rules) { $rule.WhenPending=$old; $rule.TargetServer=$deployConfig.Server; $rule.TargetBase=$deployConfig.ProdBase }
             $json = ConvertTo-Json -InputObject $rules -Depth 5 -Compress
@@ -2936,17 +2939,30 @@ function Original-Save-ProcessWindows {
             $renamed = @{catalog='Groups';name='Renamed';ref=$groupRef;deleted=$false;folder=$false
                 links=@{Profile=$profileRef};members=@{Users=@{User=@('member-id')}}}
             $collision = @{catalog='Groups';name='New';ref='other-group';deleted=$true;folder=$false}
+            $basisCard = @{catalog='Groups';name='Existing';ref=$basisRef;deleted=$false;folder=$false}
+            $basis = @{group=$basisRef;enumeration='Kinds';allowed=$false}
+            $exception = @{group=$basisRef;enumeration='Kinds';value='First';allowed=$true}
+            $target.actionTargetEnums = @{Kinds=@('First')}
             foreach ($case in @(
-                @{Cards=@($person,$renamed);Error='прямое членство'}
-                @{Cards=@($person,$collision);Error='уже есть запись'}
+                @{Cards=@($renamed);Defaults=@();Error='прямое членство'}
+                @{Cards=@($collision);Defaults=@();Error='уже есть запись'}
+                @{Cards=@();Defaults=@();Error='не подтверждено право БСП.*отсутствует строка'}
+                @{Cards=@();Defaults=@($basis);Error='не подтверждено право БСП.*запрещено'}
+                @{Cards=@();Defaults=@($basis,$basis);Error='не подтверждено право БСП.*несколько строк'}
+                @{Cards=@();Defaults=@($basis);QueryError=$true;Error='Нет доступа к регистрам БСП'}
             )) {
-                $target.actionTargets = $case.Cards
+                $target.actionTargets = @($person,$basisCard) + $case.Cards
+                $target.actionTargetDefaults = $case.Defaults
+                $target.failBspValueQuery = $case.ContainsKey('QueryError')
                 $blocked = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Com $com -Answers @($choice)
                 Check ($blocked.ExitCode -ne 0 -and ($blocked.Output -join ' ') -match $case.Error) ("Пропущено условие целевой базы: " + ($blocked.Output | Select-Object -Last 6))
                 Check (@($blocked.Calls | Where-Object { $_.Line -match 'actions;in=|/LoadCfg|/UpdateDBCfg' }).Count -eq 0) 'началась запись после провала условия'
                 Check (($blocked.ComLog -join ' ') -notmatch 'UpdateInfoBase|TerminateSession') 'до проверки менялись блокировки или сеансы'
             }
-            $target.actionTargets = @($person)
+            $target.actionTargets = @($person,$basisCard)
+            $target.actionTargetDefaults = @($basis)
+            $target.failBspValueQuery = $false
+            $target.actionTargetExceptions = @($exception)
             $allowed = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Com $com -Answers @($choice,$deployNameAnswer)
             Check-DeployCommon $allowed
             Check ($allowed.ExitCode -eq 0 -and @($allowed.Calls | Where-Object { $_.Line -match 'actions;in=' }).Count -gt 0) ("Не выполнены проверенные действия: " + ($allowed.Output | Select-Object -Last 6))

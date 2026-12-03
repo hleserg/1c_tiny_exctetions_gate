@@ -101,6 +101,49 @@ function Get-FakeActionTargetRows {
     }
 }
 
+function New-FakeBspValueResult {
+    param($Query,$BaseState)
+    if ($BaseState.PSObject.Properties['failBspValueQuery'] -and $BaseState.failBspValueQuery) { throw 'Нет доступа к регистрам БСП.' }
+    $sql = $Query.Text -replace '\s+',' '
+    foreach ($clause in @('ЕСТЬNULL(Особые.ЗначениеРазрешено, Умолчания.ВсеРазрешены)',
+        'ЛЕВОЕ СОЕДИНЕНИЕ РегистрСведений.ЗначенияГруппДоступа КАК Особые',
+        'ПО Особые.ГруппаДоступа = Умолчания.ГруппаДоступа И Особые.ЗначениеДоступа = &Значение',
+        'ГДЕ Умолчания.ГруппаДоступа = &Группа И Умолчания.ТипЗначенийДоступа = &Вид')) {
+        if (-not $sql.Contains($clause)) { throw 'Неизвестный запрос расчёта прав БСП.' }
+    }
+    $group = $Query.Parameters['Группа']
+    $kind = $Query.Parameters['Вид']
+    $value = $Query.Parameters['Значение']
+    if (-not $group.Catalog -or $kind.Name -ne '' -or -not $value.Name -or $value.Enumeration -cne $kind.Enumeration) {
+        throw 'Ожидались типизированные ссылки группы, вида доступа и значения перечисления.'
+    }
+    $exceptions = @((Get-FakeComList $BaseState 'actionTargetExceptions') | Where-Object {
+        $_.group -eq $group.Id -and $_.enumeration -ceq $value.Enumeration -and $_.value -ceq $value.Name
+    })
+    $matches = @(foreach ($row in (Get-FakeComList $BaseState 'actionTargetDefaults')) {
+        if ($row.group -ne $group.Id -or $row.enumeration -cne $kind.Enumeration) { continue }
+        if (-not $exceptions.Count) { [pscustomobject]@{Default=$row.allowed;Allowed=$row.allowed}; continue }
+        foreach ($exception in $exceptions) {
+            $allowed = $exception.allowed
+            if ($null -eq $allowed) { $allowed = $row.allowed }
+            [pscustomobject]@{Default=$row.allowed;Allowed=$allowed}
+        }
+    })
+    $result = [pscustomobject]@{Items=$matches}
+    $result | Add-Member ScriptMethod Select {
+        $rows = [pscustomobject]@{Items=$this.Items;Index=-1;ВсеРазрешены=$null;Разрешено=$null}
+        $rows | Add-Member ScriptMethod Next {
+            $this.Index++
+            if ($this.Index -ge $this.Items.Count) { return $false }
+            $this.ВсеРазрешены = $this.Items[$this.Index].Default
+            $this.Разрешено = $this.Items[$this.Index].Allowed
+            return $true
+        }
+        return $rows
+    }
+    return $result
+}
+
 function New-FakeComData {
     # Двоичные данные 1С: Write(путь) пишет их в файл.
     param([byte[]]$Bytes)
@@ -272,6 +315,25 @@ function New-FakeComConnection {
         }
         $managers | Add-Member NoteProperty $name $manager
     }
+    $enumDescriptions = @{}
+    $enumManagers = [pscustomobject]@{}
+    if ($null -ne $baseState -and $baseState.PSObject.Properties['actionTargetEnums']) {
+        foreach ($entry in $baseState.actionTargetEnums.PSObject.Properties) {
+            $values = [pscustomobject]@{Names=@($entry.Value)}
+            $values | Add-Member ScriptMethod Find { param($Name) if ($this.Names -ccontains $Name) { return $Name } }
+            $enumDescriptions[$entry.Name] = [pscustomobject]@{EnumValues=$values}
+            $manager = [pscustomobject]@{Enumeration=$entry.Name}
+            $manager | Add-Member ScriptMethod EmptyRef { return [pscustomobject]@{Enumeration=$this.Enumeration;Name=''} }
+            foreach ($name in $entry.Value) {
+                $manager | Add-Member NoteProperty $name ([pscustomobject]@{Enumeration=$entry.Name;Name=$name})
+            }
+            $enumManagers | Add-Member NoteProperty $entry.Name $manager
+        }
+    }
+    $enumMeta = [pscustomobject]@{ByName=$enumDescriptions}
+    $enumMeta | Add-Member ScriptMethod Find { param($Name) return $this.ByName[$Name] }
+    $metadata | Add-Member NoteProperty Enums $enumMeta
+    $connection | Add-Member NoteProperty Enums $enumManagers
     $connection | Add-Member NoteProperty Catalogs $managers
     $metadata | Add-Member -NotePropertyName Catalogs -NotePropertyValue $catalogs
     # ** Хлебников С.Ю. 20261124 конец
@@ -323,6 +385,9 @@ function New-FakeComConnection {
             }
             # ** Хлебников С.Ю. 20261124 Только читающие запросы проверки данных перед выпуском.
             $baseState = Get-FakeComBase $state $this.Base
+            if ($this.Text -match 'ИЗ РегистрСведений\.ЗначенияГруппДоступаПоУмолчанию КАК Умолчания') {
+                return (New-FakeBspValueResult $this $baseState)
+            }
             if ($this.Text -match 'Выполненные\.Действие = &Действие') {
                 $done = Get-FakeComList $baseState 'doneActions'
                 $result = [pscustomobject]@{ Empty = $done -cnotcontains $this.Parameters['Действие'] }
