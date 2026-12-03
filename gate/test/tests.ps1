@@ -5289,14 +5289,15 @@ function Original-Save-ProcessWindows {
             $direct = @'
 param([string]$UiChannel)
 & (Join-Path $PSScriptRoot 'deploy.ps1') -GitImport -GitImportMenuTarget @{Server='fake';Base='erp_temp_test';Repo='owner/ext';Branch='other'} -UiChannel $UiChannel
+exit $LASTEXITCODE
 '@
             [IO.File]::WriteAllText((Join-Path $sb 'direct.ps1'), $direct, $utf8Bom)
             $outside = Invoke-Script -Sandbox $sb -Script 'direct.ps1' -Com $com
-            Check ($outside.ExitCode -ne 0 -and ($outside.Output -join ' ') + $outside.Stderr -match 'только интерактивное главное меню') 'сторонний вызывающий скрипт смог передать подтверждение меню'
+            Check ($outside.ExitCode -ne 0 -and (($outside.Output -join ' ') + $outside.Stderr) -match 'только интерактивное главное меню') 'сторонний вызывающий скрипт смог передать подтверждение меню'
             Check ($outside.Calls.Count -eq 0 -and -not $outside.RunDir -and $outside.Questions.Count -eq 0) 'переданный напрямую выбор дошёл до базы или вопроса'
 
             $child = Invoke-Script -Sandbox $sb -Arguments '-ActionsDir inbox -GitMenuServer fake -GitMenuBase другая' -Com $com
-            Check ($child.ExitCode -ne 0 -and ($child.Output -join ' ') + $child.Stderr -match 'Назначение прогона не совпадает') 'дочерний прогон принял профиль другой базы'
+            Check ($child.ExitCode -ne 0 -and (($child.Output -join ' ') + $child.Stderr) -match 'Назначение прогона не совпадает') 'дочерний прогон принял профиль другой базы'
             Check ($child.Calls.Count -eq 0 -and $child.ComLog.Count -eq 0 -and -not $child.RunDir) 'дочерний прогон обратился к 1С до сверки базы'
         }
     },
