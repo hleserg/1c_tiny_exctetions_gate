@@ -8,6 +8,17 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
+func TestRunProgressDoesNotConsumeFollowingBudgetOnOverrun(t *testing.T) {
+	m := testModel(115, 32)
+	m.running = true
+	m.started = time.Now().Add(-1587 * time.Second)
+	m = deployEvent(t, m, `{"kind":"progress","title":"Самопроверка","elapsed":1587,"expected":193,"remaining":0,"remainingUnknown":0}`)
+	checkDeployText(t, m.timeText(), "шагов без оценки: 1")
+	m = deployEvent(t, m, `{"kind":"progress","title":"Самопроверка","elapsed":190,"expected":193,"remaining":123,"remainingUnknown":0}`)
+	m.eta.at = time.Now().Add(-100 * time.Second)
+	checkDeployText(t, m.timeText(), "около 2 мин по известным шагам", "Без оценки ещё 1")
+}
+
 // Сколько прошло с начала и сколько осталось: строка под заголовком «Шаги прогона».
 func TestTimeTextElapsedAndRemaining(t *testing.T) {
 	m := newModel("", "", nil)

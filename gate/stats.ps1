@@ -259,10 +259,11 @@ function Get-StatPlan {
 
 function Add-StatFact {
     # Факт шага в журнал. Status: OK, FAIL, TIMEOUT. Size - если известен только после шага (самопроверка).
-    param([string]$Title, [double]$Seconds, [string]$Status = 'OK', [double]$Size = 0)
+    param([string]$Title, [double]$Seconds, [string]$Status = 'OK', [double]$Size = 0, [switch]$PipelineStage)
     if ([string]::IsNullOrEmpty($Title) -or [string]::IsNullOrEmpty($script:StatFile)) { return }
     try {
         $kind = Get-StatKind $Title
+        if ($PipelineStage) { $kind = @{Kind='deploy-stage';Ext=''} }
         if ($Size -le 0 -and $kind.Ext -and $script:StatSizes.ContainsKey($kind.Ext)) { $Size = [double]$script:StatSizes[$kind.Ext] }
         $plan = 0.0
         if ($script:StatPlans.ContainsKey($Title)) { $plan = [double]$script:StatPlans[$Title] }
@@ -277,7 +278,7 @@ function Add-StatFact {
             [System.IO.File]::WriteAllText($script:StatFile, $header + "`r`n", (New-Object System.Text.UTF8Encoding($true)))
         }
         [System.IO.File]::AppendAllText($script:StatFile, $line + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
-        $script:StatThisRun.Add([pscustomobject]@{ Title = $Title; Plan = $plan; Fact = $Seconds; Status = $Status })
+        if (-not $PipelineStage) { $script:StatThisRun.Add([pscustomobject]@{ Title = $Title; Plan = $plan; Fact = $Seconds; Status = $Status }) }
         $script:StatRows = $null
     }
     catch { }

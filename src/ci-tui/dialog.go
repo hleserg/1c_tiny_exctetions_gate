@@ -37,7 +37,9 @@ type dialog struct {
 	finished bool
 	result   answer
 
-	copyNotice string
+	copyNotice  string
+	deployInput bool // ввод подтверждения оставляет на экране план и журнал выкладки
+	planNote    string
 	// Где пункты и кнопки по последней отрисовке (для мыши): строки и столбцы внутри окна.
 	hits     []hitArea
 	dockHits []hitArea
@@ -225,6 +227,9 @@ func (d *dialog) sessionList() bool {
 
 func (d *dialog) resize(width, height int) {
 	d.width = width
+	if d.planNote != "" {
+		height -= len(wrapWords(d.planNote, d.innerWidth()))
+	}
 	d.height = height
 	if d.ev.Kind == "view" {
 		d.view.Width = max(20, width-8)
@@ -606,6 +611,9 @@ func (d *dialog) View() string {
 	}
 	b.WriteString(styleDialogTitle.Width(inner).Render(header))
 	b.WriteString("\n")
+	if d.planNote != "" {
+		b.WriteString(wrapBlock(d.planNote, inner, styleDim) + "\n")
+	}
 	if d.sessionList() {
 		b.WriteString(d.view.View() + "\n")
 		if d.view.TotalLineCount() > d.view.Height {
@@ -717,14 +725,7 @@ func (d *dialog) View() string {
 		b.WriteString(lipgloss.JoinHorizontal(lipgloss.Top, yb, "  ", nb))
 		b.WriteString("\n\n" + styleHelp.Render("←→ выбор · enter ок · y/n · esc отмена"))
 	case "text":
-		b.WriteString(d.input.View())
-		if d.notice != "" {
-			b.WriteString("\n\n" + wrapBlock(d.notice, inner, styleAccent))
-		}
-		if d.warning != "" {
-			b.WriteString("\n\n" + wrapBlock(d.warning, inner, styleWarn))
-		}
-		b.WriteString("\n\n" + wrapBlock("enter ок · ctrl+v или правая кнопка мыши - вставить · esc отмена", inner, styleHelp))
+		b.WriteString(d.viewTextInput(inner))
 	case "view":
 		b.WriteString(d.view.View())
 		if d.local == "test-log" {
@@ -822,7 +823,24 @@ func (d *dialog) dangerMouseHint(width int) string {
 // docked - вопрос да/нет рисуется полосой внизу экрана, а не окном поверх: чтобы решить «оставить или
 // откатить», надо видеть итог прогона. Журнал при этом листается (↑↓ PgUp PgDn).
 func (d *dialog) docked() bool {
-	return d.ev.Kind == "confirm" || (d.ev.Kind == "one" && d.ev.Style == "dock")
+	return d.deployInput || d.ev.Kind == "confirm" || (d.ev.Kind == "one" && d.ev.Style == "dock")
+}
+
+func (d *dialog) viewTextInput(inner int) string {
+	lines := []string{d.input.View()}
+	if d.notice != "" {
+		lines = append(lines, wrapBlock(d.notice, inner, styleAccent))
+	}
+	if d.warning != "" {
+		lines = append(lines, wrapBlock(d.warning, inner, styleWarn))
+	}
+	help := "enter ок · ctrl+v или правая кнопка мыши - вставить · esc отмена"
+	sep := "\n\n"
+	if d.deployInput {
+		help += " · PgUp/PgDn журнал"
+		sep = "\n"
+	}
+	return strings.Join(append(lines, wrapBlock(help, inner, styleHelp)), sep)
 }
 
 // ViewDocked - полоса вопроса во всю ширину экрана.
@@ -838,6 +856,13 @@ func (d *dialog) ViewDocked(width int) string {
 	if d.ev.Poll {
 		b.WriteString(styleDim.Width(inner).Render("Вопрос снимется сам, когда условие выполнится."))
 		b.WriteString("\n")
+	}
+	if d.deployInput {
+		b.WriteString(d.viewTextInput(inner))
+		if d.copyNotice != "" {
+			b.WriteString("\n" + wrapBlock(d.copyNotice, inner, styleAccent))
+		}
+		return styleDocked.Width(width - 2).Render(b.String())
 	}
 	var buttons []string
 	var help string

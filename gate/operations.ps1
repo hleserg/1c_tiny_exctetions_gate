@@ -81,14 +81,106 @@ function Test-OperationLegacyRoute {
     return [IO.File]::ReadAllText($marker) -ceq $Route
 }
 
+function ConvertTo-OperationFieldMap {
+    # На входе отправителя JSON даёт PSCustomObject, на входе писателя — таблицу.
+    param($Value)
+    if ($Value -is [Collections.IDictionary]) { return $Value }
+    if ($Value -is [pscustomobject]) {
+        $fields = @{}
+        foreach ($property in $Value.PSObject.Properties) { $fields[$property.Name] = $property.Value }
+        return $fields
+    }
+}
+
+function ConvertTo-OperationPipeline {
+    param($Value, $Secrets)
+    $fields = ConvertTo-OperationFieldMap $Value
+    if ($null -eq $fields -or $fields['phase'] -isnot [string] -or $fields['phase'] -cnotin @('discovery','execution','finished') -or
+        $fields['confidence'] -isnot [string] -or $fields['confidence'] -cnotin @('unknown','low','medium','high') -or
+        $fields['waitKind'] -isnot [string] -or $fields['waitKind'] -cnotin @('','operator','sessions') -or $fields['nodes'] -isnot [Collections.IList]) { return }
+
+    $plan = [ordered]@{phase=$fields['phase']; confidence=$fields['confidence']; waitKind=$fields['waitKind']}
+    foreach ($key in 'done','total','elapsedSeconds','etaSeconds','etaUnknown','operatorWaitSeconds','sessionWaitSeconds','workSeconds','downtimeSeconds') {
+        if ($key -in @('workSeconds','downtimeSeconds') -and -not $fields.Contains($key)) { continue }
+        if ([string]$fields[$key] -cnotmatch '^[0-9]{1,15}$') { return }
+        $plan[$key] = [long][string]$fields[$key]
+    }
+    if ($fields.Contains('downtimeActive')) {
+        if ($fields['downtimeActive'] -isnot [bool]) { return }
+        $plan.downtimeActive = $fields['downtimeActive']
+    }
+    if ($plan.total -ne $fields['nodes'].Count -or $plan.done -gt $plan.total -or $plan.etaUnknown -gt $plan.total) { return }
+
+    # Заголовки локального окна могут содержать имена файлов, баз, пользователей.
+    # В удалённом журнале используем собственные подписи и только служебные идентификаторы.
+    $labels = @{
+        profile='Настройки и окружение'; target='Проверка цели и предыдущих обновлений'; verdict='Проверенный прогон гейта'
+        'release-history'='История выпусков'; 'compare-extensions'='Сверка расширений'; 'compare-processings'='Сверка обработок'
+        'export-processings-temp'='Выгрузка обработок тестовой базы'; 'export-processings-prod'='Выгрузка обработок рабочей базы'
+        selection='Выбор состава выпуска'; preflight='Проверка состава и окна обновления'; sessions='Подготовка базы и проверка сеансов'
+        'undo-prepared'='Отмена подготовки'; 'confirm-base'='Подтверждение базы'; 'seal-prepared'='Фиксация комплекта'
+        'confirm-cancel'='Подтверждение отмены подготовки'; 'prepared-copies'='Резервные копии из подготовки'
+        journal='Журнал выпуска'; recovery='Восстановление после ошибки'; 'recover-preparation'='Восстановление подготовки'
+        'verify-before-write'='Сверка перед записью'; 'verify-actions'='Сверка выполненных действий'
+        actions='Действия после обновления'; article='Статья в базу знаний'; 'release-record'='Итог выпуска'
+        'apply-check'='Проверка применимости'; selfcheck='Самопроверка'; unlock='Снятие блокировки'
+        'plain-login'='Проверка входа'; report='Отчёт об изменениях'; mirror='Сохранение состояния расширений'
+        load='Загрузка расширения'; apply='Обновление конфигурации базы'; backup='Резервная копия'
+        take='Получение расширения'; 'dump-prod'='Выгрузка из целевой базы'; 'dump-temp'='Выгрузка из тестовой базы'
+        processing='Запись обработки'; canary='Канареечный вход'
+    }
+    $nodes = New-Object 'System.Collections.Generic.List[object]'
+    $seen = @{}
+    foreach ($item in $fields['nodes']) {
+        $node = ConvertTo-OperationFieldMap $item
+        if ($null -eq $node -or $node['id'] -isnot [string] -or $node['id'] -cnotmatch '^[a-z][a-z0-9_-]{0,95}$' -or
+            $node['status'] -isnot [string] -or $node['status'] -cnotin @('pending','active','done','failed','skipped','notrun') -or
+            [string]$node['elapsedSeconds'] -cnotmatch '^[0-9]{1,15}$') { return }
+        $id = $node['id']
+        if ($seen.ContainsKey($id)) { return }
+        $seen[$id] = $true
+        $key = $id
+        if ($id -cmatch '^(load|apply|backup|take|dump-prod|dump-temp|processing|canary)-[a-f0-9]{20}(?:-[1-9][0-9]*)?$') { $key = $Matches[1] }
+        elseif ($id -ceq 'canary-admin') { $key = 'canary' }
+        $title = $labels[$key]
+        foreach ($secret in $Secrets) {
+            if (Test-GateReportSecretValue $id $secret) { $title = $null; break }
+        }
+        if (-not $title) {
+            $id = 'stage-' + ($nodes.Count + 1)
+            $title = 'Этап ' + ($nodes.Count + 1)
+        }
+        $public = [ordered]@{id=$id; title=$title; status=$node['status']; elapsedSeconds=[long][string]$node['elapsedSeconds']}
+        if ($null -ne $node['expectedSeconds']) {
+            if ([string]$node['expectedSeconds'] -cnotmatch '^[0-9]{1,15}$') { return }
+            $public.expectedSeconds = [long][string]$node['expectedSeconds']
+        }
+        if ($node.Contains('overdue')) {
+            if ($node['overdue'] -isnot [bool]) { return }
+            $public.overdue = $node['overdue']
+        }
+        $nodes.Add($public)
+    }
+    $plan.nodes = $nodes.ToArray()
+    return $plan
+}
+
 function Get-OperationPublicFields {
     # Тексты интерфейса передаются как безопасные метки в точке выбора. Свободные
     # ответы, диагностические сообщения, имена пользователей, баз и серверов не копируем.
-    param([hashtable]$Fields, $Secrets)
+    param([hashtable]$Fields, $Secrets, [string]$Event)
+    if ($Event -ceq 'warn' -and $Fields['stage'] -ceq 'DeployEstimateOverrun') {
+        # В этом событии передаётся только время. Имена объектов и результат операции сюда не входят.
+        $Fields = @{stage='DeployEstimateOverrun'; level='WARN'; pipeline=$Fields['pipeline']}
+    }
     $safe = @{}
     foreach ($key in $Fields.Keys) {
         $value = $Fields[$key]
         switch -Regex ($key) {
+            '^pipeline$' {
+                $plan = ConvertTo-OperationPipeline $value $Secrets
+                if ($null -ne $plan) { $safe.pipeline = $plan }
+            }
             '^(step|total|done|unitsTotal|seconds|elapsedSeconds|stepEtaSeconds|etaSeconds|etaUnknown|exitCode)$' {
                 if ($null -ne $value -and "$value" -match '^-?\d{1,15}$') { $safe[$key] = [long]$value }
             }
@@ -134,7 +226,7 @@ function Write-OperationEvent {
         $data = [ordered]@{ schemaVersion = 1; operationId = $id; seq = $Operation.Next; operation = $Operation.Name; event = $Event; time = [DateTimeOffset]::UtcNow.ToString('o') }
         $secrets = @()
         if ($Operation.PSObject.Properties['Secrets']) { $secrets = $Operation.Secrets }
-        $safe = Get-OperationPublicFields $Fields $secrets
+        $safe = Get-OperationPublicFields $Fields $secrets $Event
         foreach ($key in $safe.Keys) { $data[$key] = $safe[$key] }
         if ($Event -in @('warn','fail','crash')) { $data.level = $Event.ToUpperInvariant() }
         $leaf = '{0:D5}-{1}.json' -f $Operation.Next, $Event
@@ -252,7 +344,7 @@ function Get-OperationHistory {
 }
 
 function Get-OperationSnapshot {
-    param($Directory)
+    param($Directory, $Secrets = @())
     $checkpoint = Join-Path $Directory.FullName 'status.checkpoint'
     if ([IO.File]::Exists($checkpoint)) {
         try {
@@ -266,6 +358,10 @@ function Get-OperationSnapshot {
             if ($saved.operationId -eq $Directory.Name -and [long]$saved.lastSeq -ge 0) {
                 $state = @{}
                 foreach ($p in $saved.PSObject.Properties) { $state[$p.Name] = $p.Value }
+                if ($state.ContainsKey('pipeline')) {
+                    $state.pipeline = ConvertTo-OperationPipeline $state.pipeline $Secrets
+                    if ($null -eq $state.pipeline) { throw 'Повреждён план выпуска в снимке.' }
+                }
                 return $state
             }
         } catch { } # Курсор восстанавливается из неизменяемых .sent.
@@ -281,6 +377,7 @@ function Update-OperationSnapshot {
     $State.operation = $Record.operation
     $State.lastEvent = $Record.event
     $State.lastEventAt = $Record.time
+    if ($Record.Contains('pipeline')) { $State.pipeline = $Record.pipeline }
     if ($Record.event -eq 'start') { $State.startedAt = $Record.time }
     if ($Record['status'] -eq 'planned') {
         foreach ($key in 'step','total','done','unitsTotal','title','stepEtaSeconds','etaSeconds','etaUnknown') { $State.Remove($key) }
@@ -310,6 +407,19 @@ function Update-OperationSnapshot {
         $State.lastClosedWait = @{ waitId=$Record['waitId']; answer=$Record['answer']; selected=$Record['selected']; labels=$labels; time=$Record.time }
         $State.wait = $null
     }
+    if ($Record.event -in @('crash','finish') -and $State['pipeline']) {
+        # При гибели процесса сам исполнитель не успевает записать заключительный замер.
+        # Сохраняем подтверждённые статусы и время последнего события.
+        $plan = $State.pipeline
+        foreach ($node in $plan.nodes) {
+            if ($node.status -in @('pending','active')) { $node.status = 'notrun' }
+        }
+        $plan.phase = 'finished'
+        $plan.waitKind = ''
+        $plan.etaSeconds = 0
+        $plan.etaUnknown = 0
+        $plan.confidence = 'unknown'
+    }
     if ($Record.event -eq 'crash' -and $State.wait) {
         $State.lastClosedWait = @{ waitId=$State.wait.waitId; answer='interrupted'; labels=@(); time=$Record.time }
         $State.wait = $null
@@ -331,8 +441,49 @@ function Update-OperationSnapshot {
         $State.wait = $null
         if ($Record.Contains('exitCode')) { $State.exitCode = $Record.exitCode }
     }
-    $label = @($Record.time, $Record.event, $Record['status'], $Record['title'], $Record['message'], $Record['question'], $Record['answer'] | Where-Object { $_ }) -join '  '
+    $details = @($Record['status'], $Record['title'], $Record['message'], $Record['question'], $Record['answer'] | Where-Object { $_ })
+    if ($Record.event -ceq 'warn' -and $Record['stage'] -ceq 'DeployEstimateOverrun') {
+        $details += 'Время этапа значительно превысило оценку по истории.'
+    }
+    # Частые замеры плана отражены в таблице. В хвосте оставляем сообщения и результаты.
+    if ($Record.event -eq 'step' -and $Record.Contains('pipeline') -and -not $details.Count) { return }
+    $label = (@($Record.time, $Record.event) + $details) -join '  '
     $State.tail = @( (@($State.tail) + $label) | Select-Object -Last 20 )
+}
+
+function Format-OperationPipeline {
+    param($Plan, [bool]$Terminal)
+    $phases = @{discovery='уточнение состава'; execution='выполнение'; finished='завершён'}
+    $statuses = @{pending='в очереди'; active='выполняется'; done='выполнен'; failed='ошибка'; skipped='пропущен'; notrun='не выполнялся'}
+    $levels = @{unknown='не определена'; low='низкая'; medium='средняя'; high='высокая'}
+    ''
+    "План выпуска — $($phases[$Plan.phase]). Пройдено $($Plan.done) из $($Plan.total)."
+    if (-not $Terminal -and $Plan.phase -ne 'finished') {
+        if ($Plan.phase -eq 'discovery') { 'До выбора состава оцениваются только показанные подготовительные этапы.' }
+        if ($Plan.waitKind -eq 'operator') { 'Ожидается ответ оператора.' }
+        if ($Plan.waitKind -eq 'sessions') { 'Ожидается завершение сеансов.' }
+        if ($Plan.etaUnknown -gt 0) {
+            if ($Plan.etaSeconds -gt 0) { "Осталось $($Plan.etaSeconds) с по известным этапам. Этапов без оценки — $($Plan.etaUnknown)." }
+            else { "Время до завершения пока неизвестно. Этапов без оценки — $($Plan.etaUnknown)." }
+        } else { "Осталось работы по оценке — $($Plan.etaSeconds) с." }
+        "Достоверность оценки — $($levels[$Plan.confidence])."
+    }
+    "Время плана — $($Plan.elapsedSeconds) с. Ожидание оператора — $($Plan.operatorWaitSeconds) с, сеансов — $($Plan.sessionWaitSeconds) с."
+    if ($Plan.Contains('workSeconds')) { "Время работы — $($Plan.workSeconds) с." }
+    if ($Plan.Contains('downtimeSeconds')) { "Простой базы — $($Plan.downtimeSeconds) с. Он может совпадать с работой и ожиданием." }
+    if ($Plan['downtimeActive']) {
+        if ($Terminal -or $Plan.phase -eq 'finished') { 'На последнем замере простой продолжался.' }
+        else { 'Простой продолжается.' }
+    }
+    ''
+    $position = 0
+    foreach ($node in $Plan.nodes) {
+        $position++
+        $timing = "$($node.elapsedSeconds) с"
+        if ($node.Contains('expectedSeconds')) { $timing += " при оценке $($node.expectedSeconds) с" }
+        if ($node['overdue']) { $timing += ', значительно дольше оценки по истории' }
+        "$position. $($node.title) — $($statuses[$node.status]), $timing"
+    }
 }
 
 function Format-OperationSnapshot {
@@ -345,7 +496,7 @@ function Format-OperationSnapshot {
         "Последняя проверка процесса: $($State.heartbeatAt) (прошло $($State.elapsedSeconds) с)"
         if ($State['title'] -or $State.Contains('step')) { "Шаг $($State['step'])/$($State['total']): $($State['title'])" }
         if ($State.Contains('done')) { "Внутри шага: $($State.done)/$($State['unitsTotal'])" }
-        if ($State.Contains('etaSeconds')) { "Оценка до конца операции: $($State.etaSeconds) с (этапов без оценки: $($State['etaUnknown']))" }
+        if ($State.Contains('etaSeconds') -and -not $State['pipeline']) { "Оценка до конца операции: $($State.etaSeconds) с (этапов без оценки: $($State['etaUnknown']))" }
         if ($State.Contains('stepEtaSeconds')) { "Оценка до конца шага: $($State.stepEtaSeconds) с" }
         if ($State.wait) {
             "Вопрос: $($State.wait.question)"
@@ -361,6 +512,7 @@ function Format-OperationSnapshot {
         if ($State.Contains('outcome')) { "Итог: $($State.outcome)" }
         foreach ($artifact in @($State['pendingArtifacts'])) { if ($artifact) { "Ожидается публикация: $artifact" } }
         foreach ($artifact in @($State['artifacts'])) { if ($artifact) { "Артефакт: [$artifact](../../$artifact)" } }
+        if ($State['pipeline']) { Format-OperationPipeline $State.pipeline ($State.lastEvent -eq 'finish') }
         ''
         $State.tail
     )
@@ -389,9 +541,9 @@ function Get-OperationWireRecord {
     $prefix, $kind = ($File.Name -replace '\.json(?:\.sent)?$','') -split '-',2
     $record = [ordered]@{schemaVersion=1; operationId=$Directory.Name; seq=[long]$prefix; operation=$name; event=$kind; time=$time.ToString('o')}
     if (-not $fields['schemaVersion']) {
-        foreach ($key in 'title','question','options','message','steps') { $fields.Remove($key) }
+        foreach ($key in 'title','question','options','message','steps','pipeline') { $fields.Remove($key) }
     }
-    $safe = Get-OperationPublicFields $fields $Secrets
+    $safe = Get-OperationPublicFields $fields $Secrets $kind
     foreach ($key in $safe.Keys) { $record[$key] = $safe[$key] }
     if ($Directory.Name.StartsWith('history-')) {
         # В выпусках прежних версий поля были шире: восстанавливаем только типизированные результаты.
@@ -495,7 +647,7 @@ function Read-OperationQueue {
             $state = $null
             $alive = $false
             if (-not $history) {
-                $state = Get-OperationSnapshot $dir
+                $state = Get-OperationSnapshot $dir $Secrets
                 $finished = @(Get-ChildItem -LiteralPath $dir.FullName -Filter '*-finish.json*').Count -gt 0
                 if ($state.lastSeq -eq -1) {
                     # Состояния прежних выпусков восстанавливаются из уже доставленных событий только при продолжении/обрыве.

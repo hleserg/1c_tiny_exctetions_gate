@@ -150,6 +150,7 @@ $script:ProdOpenedAt = $null
 # Блокировка начала сеансов стояла до запуска (код тот же) и оставлена: после обновления база закрыта не нами.
 $script:SessionLockKept = $false
 $script:DeployReport = $null
+$script:ShowDeployStages = $false
 $script:DeployReportDeferred = $false
 $script:DeployReportOutcome = ''
 $script:DeployBranchOutcome = 'completed'
@@ -194,6 +195,7 @@ trap {
         Add-GateOperationLine -Context $script:DeployReport -Text $deployError
         Complete-DeployReport $errorOutcome
     }
+    if ($script:ShowDeployStages) { Close-DeployPipeline -Outcome $errorOutcome }
     exit 1
 }
 
@@ -249,6 +251,7 @@ function Set-DeployReportResult {
         elseif ($Outcome -in @('partial','blocked','conflict','pending','moved','rolled-back')) { $script:GateOperation.FinalStatus = 'warning' }
         elseif ($Outcome -in @('failed','nostart','noverdict')) { $script:GateOperation.FinalStatus = 'failed' }
     }
+    if ($script:ShowDeployStages -and -not $script:DeployReportDeferred) { Close-DeployPipeline -Outcome $Outcome }
     if ($null -eq $script:DeployReport) { return }
     if ($Text) { Add-GateOperationLine -Context $script:DeployReport -Text $Text }
     if (-not $script:DeployReportDeferred) { Complete-DeployReport $Outcome }
@@ -685,22 +688,26 @@ function Stop-ProdSessionsForDeploy {
 
 function Wait-DeploySessions {
     param($Link, [string]$BaseName, $Target, [int]$TimeoutSec = 60)
-    $clock = [Diagnostics.Stopwatch]::StartNew()
-    $nextReport = 0
-    do {
-        Test-UiStop
-        $sessions = @(Get-BaseSessions $Link $BaseName -Target $Target)
-        $errors = @($sessions | Where-Object IsError)
-        if ($errors.Count) { throw ("Не удалось прочитать сеансы {0}: {1}" -f $BaseName, ($errors.Text -join '; ')) }
-        if (-not $sessions.Count) { Write-Line ("  В {0} сеансов не осталось" -f $BaseName) 'Green'; return }
-        if ($clock.Elapsed.TotalSeconds -ge $nextReport) {
-            Write-Line ("  Жду завершения сеансов {0}, осталось {1}" -f $BaseName, $sessions.Count) 'Yellow'
-            $nextReport += 10
-        }
-        if ($clock.Elapsed.TotalSeconds -ge $TimeoutSec) { break }
-        Start-Sleep -Milliseconds 500
-    } while ($true)
-    throw ("В {0} остались сеансы через {1} с: {2}" -f $BaseName, $TimeoutSec, ($sessions.Text -join '; '))
+    $waiting = $false
+    try {
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $nextReport = 0
+        do {
+            Test-UiStop
+            $sessions = @(Get-BaseSessions $Link $BaseName -Target $Target)
+            $errors = @($sessions | Where-Object IsError)
+            if ($errors.Count) { throw ("Не удалось прочитать сеансы {0}: {1}" -f $BaseName, ($errors.Text -join '; ')) }
+            if (-not $sessions.Count) { Write-Line ("  В {0} сеансов не осталось" -f $BaseName) 'Green'; return }
+            if (-not $waiting) { $waiting = $true; Set-DeployPipelineWait -Kind sessions -Active $true }
+            if ($clock.Elapsed.TotalSeconds -ge $nextReport) {
+                Write-Line ("  Жду завершения сеансов {0}, осталось {1}" -f $BaseName, $sessions.Count) 'Yellow'
+                $nextReport += 10
+            }
+            if ($clock.Elapsed.TotalSeconds -ge $TimeoutSec) { break }
+            Start-Sleep -Milliseconds 500
+        } while ($true)
+        throw ("В {0} остались сеансы через {1} с: {2}" -f $BaseName, $TimeoutSec, ($sessions.Text -join '; '))
+    } finally { if ($waiting) { Set-DeployPipelineWait -Kind sessions -Active $false } }
 }
 # ** Хлебников С.Ю. 20261124 конец
 
@@ -733,21 +740,24 @@ function Wait-ProdWarnLock {
     Write-UiSection 'Закрытие рабочей базы:' 'warn'
     $header = "Пользователи {0} предупреждены: в {1} база закрывается, в {2} оставшиеся сеансы deploy завершит сам; все выйдут раньше - продолжит сразу. Или:" -f `
         $script:ProdBase, $lockAt.ToString('HH:mm'), $script:WarnDeadline.ToString('HH:mm:ss')
-    $answer = Read-UiChoice -Header $header -Dock -Keys @('1', '2') -CancelKey '2' -Labels @(
-        'Не ждать: закрыть базу и завершить сеансы сейчас',
-        'Отмена: в рабочую ничего не загружать, блокировки снять') -Poll {
-        $list = @(Get-BaseSessions $script:WarnLink $script:ProdBase)
-        $late = ((Get-Date) -ge $script:WarnDeadline)
-        if (@($list | Where-Object { $_.IsError }).Count -gt 0) { if ($late) { return 'time' }; return '' }
-        $users = @($list | Where-Object { -not $_.IsDesigner })
-        if ($users.Count -eq 0) { return 'empty' }
-        if ($late) { return 'time' }
-        $minutesLeft = [int][Math]::Ceiling(($script:WarnLockStart - (Get-Date)).TotalMinutes)
-        $shown = "база закрыта, сеансов осталось: {0}" -f $users.Count
-        if ($minutesLeft -gt 0) { $shown = "до закрытия {0} мин, сеансов: {1}" -f $minutesLeft, $users.Count }
-        if ($shown -ne $script:WarnShown) { $script:WarnShown = $shown; Write-Host ('  ' + $shown) -ForegroundColor DarkGray }
-        return ''
-    }
+    Set-DeployPipelineWait -Kind sessions -Active $true
+    try {
+        $answer = Read-UiChoice -Header $header -Dock -Keys @('1', '2') -CancelKey '2' -Labels @(
+            'Не ждать: закрыть базу и завершить сеансы сейчас',
+            'Отмена: в рабочую ничего не загружать, блокировки снять') -Poll {
+            $list = @(Get-BaseSessions $script:WarnLink $script:ProdBase)
+            $late = ((Get-Date) -ge $script:WarnDeadline)
+            if (@($list | Where-Object { $_.IsError }).Count -gt 0) { if ($late) { return 'time' }; return '' }
+            $users = @($list | Where-Object { -not $_.IsDesigner })
+            if ($users.Count -eq 0) { return 'empty' }
+            if ($late) { return 'time' }
+            $minutesLeft = [int][Math]::Ceiling(($script:WarnLockStart - (Get-Date)).TotalMinutes)
+            $shown = "база закрыта, сеансов осталось: {0}" -f $users.Count
+            if ($minutesLeft -gt 0) { $shown = "до закрытия {0} мин, сеансов: {1}" -f $minutesLeft, $users.Count }
+            if ($shown -ne $script:WarnShown) { $script:WarnShown = $shown; Write-Host ('  ' + $shown) -ForegroundColor DarkGray }
+            return ''
+        }
+    } finally { Set-DeployPipelineWait -Kind sessions -Active $false }
     if ($answer -eq '2') { throw [OperationCanceledException]::new(("обновление {0} отменено во время предупреждения пользователей: в рабочую ничего не загружено" -f $script:ProdBase)) }
     if ($answer -eq 'empty') { Write-Line ("  в {0} сеансов не осталось" -f $script:ProdBase) 'Green' }
     if ($answer -eq 'time') { Write-Line ("  {0}: завершаю оставшиеся сеансы" -f (Get-Date -Format 'HH:mm')) }
@@ -768,6 +778,7 @@ function Wait-ProdWarnLock {
             $script:ProdClosedAt = Get-Date
         }
         else { $script:ProdClosedAt = $lockAt }
+        Set-DeployPipelineDowntime -Active $true -At $script:ProdClosedAt
     }
     Stop-ProdSessionsForDeploy $script:WarnLink
 }
@@ -821,7 +832,11 @@ function Get-ProdDowntimeText {
 
 function Clear-ProdLocks {
     $state = $script:ProdLockState
-    if ($null -eq $state -or (-not $state.Expected.Count -and -not $state.JobsSet)) { return }
+    if ($null -eq $state -or (-not $state.Expected.Count -and -not $state.JobsSet)) {
+        Complete-DeployPipelineStep -Id unlock -Status skipped
+        return
+    }
+    Start-DeployPipelineStep -Id unlock
     for ($try = 1; $try -le 2; $try++) {
         try {
             $target = Get-BaseInfo -Link (Connect-ClusterAgent) -BaseName $script:ProdBase -User $script:ProdUser -Password $script:ProdPassword
@@ -839,11 +854,13 @@ function Clear-ProdLocks {
             # ** Хлебников С.Ю. 20261120 Простой (#24): считается, только если базу закрывал этот запуск и он же открыл.
             if ($released -and ([string]$released).Contains('начала сеансов') -and $null -ne $script:ProdClosedAt -and $null -eq $script:ProdOpenedAt) {
                 $script:ProdOpenedAt = Get-Date
+                Set-DeployPipelineDowntime -Active $false -At $script:ProdOpenedAt
                 $downtime = Get-ProdDowntimeText
                 Write-Line ('  ' + $downtime)
                 Write-RunLog $downtime
             }
             Save-ProdLockFile
+            Complete-DeployPipelineStep -Id unlock -Status $(if ($state.Expected.Count -or $state.JobsSet -or $lockWarnings.Count) { 'failed' } else { 'done' })
             return
         }
         catch {
@@ -853,6 +870,7 @@ function Clear-ProdLocks {
         break
     }
     Save-ProdLockFile
+    Complete-DeployPipelineStep -Id unlock -Status failed
 }
 
 # ** Хлебников С.Ю. 20261120 Блокировки этого запуска - в файле locks.json папки запуска (#29): что стояло до запуска
@@ -1091,6 +1109,7 @@ if (-not $OperationContext) {
 # ** Хлебников С.Ю. 20261124 конец
 
 . (Join-Path $Root 'ui.ps1')
+. (Join-Path $Root 'deploy-pipeline.ps1')
 Initialize-Ui -Channel $UiChannel
 :GateUiWork do {
 $UiStopState.Boundary = $true
@@ -1111,6 +1130,26 @@ if (-not $SnapshotTemp) {
     foreach ($key in $reportModes.Keys) {
         if ($reportModes[$key]) {
             $reportConfig = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($configPath)
+            if ($key -in @('deploy','prepare','apply-prepared','cancel-prepared','rollback','resume-deploy')) {
+                Initialize-DeployPipeline
+                $script:ShowDeployStages = $true
+                $discovery = @(
+                    @{ id='profile'; title='Настройки и окружение' }
+                    @{ id='target'; title='Проверка цели и предыдущих обновлений' }
+                    if ($Rollback) { @{ id='release-history'; title='Выпуск и его резервные копии' } }
+                    elseif (-not $CancelPrepared) {
+                        @{ id='verdict'; title='Проверенный прогон гейта' }
+                        @{ id='compare-extensions'; title='Сравнение расширений' }
+                        @{ id='export-processings-temp'; title='Выгрузка обработок тестовой базы'; historyTitle=("Выгрузить обработки {0}" -f $cfg['Base']) }
+                        @{ id='export-processings-prod'; title='Выгрузка обработок рабочей базы'; historyTitle=("Выгрузить обработки {0}" -f $cfg['ProdBase']) }
+                        @{ id='compare-processings'; title='Сравнение внешних обработок' }
+                        @{ id='selection'; title='Выбор состава обновления' }
+                    }
+                    if (-not $CancelPrepared) { @{ id='preflight'; title='Проверка выбранного состава и окна обновления' } }
+                )
+                Set-DeployPipelinePlan -Phase discovery -Steps $discovery
+                Start-DeployPipelineStep -Id profile
+            }
             $script:DeployReport = Start-GateOperationReport -Operation $key -Config $reportConfig
             break
         }
@@ -1277,6 +1316,7 @@ $processingTimeoutSec = [int](Get-Setting $cfg 'ProcessingTimeoutSec' 600)
 . (Join-Path $Root 'stats.ps1')
 Initialize-Stats -Dir (Resolve-RootPath ([string](Get-Setting $cfg 'StatsDir' 'stats'))) -Source 'deploy' -Base $script:ProdBase `
     -Days ([int](Get-Setting $cfg 'StatsDays' 120)) -Platform ([regex]::Match($binDir, '\d+\.\d+\.\d+\.\d+').Value)
+if ($script:ShowDeployStages) { Publish-DeployPipeline }
 
 $deployRoot = Resolve-RootPath ([string](Get-Setting $cfg 'DeployDir' 'deploy'))
 $mirrorRoot = Join-Path $deployRoot 'mirror'
@@ -2541,6 +2581,16 @@ function Get-ProcessingDump {
         return ''
     }
     return $Dir
+}
+
+function Get-DeployObjectStepId {
+    # Имя объекта нужно для локального заголовка. В идентификаторе остаётся только устойчивый отпечаток.
+    param([string]$Kind, [string]$Name)
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = $hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($Name))
+        return $Kind + '-' + [BitConverter]::ToString($bytes, 0, 10).Replace('-', '').ToLowerInvariant()
+    } finally { $hash.Dispose() }
 }
 
 function Get-ProcessingStepTitle {
@@ -6723,6 +6773,10 @@ function Assert-DeployRecordTarget {
     if ($saved -cne $Identity) { throw ("Кластер или ИБ текущего профиля не совпадает с целью в {0}." -f $Path) }
 }
 
+if ($script:ShowDeployStages) {
+    Complete-DeployPipelineStep -Id profile
+    Start-DeployPipelineStep -Id target
+}
 $writeRun = (-not $StatusOnly -or $Prepare -or $ApplyPrepared -or $CancelPrepared -or $Rollback)
 $deployGuard = $null
 if ($writeRun) {
@@ -6750,14 +6804,24 @@ if ($CancelPrepared) {
     Write-Host ''
     Write-Line ("ОТМЕНА ПОДГОТОВКИ {0}" -f $script:ProdBase) 'Cyan'
     Write-Line ("  подготовлено {0}: {1}" -f (Get-JsonValue $prepared 'timeText' '?'), (Get-PreparedText $prepared))
+    Complete-DeployPipelineStep -Id target
+    Set-DeployPipelinePlan -Phase execution -Steps @(
+        @{ id='confirm-cancel'; title='Подтверждение отмены подготовки'; operatorOnly=$true }
+        @{ id='undo-prepared'; title='Возврат расширений к применённым версиям' }
+    )
+    Start-DeployPipelineStep -Id confirm-cancel
     $sure = Confirm-Ui -Question ("Вернуть расширения {0} к применённым версиям? В конфигурацию рабочей загрузятся резервные копии, снятые до подготовки; база данных, блокировки и сеансы не затрагиваются." -f $script:ProdBase) -Yes 'Да, отменить подготовку' -No 'Нет, выйти'
     if ($sure -ne $true) { Set-DeployReportResult 'cancelled' -Show -Text 'Выход, ничего не менял.'; exit 0 }
+    Complete-DeployPipelineStep -Id confirm-cancel
+    Start-DeployPipelineStep -Id undo-prepared
     if (Undo-PreparedExtensions -Items @(Get-PreparedItems $prepared)) {
         Remove-Item -LiteralPath $preparedPath -Force
         Write-Line ("ИТОГ: подготовка отменена, расширения {0} - как применены." -f $script:ProdBase) 'Green'
+        Complete-DeployPipelineStep -Id undo-prepared
         Set-DeployReportResult 'preparation-cancelled'
         exit 0
     }
+    Complete-DeployPipelineStep -Id undo-prepared -Status failed
     Write-Line ("ИТОГ: подготовка отменена не полностью (см. выше). {0} оставлен: повтори отмену." -f $preparedPath) 'Red'
     Set-DeployReportResult 'failed'
     exit 1
@@ -7269,6 +7333,8 @@ $rollbackOf = ''
 # Внешние обработки этого запуска. Action: register - записать (Source - файл, SourceB64 - уже base64),
 # unregister - снять по имени объекта и ссылке (Ref).
 $selectedProcessings = @()
+Complete-DeployPipelineStep -Id target
+if ($Rollback) { Start-DeployPipelineStep -Id release-history } else { Start-DeployPipelineStep -Id verdict }
 if ($Rollback) {
     # Откат рабочей базы: к состоянию до выбранного обновления, из его резервных копий. Дальше - обычный путь
     # обновления (блокировки, резервные копии текущего состояния, загрузка, обновление БД, лёгкий прогон, отчёт).
@@ -7339,7 +7405,7 @@ if ($Rollback) {
         $action = [string](Get-JsonValue $item 'action' 'register')
         $entry = [pscustomobject]@{ ObjName = $objName; Title = [string](Get-JsonValue $item 'title' ''); FileName = $fileName; TempFile = ''
             TempVersion = [string](Get-JsonValue $item 'oldVersion' ''); ProdVersion = [string](Get-JsonValue $item 'newVersion' ''); ProdFile = ''
-            Status = 'changed'; Text = 'откат'; Action = 'register'; Source = ''; SourceB64 = ''; Ref = '' }
+            Status = 'changed'; Text = 'откат'; Action = 'register'; Source = ''; SourceB64 = ''; Ref = ''; RollbackCardRef = $ref }
         if ($action -eq 'unregister') {
             # Тот запуск снял обработку: откат записывает её снова из файла, который тогда сняли.
             $file = [string](Get-JsonValue $item 'file' '')
@@ -7375,6 +7441,8 @@ if ($Rollback) {
     if ($skippedProcessings.Count -gt 0) { $changes.Add(('Останутся обработки без копий: ' + ($skippedProcessings -join ', '))) }
     $sure = Confirm-Ui -Question ($changes -join [Environment]::NewLine) -Yes 'Откатить изменения выпуска' -No 'Отмена' -DangerYes -DefaultNo
     if ($sure -ne $true) { Set-DeployReportResult 'cancelled' -Show -Text 'Выход, ничего не откатывал.'; exit 0 }
+    Complete-DeployPipelineStep -Id release-history
+    Start-DeployPipelineStep -Id preflight
     $mode = 'rollback'
     $rollbackOf = [string]$target.runId
     $ciLines.Add(("Откат к состоянию до обновления {0} ({1})." -f $target.runId, (Get-DeployLabel $target)))
@@ -7557,6 +7625,8 @@ else {
 
     #region Сравнение расширений temp и рабочей
 
+    Complete-DeployPipelineStep -Id verdict
+    Start-DeployPipelineStep -Id compare-extensions
     Write-UiSection ("РАСШИРЕНИЯ: {0} ПРОТИВ {1}" -f $script:TempBase, $script:ProdBase)
 
     # Сравнение по хеш-суммам через COM: на этом шаге в рабочую базу конфигуратор не заходит. Выгрузки в файлы
@@ -7672,6 +7742,7 @@ else {
         $advice.Add([pscustomobject]@{ Kind = 'note'; Text = ("{0} в рабочую придёт впервые: после загрузки проверить у него «Безопасный режим» и «Защиту от опасных действий»" -f $entry.Name) })
     }
 
+    Complete-DeployPipelineStep -Id compare-extensions
     # Внешние обработки и отчёты: файлы из справочника обеих баз, сравнение по хешу файла. Только чтение.
     Write-UiSection ("ВНЕШНИЕ ОБРАБОТКИ: {0} ПРОТИВ {1}" -f $script:TempBase, $script:ProdBase)
     if (-not $script:UiChannelDir) {
@@ -7679,8 +7750,13 @@ else {
     }
     $processingsPending = @()
     $skippedProcessings = New-Object System.Collections.Generic.List[string]
+    Start-DeployPipelineStep -Id export-processings-temp
     $tempProcExport = Export-Processings -WithDates -BaseName $script:TempBase -User $script:TempUser -Password $script:TempPassword -Dir (Join-Path $script:RunDir 'processings\temp')
+    Complete-DeployPipelineStep -Id export-processings-temp -Status $(if ($tempProcExport.Ok) { 'done' } else { 'failed' })
+    Start-DeployPipelineStep -Id export-processings-prod
     $prodProcExport = Export-Processings -WithDates -BaseName $script:ProdBase -User $script:ProdUser -Password $script:ProdPassword -Dir (Join-Path $script:RunDir 'processings\prod')
+    Complete-DeployPipelineStep -Id export-processings-prod -Status $(if ($prodProcExport.Ok) { 'done' } else { 'failed' })
+    if ($tempProcExport.Ok -and $prodProcExport.Ok) { Start-DeployPipelineStep -Id compare-processings }
     if (-not $tempProcExport.Ok) { Write-Line ("  {0}: не выгрузил - {1}" -f $script:TempBase, $tempProcExport.Error) 'Yellow' }
     if (-not $prodProcExport.Ok) { Write-Line ("  {0}: не выгрузил - {1}" -f $script:ProdBase, $prodProcExport.Error) 'Yellow' }
     if ($Resume -and -not $resumeBeforeWrite) { Assert-ResumeInstalled $prodStates $prodProcExport }
@@ -7736,6 +7812,8 @@ else {
         $advice.Add([pscustomobject]@{ Kind = 'note'; Text = 'внешние обработки сравнить не удалось: в этот раз они не обновляются' })
     }
 
+    Complete-DeployPipelineStep -Id compare-processings -Status $(if ($tempProcExport.Ok -and $prodProcExport.Ok) { 'done' } else { 'skipped' })
+    Start-DeployPipelineStep -Id selection
     Write-UiSection 'ЧТО ДАЛЬШЕ'
     foreach ($item in $advice) {
         $prefix = '  • '
@@ -7931,6 +8009,8 @@ else {
         $selectedProcessings = @($procPicked | Sort-Object | ForEach-Object { $processingsPending[$_] })
     }
     if ($selected.Count -eq 0 -and $selectedProcessings.Count -eq 0 -and $mode -ne 'actions') { Set-DeployReportResult 'cancelled' -Show -Text 'Ничего не выбрано: выход, ничего не обновлял.'; exit 0 }
+    Complete-DeployPipelineStep -Id selection
+    Start-DeployPipelineStep -Id preflight
     $plannedHashes = @{}
     foreach ($entry in $selected) {
         if ($mode -eq 'prepared') { $plannedHashes[$entry.Name] = Get-JsonValue $preparedByName[$entry.Name] 'tempHash' '' }
@@ -8246,6 +8326,88 @@ if ($null -ne $actionsWithTargets -and $mode -notin @('asis','epf','rollback')) 
 
 if ((Test-DeployHourDenied (Get-Date)) -and -not $Prepare) { throw ("сейчас {0} - обновлять рабочую в это время запрещено (DeployDeniedFrom/To): рабочую базу обновляем только {1}" -f (Get-Date -Format 'HH:mm'), (Get-DeployWindowText)) }
 
+# Состав известен по результатам сверки. Метки window сохраняют прежний набор шагов защитного прогноза.
+Complete-DeployPipelineStep -Id preflight
+$needExclusive = (($selected.Count -gt 0 -or $null -ne $prodActions -or $resumeChecks) -and -not $Prepare)
+$deployCanaries = @()
+if (-not $Prepare -and ($selected.Count -gt 0 -or $resumeChecks)) { $deployCanaries = @(Get-GateCanaryProfiles $cfg -Deploy) }
+$execution = @(
+    @{ id='confirm-base'; title='Подтверждение рабочей базы'; operatorOnly=$true }
+    if ($needExclusive) { @{ id='sessions'; title='Подготовка рабочей базы'; window=$true } }
+    if (-not $Prepare -and ($selected.Count -or $selectedProcessings.Count -or $null -ne $prodActions -or $resumeChecks)) {
+        @{ id='journal'; title='Открытие журнала выпуска' }
+    }
+    if ($Prepare -and $null -ne $prepared) { @{ id='undo-prepared'; title='Отмена прежней подготовки' } }
+    if ($mode -eq 'prepared' -and $selected.Count) { @{ id='prepared-copies'; title='Резервные копии из подготовки' } }
+    foreach ($entry in @($selected | Where-Object { $mode -ne 'prepared' })) {
+        @{ id=(Get-DeployObjectStepId 'dump-prod' $entry.Name); title=("Выгрузить {0} из {1}" -f $entry.Name, $script:ProdBase); window=$true }
+        if ($mode -notin @('asis','rollback')) {
+            @{ id=(Get-DeployObjectStepId 'dump-temp' $entry.Name); title=("Выгрузить {0} из {1}" -f $entry.Name, $script:TempBase); window=$true }
+        }
+    }
+    if ($mode -notin @('asis','prepared')) {
+        foreach ($entry in $selected) {
+            if ($entry.ProdPresent -or $entry.Status -eq 'unknown') {
+                @{ id=(Get-DeployObjectStepId 'backup' $entry.Name); title=("Резервная копия {0}" -f $entry.Name); window=[bool]$entry.ProdPresent }
+            }
+            if ($mode -ne 'rollback') {
+                @{ id=(Get-DeployObjectStepId 'take' $entry.Name); title=("Взять {0} из {1}" -f $entry.Name, $script:TempBase); window=$true }
+            }
+        }
+    }
+    if ($selected.Count -gt 0 -or $null -ne $prodActions -or $resumeChecks) { @{ id='verify-before-write'; title='Сверка перед записью' } }
+    if ($mode -notin @('asis','prepared')) {
+        foreach ($entry in $selected) {
+            @{ id=(Get-DeployObjectStepId 'load' $entry.Name); title=("Загрузить {0} в {1}" -f $entry.Name, $script:ProdBase); window=$true }
+        }
+    }
+    if ($Prepare) { @{ id='seal-prepared'; title='Сохранение подготовленного обновления' } }
+    else {
+        foreach ($entry in $selected) {
+            @{ id=(Get-DeployObjectStepId 'apply' $entry.Name); title=("Обновить конфигурацию БД {0}" -f $entry.Name); window=$true }
+        }
+        $cardOccurrences = @{}
+        foreach ($proc in $selectedProcessings) {
+            $cardRef = [string](Get-JsonValue $proc 'RefAtComparison' (Get-JsonValue $proc 'RollbackCardRef' ''))
+            if (-not $cardRef) { $cardRef = [string](Get-JsonValue $proc 'Ref' '') }
+            if (-not $cardRef) { $cardRef = $proc.FileName }
+            $cardKey = Get-DeployObjectStepId 'processing' ($proc.Action, $proc.ObjName, $cardRef -join '|')
+            $cardOccurrences[$cardKey] = 1 + [int]$cardOccurrences[$cardKey]
+            $cardStep = $cardKey
+            if ($cardOccurrences[$cardKey] -gt 1) { $cardStep += '-' + $cardOccurrences[$cardKey] }
+            $proc | Add-Member -NotePropertyName PipelineStep -NotePropertyValue $cardStep -Force
+            @{ id=$cardStep; title=(Get-ProcessingStepTitle $proc); window=$true }
+        }
+        if ($null -ne $prodActions) {
+            if ($resumeChecksOnly) { @{ id='verify-actions'; title='Сверка ранее выполненных действий' } }
+            else { @{ id='actions'; title='Действия после обновления'; window=$true } }
+        }
+        if ($selected.Count -gt 0 -or $resumeChecks) {
+            @{ id='apply-check'; title='Проверка применимости'; historyTitle='Проверка применимости расширений'; window=$true }
+            foreach ($user in $deployCanaries) {
+                if ($user.Mode -eq 'Missing' -and $user.Optional) { continue }
+                $title = 'Канареечный вход'
+                if ($user.Label) { $title += ': ' + $user.Label }
+                # У именных профилей уникальное Name; единственный безымянный профиль — встроенный DeployAdmin.
+                $canaryStep = if ($user.Name) { Get-DeployObjectStepId 'canary' $user.Name } else { 'canary-admin' }
+                $user | Add-Member -NotePropertyName PipelineStep -NotePropertyValue $canaryStep -Force
+                @{ id=$canaryStep; title=$title; window=$true }
+            }
+            @{ id='selfcheck'; title='Самопроверка на чтение'; window=$true }
+        }
+        if ($needExclusive) { @{ id='unlock'; title='Снятие блокировок' } }
+        if ($needExclusive -and $plainLoginTimeoutSec -gt 0) {
+            @{ id='plain-login'; title='Вход без кода разрешения'; window=($selected.Count -gt 0 -or $resumeChecks) }
+        }
+        @{ id='report'; title='Отчёт об изменениях' }
+        @{ id='article'; title='Статья в базу знаний'; window=$true }
+        if ($selected.Count -gt 0 -or $resumeChecks) { @{ id='mirror'; title='Сохранение состояния расширений' } }
+        @{ id='release-record'; title='Итог выпуска' }
+    }
+)
+Set-DeployPipelinePlan -Phase execution -Steps $execution
+Start-DeployPipelineStep -Id confirm-base
+
 # ** Хлебников С.Ю. 20261120 Сводка прямо перед вводом имени: цель, операция, что было и что станет, обработки
 # (и ноль), гейт и причина выпуска - всё, что выше могло уехать за край экрана.
 $confirmLines = New-Object System.Collections.Generic.List[string]
@@ -8282,6 +8444,7 @@ $typedName = Read-UiText -Prompt ("Это рабочая база. Чтобы п
 if ([string]::IsNullOrWhiteSpace($typedName)) { Write-DeployCancellation 'ConfirmBase'; exit 0 } # ** Хлебников С.Ю. 20261124
 if ($typedName -cne $script:ProdBase) { throw 'имя базы набрано не так: обновление отменено' }
 Write-RunLog 'Подтверждено именем базы'
+Complete-DeployPipelineStep -Id confirm-base
 # ** Хлебников С.Ю. 20261120 Пока ждали ввода имени, могло наступить запретное время: сверка ещё раз перед первой записью.
 if ((Test-DeployHourDenied (Get-Date)) -and -not $Prepare) { throw ("пока ждал подтверждения, наступило {0} - обновлять рабочую в это время запрещено (DeployDeniedFrom/To): рабочую базу обновляем только {1}. В рабочую ничего не записано" -f (Get-Date -Format 'HH:mm'), (Get-DeployWindowText)) }
 
@@ -8289,45 +8452,10 @@ if ((Test-DeployHourDenied (Get-Date)) -and -not $Prepare) { throw ("пока ж
 
 #region Подготовка рабочей базы
 
-# План обновления для ci.exe: шаги, которые пойдут, если ничего не упадёт.
-$planSteps = New-Object System.Collections.Generic.List[string]
-if (($selected.Count -gt 0 -or $null -ne $prodActions -or $resumeChecks) -and -not $Prepare) { $planSteps.Add('Подготовка рабочей базы') }
-foreach ($planEntry in @($selected | Where-Object { $mode -ne 'prepared' })) {
-    $planSteps.Add(("Выгрузить {0} из {1}" -f $planEntry.Name, $script:ProdBase))
-    if ($mode -ne 'asis' -and $mode -ne 'rollback') { $planSteps.Add(("Выгрузить {0} из {1}" -f $planEntry.Name, $script:TempBase)) }
-}
-if ($mode -ne 'asis' -and $mode -ne 'prepared') {
-    foreach ($planEntry in $selected) {
-        if ($planEntry.ProdPresent) { $planSteps.Add(("Резервная копия {0}" -f $planEntry.Name)) }
-        if ($mode -ne 'rollback') { $planSteps.Add(("Взять {0} из {1}" -f $planEntry.Name, $script:TempBase)) }
-    }
-    foreach ($planEntry in $selected) { $planSteps.Add(("Загрузить {0} в {1}" -f $planEntry.Name, $script:ProdBase)) }
-}
-if (-not $Prepare) {
-foreach ($planEntry in $selected) { $planSteps.Add(("Обновить конфигурацию БД {0}" -f $planEntry.Name)) }
-foreach ($planProc in $selectedProcessings) { $planSteps.Add((Get-ProcessingStepTitle $planProc)) }
-if ($null -ne $prodActions -and -not $resumeChecksOnly) { $planSteps.Add('Действия после обновления') }
-if ($selected.Count -gt 0 -or $resumeChecks) {
-    $planSteps.Add('Проверка применимости')
-    $deployCanaries = @(Get-GateCanaryProfiles $cfg -Deploy)
-    foreach ($user in $deployCanaries) {
-        if ($user.Mode -eq 'Missing' -and $user.Optional) { continue }
-        $title = 'Канареечный вход'
-        if ($user.Label) { $title += ': ' + $user.Label }
-        $planSteps.Add($title)
-    }
-    $planSteps.Add('Самопроверка на чтение')
-    # После снятия блокировок (#2). Блокировку сеансов запуск мог и не ставить - тогда шаг останется непройденным.
-    if ($plainLoginTimeoutSec -gt 0) { $planSteps.Add('Вход без кода разрешения') }
-}
-$planSteps.Add('Статья в базу знаний')
-}
-Send-UiPlan -StepNames $planSteps.ToArray()
-
 # ** Хлебников С.Ю. 20261120 Прогноз длительности против конца окна: до первой записи, остановиться ещё можно.
 if (-not $Prepare) {
     $forecastSeconds = 0.0
-    foreach ($planTitle in $planSteps) { $forecastSeconds += [double](Get-StatPlan -Title $planTitle) }
+    foreach ($planned in $execution) { if ($planned['window']) { $forecastSeconds += [double](Get-StatPlan -Title $planned.title) } }
     $windowEnd = Get-DeployWindowEnd (Get-Date)
     if ($forecastSeconds -gt 0 -and $null -ne $windowEnd) {
         $finishAt = (Get-Date).AddSeconds($forecastSeconds)
@@ -8341,11 +8469,11 @@ if (-not $Prepare) {
 # ** Хлебников С.Ю. 20261120 конец
 
 # Подготовка рабочей базы (запрет регламентных заданий, проверка конфигураторов и сеансов). Свои изменения возвращаем через finally.
-$needExclusive = (($selected.Count -gt 0 -or $null -ne $prodActions -or $resumeChecks) -and -not $Prepare)
 if ($needExclusive) { $script:ProdLockState = New-GateLockState }
 try {
 
 if ($needExclusive) {
+    Start-DeployPipelineStep -Id sessions
     Write-UiSection 'Подготовка рабочей базы'
     $prepLink = Connect-ClusterAgent
     $prepTarget = Get-BaseInfo -Link $prepLink -BaseName $script:ProdBase -User $script:ProdUser -Password $script:ProdPassword
@@ -8475,6 +8603,7 @@ if ($needExclusive) {
         finally { Save-ProdLockFile }
         if (-not $Warn) {
             $script:ProdClosedAt = Get-Date
+            Set-DeployPipelineDowntime -Active $true -At $script:ProdClosedAt
             Write-Line ("  поставил блокировку начала сеансов до {0}; сниму в конце" -f $until.ToString('HH:mm')) 'Green'
             return
         }
@@ -8536,18 +8665,21 @@ if ($needExclusive) {
             $sessionDefault = '4'
         }
         $sessionHeader = 'В {0} есть сеансы: {1}. Можно дождаться, пока закончатся сами, или:'
-        $answer = Read-UiChoice -Header ($sessionHeader -f $script:ProdBase, $others.Count) `
-            -Keys $sessionKeys -CancelKey '2' -SessionLines @($others | ForEach-Object { $_.Text }) -DefaultKey $sessionDefault -Labels $sessionLabels -Poll {
-            $now = @(Get-BaseSessions $prepLink $script:ProdBase)
-            if (@($now | Where-Object { $_.IsError }).Count -gt 0) { return '' }
-            if ($now.Count -eq 0) { return 'empty' }
-            Update-UiSessionList -Lines @($now | ForEach-Object { $_.Text }) -Header ($sessionHeader -f $script:ProdBase, $now.Count)
-            if ($now.Count -ne $script:LastSessionCount) {
-                $script:LastSessionCount = $now.Count
-                Write-Host ("  сеансов осталось: {0}" -f $now.Count) -ForegroundColor DarkGray
+        Set-DeployPipelineWait -Kind sessions -Active $true
+        try {
+            $answer = Read-UiChoice -Header ($sessionHeader -f $script:ProdBase, $others.Count) `
+                -Keys $sessionKeys -CancelKey '2' -SessionLines @($others | ForEach-Object { $_.Text }) -DefaultKey $sessionDefault -Labels $sessionLabels -Poll {
+                $now = @(Get-BaseSessions $prepLink $script:ProdBase)
+                if (@($now | Where-Object { $_.IsError }).Count -gt 0) { return '' }
+                if ($now.Count -eq 0) { return 'empty' }
+                Update-UiSessionList -Lines @($now | ForEach-Object { $_.Text }) -Header ($sessionHeader -f $script:ProdBase, $now.Count)
+                if ($now.Count -ne $script:LastSessionCount) {
+                    $script:LastSessionCount = $now.Count
+                    Write-Host ("  сеансов осталось: {0}" -f $now.Count) -ForegroundColor DarkGray
+                }
+                return ''
             }
-            return ''
-        }
+        } finally { Set-DeployPipelineWait -Kind sessions -Active $false }
         if ($answer -eq '2') { throw [OperationCanceledException]::new(("в {0} есть сеансы, выход по ответу" -f $script:ProdBase)) }
         if ($answer -eq 'empty') { Write-Line '  сеансы закончились сами' 'Green'; Set-ProdSessionLock $prepTarget }
         if ($answer -eq '3') {
@@ -8567,6 +8699,7 @@ if ($needExclusive) {
             Write-Line '  продолжаю с сеансами в базе'
         }
     }
+    Complete-DeployPipelineStep -Id sessions
 }
 else {
     Write-Host ''
@@ -8590,6 +8723,7 @@ $touchedProcessings = New-Object System.Collections.Generic.List[object]
 $script:JournalOn = $false
 if (-not $failed -and -not $Prepare -and (($selected.Count + @($selectedProcessings).Count) -gt 0 -or $null -ne $prodActions -or $resumeChecks)) {
     $script:JournalOn = $true
+    Start-DeployPipelineStep -Id journal
     try { $script:JournalProcessStart = (Get-Process -Id $PID).StartTime.ToString('yyyy-MM-ddTHH:mm:ss') } catch { $script:JournalProcessStart = '' }
     $script:JournalGate = $null
     if ($null -ne $lastRun) { $script:JournalGate = [ordered]@{ verdictHash = $actionVerdictHash; run = $lastRun.Name; verdict = [string](Get-JsonValue $lastVerdict 'verdict' ''); kitSource = [string](Get-JsonValue $lastVerdict 'kitSource' '') } }
@@ -8610,6 +8744,7 @@ if (-not $failed -and -not $Prepare -and (($selected.Count + @($selectedProcessi
     }
     foreach ($journalProc in $selectedProcessings) { $journalProc | Add-Member -NotePropertyName Stage -NotePropertyValue 'pending' -Force }
     if (-not (Save-DeployJournal -Step 'start')) { $failed = $true }
+    Complete-DeployPipelineStep -Id journal -Status $(if ($failed) { 'failed' } else { 'done' })
 }
 
 if ($Prepare -and $null -ne $prepared) {
@@ -8617,11 +8752,14 @@ if ($Prepare -and $null -ne $prepared) {
     # Резервная копия и выгрузка сняли бы их, а не применённые, поэтому сначала прошлая подготовка отменяется.
     Write-Host ''
     Write-Line ("Прошлая подготовка от {0} ({1}): отменяю её, потом готовлю заново" -f (Get-JsonValue $prepared 'timeText' '?'), (Get-PreparedText $prepared)) 'Cyan'
+    Start-DeployPipelineStep -Id undo-prepared
     if (-not (Undo-PreparedExtensions -Items @(Get-PreparedItems $prepared))) { throw ("прошлую подготовку отменить не удалось (см. выше): новая не начата, {0} оставлен" -f $preparedPath) }
     Remove-Item -LiteralPath $preparedPath -Force
+    Complete-DeployPipelineStep -Id undo-prepared
     $prepared = $null
 }
 if ($mode -eq 'prepared') {
+    Start-DeployPipelineStep -Id prepared-copies
     # Резервные копии подготовки - в папку этого запуска: по его deploy.json работает откат обновления.
     foreach ($entry in $selected) {
         if ($entry.Backup) {
@@ -8631,6 +8769,7 @@ if ($mode -eq 'prepared') {
         }
         $touched.Add($entry)
     }
+    Complete-DeployPipelineStep -Id prepared-copies
     Write-Line ("  загрузки нет: новые версии загружены в конфигурацию {0} при подготовке {1}; обновляю конфигурацию БД" -f $script:ProdBase, $preparedWhen)
 }
 
@@ -8643,6 +8782,8 @@ if ($selected.Count -gt 0 -and $mode -ne 'prepared') {
 }
 $snapshotRoot = Join-Path $script:RunDir 'prod-before'
 foreach ($entry in @($selected | Where-Object { $mode -ne 'prepared' })) {
+    $dumpStep = Get-DeployObjectStepId 'dump-prod' $entry.Name
+    Start-DeployPipelineStep -Id $dumpStep
     $prodTitle = "Выгрузить {0} из {1}" -f $entry.Name, $script:ProdBase
     if ($mode -eq 'asis') {
         # Было - выгрузка рабочей с прошлого обновления (до ручной загрузки), стало - рабочая сейчас.
@@ -8668,6 +8809,7 @@ foreach ($entry in @($selected | Where-Object { $mode -ne 'prepared' })) {
     if ($dump.Ok) { Write-Line ("[OK]   {0}" -f $prodTitle) 'Green' }
     elseif ($dump.Absent) { Write-Line ("[OK]   {0}: в рабочей его нет" -f $prodTitle) 'Green' }
     else { Write-Line ("[WARN] {0}: {1}" -f $prodTitle, $dump.Detail) 'Yellow' }
+    Complete-DeployPipelineStep -Id $dumpStep -Status $(if ($dump.Ok) { 'done' } elseif ($dump.Absent) { 'skipped' } else { 'failed' })
     if ($mode -eq 'asis') {
         $entry.NewDir = ''
         if ($dump.Ok) { $entry.NewDir = $entry.ProdDir }
@@ -8677,9 +8819,12 @@ foreach ($entry in @($selected | Where-Object { $mode -ne 'prepared' })) {
     if ($dump.Ok) { $entry.OldDir = $entry.ProdDir }
     # Откат: стало - резервная копия .cfe, её в файлы не выгрузить без загрузки; разница - по версиям.
     if ($mode -eq 'rollback') { $entry.NewDir = ''; continue }
+    $dumpStep = Get-DeployObjectStepId 'dump-temp' $entry.Name
+    Start-DeployPipelineStep -Id $dumpStep
     $tempTitle = "Выгрузить {0} из {1}" -f $entry.Name, $script:TempBase
     $dump = Update-Mirror -BaseName $script:TempBase -Extension $entry.Name
     $entry.NewDir = ''
+    Complete-DeployPipelineStep -Id $dumpStep -Status $(if ($dump.Ok) { 'done' } else { 'failed' })
     if ($dump.Ok) { $entry.NewDir = $entry.TempDir; Write-Line ("[OK]   {0}" -f $tempTitle) 'Green' }
     else { Write-Line ("[WARN] {0}: {1}" -f $tempTitle, $dump.Detail) 'Yellow' }
 }
@@ -8690,38 +8835,51 @@ if ($mode -eq 'asis') {
     Write-Line '  загрузки нет: обновляю конфигурацию БД тем, что уже загружено в рабочую'
 }
 foreach ($entry in @($selected | Where-Object { $mode -ne 'asis' -and $mode -ne 'prepared' })) {
+    $backupStep = Get-DeployObjectStepId 'backup' $entry.Name
     if (-not $entry.ProdPresent -and $entry.Status -eq 'unknown' -and $mode -ne 'rollback') {
         # Есть ли расширение в рабочей - неизвестно (ни COM, ни выгрузка не ответили). Грузить без резервной
         # копии нельзя: откатить будет не к чему.
+        Start-DeployPipelineStep -Id $backupStep -Title ("Резервная копия {0}" -f $entry.Name)
+        Complete-DeployPipelineStep -Id $backupStep -Status failed
         Write-Line ("[FAIL] Резервная копия {0}: неизвестно, есть ли оно в рабочей (сравнение и выгрузка не прошли) - без копии не гружу" -f $entry.Name) 'Red'
         $failed = $true; break
     }
     if ($entry.ProdPresent) {
+        Start-DeployPipelineStep -Id $backupStep -Title ("Резервная копия {0}" -f $entry.Name)
         $backup = Join-Path $beforeDir ("{0}_{1}_{2}.cfe" -f $script:ProdBase, $entry.Name, $stamp)
         $result = Invoke-Designer -BaseName $script:ProdBase -Command @('/DumpCfg', ('"{0}"' -f $backup), '-Extension', $entry.Name) `
             -LogName ("backup_{0}.log" -f $entry.Name) -TimeoutSec $timeoutLoadSec -Title ("Резервная копия {0}" -f $entry.Name)
         if ($result.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $backup)) {
+            Complete-DeployPipelineStep -Id $backupStep -Status failed
             Write-Line ("[FAIL] Резервная копия «{0}» из {1} не готова. Конфигуратор вернул код {2}. {3} Проверь файл {4} и журнал {5}. Для продолжения нужна читаемая копия." -f $entry.Name, $script:ProdBase, $result.ExitCode, $result.Text, $backup, $result.Log) 'Red'
             $failed = $true; break
         }
         $entry.Backup = $backup
+        Complete-DeployPipelineStep -Id $backupStep
         Write-Line ("[OK]   Резервная копия {0}: before\{1}" -f $entry.Name, (Split-Path -Leaf $backup)) 'Green'
     }
+    else { Complete-DeployPipelineStep -Id $backupStep -Status skipped }
     # Откат: грузится резервная копия выбранного обновления, из temp ничего не берётся.
     if ($mode -eq 'rollback') { Set-StatSize -Ext $entry.Name -Path $entry.NewFile; continue }
 
+    $takeStep = Get-DeployObjectStepId 'take' $entry.Name
+    Start-DeployPipelineStep -Id $takeStep
     $newFile = Join-Path $newDir ("{0}_{1}_{2}.cfe" -f $script:TempBase, $entry.Name, $stamp)
     $result = Invoke-Designer -BaseName $script:TempBase -Command @('/DumpCfg', ('"{0}"' -f $newFile), '-Extension', $entry.Name) `
         -LogName ("take_{0}.log" -f $entry.Name) -TimeoutSec $timeoutLoadSec -Title ("Взять {0} из {1}" -f $entry.Name, $script:TempBase)
     if ($result.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $newFile)) {
+        Complete-DeployPipelineStep -Id $takeStep -Status failed
         Write-Line ("[FAIL] Взять {0} из {1}: файл {2} не готов для загрузки. Код Конфигуратора {3}. {4} Проверь выгрузку по журналу {5}." -f $entry.Name, $script:TempBase, $newFile, $result.ExitCode, $result.Text, $result.Log) 'Red'
         $failed = $true; break
     }
+    Complete-DeployPipelineStep -Id $takeStep
     $entry.NewFile = $newFile
     Set-StatSize -Ext $entry.Name -Path $newFile
     Write-Line ("[OK]   Взять {0} из {1}: {2} с" -f $entry.Name, $script:TempBase, $result.Seconds) 'Green'
 }
 
+$verifyBeforeWrite = ($selected.Count -gt 0 -or $null -ne $prodActions -or $resumeChecks) -and -not $failed
+if ($verifyBeforeWrite) { Start-DeployPipelineStep -Id verify-before-write }
 if ($Prepare -and -not $failed) {
     # Выгрузки «было» и «стало» - в папку подготовки: к обновлению зеркала могут уйти вперёд, а отчёт об изменениях
     # и версии строятся по ним. Не скопировалось - остаётся путь к зеркалу, подготовке это не мешает.
@@ -8797,18 +8955,22 @@ if ($script:JournalOn -and -not $failed) {
 }
 # ** Хлебников С.Ю. 20261120 конец
 
+if ($verifyBeforeWrite) { Complete-DeployPipelineStep -Id verify-before-write -Status $(if ($failed) { 'failed' } else { 'done' }) }
 if (-not $failed -and $mode -ne 'asis' -and $mode -ne 'prepared') {
     foreach ($entry in $selected) {
-        if (-not (Set-DeployStage $entry 'loading')) { $failed = $true; break }
+        $objectStep = Get-DeployObjectStepId 'load' $entry.Name
+        Start-DeployPipelineStep -Id $objectStep
+        if (-not (Set-DeployStage $entry 'loading')) { Complete-DeployPipelineStep -Id $objectStep -Status failed; $failed = $true; break }
         $result = Invoke-Designer -BaseName $script:ProdBase -Command @('/LoadCfg', ('"{0}"' -f $entry.NewFile), '-Extension', $entry.Name) `
             -LogName ("load_{0}.log" -f $entry.Name) -TimeoutSec $timeoutLoadSec -Title ("Загрузить {0} в {1}" -f $entry.Name, $script:ProdBase)
         if ($result.ExitCode -eq 0 -or $result.TimedOut) { $entry.Loaded = $true; $touched.Add($entry) }
-        if ($result.ExitCode -eq 0 -and -not (Set-DeployStage $entry 'loaded')) { $failed = $true; break }
+        if ($result.ExitCode -eq 0 -and -not (Set-DeployStage $entry 'loaded')) { Complete-DeployPipelineStep -Id $objectStep -Status failed; $failed = $true; break }
         if ($result.ExitCode -ne 0) {
             Write-Line ("[FAIL] Загрузить {0} в {1}: Конфигуратор вернул код {2}. {3} Проверь журнал {4} и состояние загрузки в deploy.json перед повтором." -f $entry.Name, $script:ProdBase, $result.ExitCode, $result.Text, $result.Log) 'Red'
-            $failed = $true; break
+            Complete-DeployPipelineStep -Id $objectStep -Status failed; $failed = $true; break
         }
         Write-Line ("[OK]   Загрузить {0} в {1}: {2} с" -f $entry.Name, $script:ProdBase, $result.Seconds) 'Green'
+        Complete-DeployPipelineStep -Id $objectStep
     }
 }
 
@@ -8825,7 +8987,12 @@ if ($Prepare) {
             while ($null -eq $undoNow) {
                 $undoNow = Confirm-Ui -Question 'Вернуть расширения к применённым версиям? (Нет - оставить загруженным, не применяя)' -Yes 'Вернуть' -No 'Оставить'
             }
-            if ($undoNow -and (Undo-PreparedExtensions -Items $selected)) {
+            if ($undoNow) {
+                Start-DeployPipelineStep -Id recover-preparation -Title 'Возврат расширений после прерванной подготовки'
+                $undone = Undo-PreparedExtensions -Items $selected
+                Complete-DeployPipelineStep -Id recover-preparation -Status $(if ($undone) { 'done' } else { 'failed' })
+            }
+            if ($undoNow -and $undone) {
                 Remove-Item -LiteralPath $preparedPath -Force
                 Write-Line ("ИТОГ: подготовка не прошла, расширения {0} возвращены к применённым версиям." -f $script:ProdBase) 'Red'
             }
@@ -8835,6 +9002,7 @@ if ($Prepare) {
         Set-DeployReportResult 'failed'
         exit 1
     }
+    Start-DeployPipelineStep -Id seal-prepared
     Save-PreparedState -Entries $selected -Partial $false -TempStates $tempStates -GateRun $preparedGate -ReadProd ([bool]$prodStates.Ok)
     foreach ($entry in $selected) {
         Add-GateOperationLine -Context $script:DeployReport -Text ('Подготовлено {0}: {1} → {2} (ещё не применено).' -f $entry.Name, $entry.ProdVersion, $entry.TempVersion)
@@ -8843,14 +9011,17 @@ if ($Prepare) {
     Write-Line '  Пользователи работают на прежних версиях. Дальше - «Обновить рабочую подготовленным» (в разрешённые часы) или «Отменить подготовку».'
     Write-Line ("  До обновления не нажимать «Обновить конфигурацию базы данных» в конфигураторе {0}: подготовленное применится сразу." -f $script:ProdBase) 'Yellow'
     Write-Line ("  Резервные копии: {0}" -f $beforeDir)
+    Complete-DeployPipelineStep -Id seal-prepared
     Set-DeployReportResult 'prepared'
     exit 0
 }
 # Конфигурация БД обновляется после загрузки всех расширений.
 if (-not $failed) {
     foreach ($entry in $selected) {
+        $objectStep = Get-DeployObjectStepId 'apply' $entry.Name
+        Start-DeployPipelineStep -Id $objectStep
         $attempt = 0
-        if ($script:JournalOn -and -not (Set-DeployStage $entry 'applying')) { $failed = $true; break }
+        if ($script:JournalOn -and -not (Set-DeployStage $entry 'applying')) { Complete-DeployPipelineStep -Id $objectStep -Status failed; $failed = $true; break }
         while ($true) {
             $attempt++
             $result = Invoke-Designer -BaseName $script:ProdBase -Command @('/UpdateDBCfg', '-Extension', $entry.Name) `
@@ -8868,10 +9039,11 @@ if (-not $failed) {
         }
         if ($result.ExitCode -ne 0) {
             Write-Line ("[FAIL] Обновить конфигурацию БД {0} в {1}: применение не подтверждено. Код Конфигуратора {2}. {3} Проверь журнал {4} и список применённых расширений в deploy.json." -f $entry.Name, $script:ProdBase, $result.ExitCode, $result.Text, $result.Log) 'Red'
-            $failed = $true; break
+            Complete-DeployPipelineStep -Id $objectStep -Status failed; $failed = $true; break
         }
         Write-Line ("[OK]   Обновить конфигурацию БД {0}: {1} с" -f $entry.Name, $result.Seconds) 'Green'
-        if ($script:JournalOn -and -not (Set-DeployStage $entry 'applied')) { $failed = $true; break }
+        if ($script:JournalOn -and -not (Set-DeployStage $entry 'applied')) { Complete-DeployPipelineStep -Id $objectStep -Status failed; $failed = $true; break }
+        Complete-DeployPipelineStep -Id $objectStep
     }
 }
 
@@ -8882,6 +9054,8 @@ if (-not $failed -and $selectedProcessings.Count -gt 0) {
     Write-UiSection 'Запись внешних обработок'
     $procRoot = Join-Path $script:RunDir 'epf'
     foreach ($proc in $selectedProcessings) {
+        $objectStep = $proc.PipelineStep
+        Start-DeployPipelineStep -Id $objectStep
         $title = Get-ProcessingStepTitle $proc
         $procDir = Join-Path $procRoot $proc.ObjName
         $proc | Add-Member -NotePropertyName Backup -NotePropertyValue '' -Force
@@ -8899,19 +9073,20 @@ if (-not $failed -and $selectedProcessings.Count -gt 0) {
                 $proc.RemovedFile = Join-Path $removedDir $proc.FileName
                 Copy-Item -LiteralPath $proc.TempFile -Destination $proc.RemovedFile -Force
             }
-            if (-not (Set-DeployStage $proc 'writing')) { $failed = $true; break }
+            if (-not (Set-DeployStage $proc 'writing')) { Complete-DeployPipelineStep -Id $objectStep -Status failed; $failed = $true; break }
             $session = Invoke-ProdProcessing -Mode 'unregepf' -OutDir $procDir -Name $proc.ObjName -Ref $proc.Ref -Title $title
             if (-not $session.Done -or $session.Status -ne 'done') {
                 Write-Line ("[FAIL] {0}: {1}" -f $title, $session.Message) 'Red'
-                $failed = $true; break
+                Complete-DeployPipelineStep -Id $objectStep -Status failed; $failed = $true; break
             }
             $touchedProcessings.Add($proc)
             $null = Set-DeployStage $proc 'written'
             Write-Line ("[OK]   {0}: публикация «Отключена», пометка удаления" -f $title) 'Green'
+            Complete-DeployPipelineStep -Id $objectStep
             continue
         }
 
-        if (-not (Set-DeployStage $proc 'writing')) { $failed = $true; break }
+        if (-not (Set-DeployStage $proc 'writing')) { Complete-DeployPipelineStep -Id $objectStep -Status failed; $failed = $true; break }
         # ** Хлебников С.Ю. 20261124 Запись под блокировкой допустима при той же версии, что была на сравнении.
         $guardVersion = ''
         $expectedHash = ''
@@ -8940,12 +9115,12 @@ if (-not $failed -and $selectedProcessings.Count -gt 0) {
             # Итога нет: записалась ли обработка, неизвестно. Прежняя версия успела сохраниться - откат возможен.
             $touchedProcessings.Add($proc)
             Write-Line ("[FAIL] {0}: {1}" -f $title, $session.Message) 'Red'
-            $failed = $true; break
+            Complete-DeployPipelineStep -Id $objectStep -Status failed; $failed = $true; break
         }
         if ($session.Status -ne 'done' -and -not $proc.Ref) {
             # Не записана: справочник не менялся.
             Write-Line ("[FAIL] {0}: не записана, {1}" -f $title, $session.Message) 'Red'
-            $failed = $true; break
+            Complete-DeployPipelineStep -Id $objectStep -Status failed; $failed = $true; break
         }
         $touchedProcessings.Add($proc)
         $problems = New-Object System.Collections.Generic.List[string]
@@ -8968,6 +9143,7 @@ if (-not $failed -and $selectedProcessings.Count -gt 0) {
             Write-UiStyled -Text $shortLine -Color 'Green'
             if ($null -ne $script:DeployReport) { Add-GateOperationLine -Context $script:DeployReport -Text $shortLine }
         }
+        Complete-DeployPipelineStep -Id $objectStep
     }
 }
 
@@ -8977,6 +9153,7 @@ function Invoke-ProdRollback {
     # снятая - записывается снова. Итог по каждому - в $script:RollbackResults.
     $ok = $true
     $script:RollbackResults = New-Object System.Collections.Generic.List[string]
+    Start-DeployPipelineStep -Id recovery -Title 'Возврат к резервным копиям'
     $procList = @($touchedProcessings.ToArray())
     [array]::Reverse($procList)
     foreach ($proc in $procList) {
@@ -9036,6 +9213,7 @@ function Invoke-ProdRollback {
         if ($result.ExitCode -eq 0) { Write-Line ("  откат {0}: готово" -f $entry.Name) 'Green'; $script:RollbackResults.Add(("{0}: возвращено" -f $entry.Name)) }
         else { Write-Line ("  откат {0} не прошёл: {1}" -f $entry.Name, $result.Text) 'Red'; $script:RollbackResults.Add(("{0}: не возвращено - {1}" -f $entry.Name, $result.Text)); $ok = $false }
     }
+    Complete-DeployPipelineStep -Id recovery -Status $(if ($ok) { 'done' } else { 'failed' })
     return $ok
 }
 $script:RollbackResults = New-Object System.Collections.Generic.List[string]
@@ -9077,6 +9255,8 @@ function Add-Light {
 }
 
 if ($outcome -eq 'updated' -and $null -ne $prodActions) {
+    $actionsStep = if ($resumeChecksOnly) { 'verify-actions' } else { 'actions' }
+    Start-DeployPipelineStep -Id $actionsStep
     $actionClientStarted = $false
     try {
         $actionStage = if ($resumeChecksOnly) { 'checksPending' } else { 'actions' }
@@ -9168,8 +9348,10 @@ if ($outcome -eq 'updated' -and $null -ne $prodActions) {
             }
             if ($prodActions.history -and $result -cnotcontains 'history=ok') { Add-Light 'WARN' 'История обновлений' 'загрузка не записана в регистр истории; подробности в actions\result.txt' }
         }
+        Complete-DeployPipelineStep -Id $actionsStep
     } catch {
         $outcome = if ($resumeChecksOnly) { 'checksFailed' } else { 'actionsFailed' }
+        Complete-DeployPipelineStep -Id $actionsStep -Status failed
         $actionState = if ($actionClientStarted) { "Клиент действий вызван. Перед повтором сверь выполненные действия в регистре $($prodActions.done) и итог в $workActions." } else { 'Действия не запускались. Исправь причину остановки перед повтором.' }
         Add-Light 'FAIL' 'Действия после обновления' ("{0} {1}" -f $actionState, $_.Exception.Message)
     }
@@ -9210,6 +9392,7 @@ if ($outcome -eq 'updated') {
         Write-Line '  расширения не менялись: проверка применимости, канареечный вход и самопроверка не нужны' 'DarkGray'
     }
     else {
+        Start-DeployPipelineStep -Id apply-check
         # Проверка применимости расширений: только чтение, конфигуратор.
         $result = Invoke-Designer -BaseName $script:ProdBase -Command @('/CheckCanApplyConfigurationExtensions', '-AllExtensions') `
             -LogName 'checkcanapply.log' -TimeoutSec $timeoutLoadSec -Title 'Проверка применимости расширений'
@@ -9220,6 +9403,7 @@ if ($outcome -eq 'updated') {
         elseif ($result.ExitCode -eq 0) { Add-Light 'WARN' 'Проверка применимости' ("замечаний {0} (код 0), первое: {1}" -f $applyLines.Count, ($applyLines | Select-Object -First 1)) }
         elseif ($result.ExitCode -eq 101) { Add-Light 'WARN' 'Проверка применимости' ("замечаний {0}, первое: {1}" -f $applyLines.Count, ($applyLines | Select-Object -First 1)) }
         else { Add-Light 'FAIL' 'Проверка применимости' ("Конфигуратор {0} вернул код {1}. {2} Открой журнал {3} и проверь применимость расширений повторно после исправления." -f $script:ProdBase, $result.ExitCode, $result.Text, $result.Log) }
+        Complete-DeployPipelineStep -Id apply-check -Status $(if ($result.ExitCode -in @(0,101)) { 'done' } else { 'failed' })
         if ($null -ne $script:DeployReport -and $applyLines.Count -gt 0) {
             Add-GateOperationLine -Context $script:DeployReport -Text ("Журнал проверки применимости:`n" + ($applyLines -join "`n"))
         }
@@ -9239,9 +9423,11 @@ if ($outcome -eq 'updated') {
                     Write-Line "$title пропущен: нет доменной учётки или сохранённого пароля для этого входа."
                     continue
                 }
+                $canaryStep = $user.PipelineStep
+                Start-DeployPipelineStep -Id $canaryStep
                 $canaryFile = Join-Path $script:RunDir $fileName
                 try { $client = Invoke-ProdClient -Epf $canaryEpf -Parameter ("canary;out={0};wait=10" -f $canaryFile) -DoneFile $canaryFile -TimeoutSec $canaryTimeoutSec -Title $title -CanaryProfile $user }
-                catch { Add-Light 'FAIL' $title $_.Exception.Message; continue }
+                catch { Complete-DeployPipelineStep -Id $canaryStep -Status failed; Add-Light 'FAIL' $title $_.Exception.Message; continue }
                 if (-not $client.Done) { Add-Light 'FAIL' $title ("Проверочный клиент {0} за {1} с не записал {2}. Проверь вход указанного пользователя по журналу регистрации базы и повтори проверку входа." -f $script:ProdBase, $client.Seconds, $canaryFile) }
                 else {
                     $content = @(Get-Content -LiteralPath $canaryFile -Encoding UTF8)
@@ -9258,12 +9444,14 @@ if ($outcome -eq 'updated') {
                     }
                     else { Add-Light 'OK' $title ("вошёл за {0} с, расширения применились" -f $client.Seconds) }
                 }
+                Complete-DeployPipelineStep -Id $canaryStep -Status $(if ($light[$light.Count - 1].Status -eq 'FAIL') { 'failed' } else { 'done' })
             }
         }
         else { Add-Light 'WARN' 'Канареечный вход' "нет обработки $canaryEpf" }
 
         # Самопроверка только на чтение: write=0, post=0; формы - по настройке ProdSelfCheckForms.
         if (Test-Path -LiteralPath $selfCheckEpf) {
+            Start-DeployPipelineStep -Id selfcheck
             $selfDir = Join-Path $script:RunDir 'selfcheck'
             New-Item -ItemType Directory -Path $selfDir -Force | Out-Null
             $parameter = "selfcheck;out={0};docs=3;write=0;post=0" -f $selfDir
@@ -9305,8 +9493,9 @@ if ($outcome -eq 'updated') {
             elseif ($state -ne 'done') { Add-Light 'FAIL' 'Самопроверка на чтение' ("итог {0}: {1}" -f $state, (Get-Setting $resultTable 'message' '')) }
             elseif ($selfCheckErrors.Count -gt 0) { Add-Light 'WARN' 'Самопроверка на чтение' ($counts + '; ошибки перечислены в отчёте') }
             else { Add-Light 'OK' 'Самопроверка на чтение' $counts }
+            Complete-DeployPipelineStep -Id selfcheck -Status $(if ($light[$light.Count - 1].Status -eq 'FAIL') { 'failed' } else { 'done' })
         }
-        else { Add-Light 'WARN' 'Самопроверка на чтение' "нет обработки $selfCheckEpf" }
+        else { Complete-DeployPipelineStep -Id selfcheck -Status skipped; Add-Light 'WARN' 'Самопроверка на чтение' "нет обработки $selfCheckEpf" }
     }
 
     if ($Resume -and @($light | Where-Object { $_.Status -eq 'FAIL' }).Count -gt 0) {
@@ -9361,13 +9550,18 @@ Clear-ProdLocks
 # Вход без кода разрешения (#2) - сразу после снятия, до отчёта и статьи: только если базу закрывал этот запуск.
 $plainLogin = $null
 if ($null -ne $script:ProdClosedAt -or $script:SessionLockKept) {
+    if ($plainLoginTimeoutSec -gt 0) { Start-DeployPipelineStep -Id plain-login }
     $plainLogin = Test-ProdPlainLogin
+    if ($plainLoginTimeoutSec -gt 0) { Complete-DeployPipelineStep -Id plain-login -Status $(if ($plainLogin.Status -eq 'FAIL') { 'failed' } elseif ($plainLogin.Status -eq 'SKIP') { 'skipped' } else { 'done' }) }
     $plainColor = 'Green'
     if ($plainLogin.Status -eq 'FAIL') { $plainColor = 'Red' } elseif ($plainLogin.Status -ne 'OK') { $plainColor = 'Yellow' }
     Write-Line ("[{0}] Вход без кода разрешения: {1}" -f $plainLogin.Status, $plainLogin.Text) $plainColor
 }
 # ** Хлебников С.Ю. 20261120 конец
 
+if ($needExclusive -and $plainLoginTimeoutSec -gt 0 -and $null -eq $plainLogin) { Complete-DeployPipelineStep -Id plain-login -Status skipped }
+
+Start-DeployPipelineStep -Id report
 #region Отчёт об изменениях
 
 $reportTitle = "Обновление расширений {0} от {1}" -f $script:ProdBase, (Get-Date -Format 'dd.MM.yyyy HH:mm')
@@ -9509,7 +9703,9 @@ Write-Host ''
 Write-Line ("Отчёт: {0}" -f $articleFile)
 
 # Статья в базу знаний рабочей базы (справочник БЗ_СтатьиБазыЗнаний), если база не откачена к прежнему.
+Complete-DeployPipelineStep -Id report
 if ($outcome -eq 'updated' -and (Test-Path -LiteralPath $selfCheckEpf)) {
+    Start-DeployPipelineStep -Id article
     $kbDir = Join-Path $script:RunDir 'kbarticle'
     New-Item -ItemType Directory -Path $kbDir -Force | Out-Null
     $kbResult = Join-Path $kbDir 'result.txt'
@@ -9517,9 +9713,11 @@ if ($outcome -eq 'updated' -and (Test-Path -LiteralPath $selfCheckEpf)) {
         -DoneFile $kbResult -TimeoutSec 600 -Title 'Статья в базу знаний'
     $kbTable = Read-KeyValueFile $kbResult
     if ($client.Done -and [string](Get-Setting $kbTable 'status' '') -eq 'done') {
+        Complete-DeployPipelineStep -Id article
         Write-Line ("[OK]   Статья в базу знаний: {0}" -f (Get-Setting $kbTable 'message' $reportTitle)) 'Green'
     }
     else {
+        Complete-DeployPipelineStep -Id article -Status failed
         Write-Line ("[WARN] Статья в базу знаний: не записалась, {0}. Отчёт лежит в {1}, его можно вставить кнопкой обработки «Создать статью базы знаний»." -f (Get-Setting $kbTable 'message' 'нет результата'), $articleFile) 'Yellow'
     }
 }
@@ -9550,19 +9748,24 @@ elseif ($outcome -eq 'failed') {
         }
     }
 }
+if ($outcome -ne 'updated' -or -not (Test-Path -LiteralPath $selfCheckEpf)) { Complete-DeployPipelineStep -Id article -Status skipped }
 if ($mirrorNames.Count -gt 0) {
+    Start-DeployPipelineStep -Id mirror -Title 'Сохранение состояния расширений'
     # ** Хлебников С.Ю. 20261120 База уже открыта (#24): сбой выгрузки или чтения хеш-сумм исход обновления не меняет.
     try {
         if ($mode -ne 'asis') { foreach ($mirrorName in $mirrorNames) { $null = Update-Mirror -BaseName $script:ProdBase -Extension $mirrorName } }
         # Хеш-суммы рабочей после обновления: следующий запуск по ним увидит ручную загрузку («как есть»).
         Save-MirrorHashes -Names $mirrorNames.ToArray()
+        Complete-DeployPipelineStep -Id mirror
     }
     catch {
+        Complete-DeployPipelineStep -Id mirror -Status failed
         Write-Line ("[WARN] Выгрузка {0} после обновления не получилась: {1}. Обновление остаётся; следующее сравнение выгрузит рабочую заново." -f $script:ProdBase, $_.Exception.Message) 'Yellow'
     }
     # ** Хлебников С.Ю. 20261120 конец
 }
 
+Start-DeployPipelineStep -Id release-record
 # Обновили подготовленным или откатили его - подготовки больше нет. Не прошло и не откатывали - остаётся:
 # «Обновить подготовленным» можно повторить, подготовку - отменить.
 # Откат прошёл не полностью - подготовка остаётся с отметкой: следующий запуск покажет, что рабочую надо восстановить (#10).
@@ -9806,6 +10009,7 @@ if ($mode -eq 'rollback' -and $outcome -eq 'updated') {
         if ($UiChannel) { & (Join-Path $Root 'run.ps1') -Kit $kitDir -UiChannel $UiChannel @childConfig } else { & (Join-Path $Root 'run.ps1') -Kit $kitDir @childConfig }
     }
 }
+Complete-DeployPipelineStep -Id release-record
 $releaseOutcome = switch ($outcome) {
     'updated' {
         if (@($light | Where-Object { $_.Status -eq 'FAIL' }).Count -gt 0) { 'kept-after-failed-checks' }
@@ -9836,6 +10040,9 @@ catch {
 }
 finally {
     if ($null -ne $deployGuard) { $deployGuard.Dispose() }
+    if ($script:ShowDeployStages -and $script:DeployReportOutcome -and -not $UiStopState.Stopping) {
+        Close-DeployPipeline -Outcome $script:DeployReportOutcome
+    }
     if ($script:DeployReportOutcome -and -not $UiStopState.Stopping) { Complete-DeployReport $script:DeployReportOutcome }
 }
 } while ($false)

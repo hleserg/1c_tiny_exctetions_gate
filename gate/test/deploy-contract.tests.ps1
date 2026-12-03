@@ -17,6 +17,7 @@ function New-ContractDeployModule {
     return (New-Module -ArgumentList ($definitions -join "`n"), (Join-Path $ciRoot 'locks.ps1'), (Join-Path $ciRoot 'cluster-target.ps1'), (Join-Path $ciRoot 'ui.ps1') -ScriptBlock {
             param($Source, $LocksScript, $ClusterScript, $UiScript)
             . $UiScript
+            . (Join-Path (Split-Path -Parent $UiScript) 'deploy-pipeline.ps1')
             . $ClusterScript
             . $LocksScript
             . ([scriptblock]::Create($Source))
@@ -97,6 +98,16 @@ function New-ActionsKit {
 }
 
 @(
+    @{
+        Name = 'deploy-pipeline-overrun-and-downtime'
+        Text = 'Ночной выпуск: исчерпанный прогноз, сигнал внимания и простой базы'
+        Run = { & (Join-Path $ciRoot 'test/deploy-pipeline-cases.ps1') -Case overrun }
+    }
+    @{
+        Name = 'deploy-pipeline-clock-history'
+        Text = 'Две фазы, история, календарное время и вложенные ожидания выпуска'
+        Run = { & (Join-Path $ciRoot 'test/deploy-pipeline-cases.ps1') -Case history }
+    }
     @{
         Name = 'deploy-contract-cluster-alias'
         Text = 'Регистрация базы при обращении к кластеру по псевдониму'

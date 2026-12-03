@@ -6,6 +6,7 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -45,6 +46,7 @@ func isPseudoStep(name string) bool {
 // и плашка вердикта. Событие reset шлёт меню гейта, когда человек выбрал следующее действие: до своего плана
 // новый скрипт не должен показывать шаги и вердикт прошлого прогона. Журнал справа не трогается.
 func (m *model) resetRun() {
+	m.deploy = nil
 	m.steps = nil
 	m.pipe = nil
 	m.parallel = nil
@@ -259,6 +261,9 @@ func (m *model) touchActive() {
 }
 
 func (m *model) pipeFraction() float64 {
+	if m.deploy != nil {
+		return m.deploy.fraction()
+	}
 	if len(m.pipe) == 0 {
 		return 0
 	}
@@ -466,30 +471,49 @@ func (m model) timeText() string {
 	if m.eta == nil {
 		return text
 	}
-	left := max(0, int(m.eta.seconds-time.Since(m.eta.at).Seconds()+0.5))
-	if left == 0 && m.eta.unknown > 0 {
-		return fmt.Sprintf("%s · шагов без оценки: %d", text, m.eta.unknown)
+	age, unknown := max(0, time.Since(m.eta.at).Seconds()), m.eta.unknown
+	if m.prog != nil && m.eta.activeTitle != "" && m.eta.activeTitle == m.prog.title {
+		budget := m.eta.activeBudget
+		if budget <= 0 {
+			unknown = max(1, unknown)
+		} else if age >= budget {
+			unknown++
+		}
+		age = min(age, max(0, budget))
+	}
+	left := max(0, int(math.Ceil(m.eta.seconds-age)))
+	if left == 0 && unknown > 0 {
+		return fmt.Sprintf("%s · шагов без оценки: %d", text, unknown)
 	}
 	if left < 60 {
 		text += fmt.Sprintf(" · осталось около %d с", left)
 	} else {
 		text += fmt.Sprintf(" · осталось около %d мин", (left+30)/60)
 	}
-	if m.eta.unknown > 0 {
-		text += fmt.Sprintf(" по известным шагам. Без оценки ещё %d", m.eta.unknown)
+	if unknown > 0 {
+		text += fmt.Sprintf(" по известным шагам. Без оценки ещё %d", unknown)
 	}
 	return text
 }
 
 // В узком окне колонки шагов нет. Прогноз прогона остаётся над журналом.
 func (m model) narrowETA() string {
-	if m.width >= minWidthForSteps || m.eta == nil {
+	if m.width >= minWidthForSteps {
+		return ""
+	}
+	if m.deploy != nil {
+		return m.viewDeployPlan(m.width, max(5, m.height/3))
+	}
+	if m.eta == nil {
 		return ""
 	}
 	return wrapBlock(m.timeText(), m.width, styleDim)
 }
 
 func (m model) viewPipe(width, height int) string {
+	if m.deploy != nil {
+		return m.viewDeployPlan(width, height)
+	}
 	var b strings.Builder
 	done := 0
 	for _, n := range m.pipe {

@@ -38,9 +38,11 @@ type progressState struct {
 
 // runEta - оценка, сколько осталось всего прогона: секунды на момент at и шаги без статистики.
 type runEta struct {
-	seconds float64
-	unknown int
-	at      time.Time
+	seconds      float64
+	unknown      int
+	at           time.Time
+	activeTitle  string
+	activeBudget float64 // остаток оценки активного шага на момент at
 }
 
 type tickMsg time.Time
@@ -75,6 +77,7 @@ type model struct {
 	follow         bool
 	prog           *progressState
 	eta            *runEta
+	deploy         *deployPlan
 	started        time.Time
 	bar            progress.Model
 	spin           spinner.Model
@@ -185,6 +188,9 @@ func (m *model) appendEntry(e logEntry) {
 }
 
 func (m *model) trackStepAndVerdict(s string) {
+	if m.deploy != nil {
+		return
+	}
 	// Шаг - только строка с начала: строки с отступом (итог прошлого гейта в deploy) - справочные.
 	if found := stepLine.FindStringSubmatch(strings.TrimRight(s, " ")); found != nil && !strings.HasPrefix(s, " ") {
 		m.steps = append(m.steps, step{status: found[1], name: found[2]})
@@ -291,6 +297,7 @@ func (m *model) toggleAllFolds() {
 }
 
 func (m *model) layout() {
+	m.setDeployDialog()
 	// Шапка и подсказка - по строке, рамка журнала - ещё две, панель хода - пять.
 	bodyHeight := m.height - 4
 	if eta := m.narrowETA(); eta != "" {
@@ -329,6 +336,9 @@ func (m *model) openNextDialog() {
 		ev := m.queue[0]
 		m.queue = m.queue[1:]
 		m.dialog = newDialog(ev, m.width, m.height)
+		if m.deploy != nil {
+			m.layout()
+		}
 	}
 }
 
@@ -417,7 +427,12 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case eventMsg:
 		ev := msg.ev
 		m.lastOutput = time.Now()
+		if m.deploy != nil && m.deploy.ignoresEvent(ev.Kind) {
+			return m, nil
+		}
 		switch ev.Kind {
+		case "deployPlan":
+			m.receiveDeployPlan(ev)
 		case "sessions":
 			if m.dialog != nil && m.dialog.sessionList() && m.dialog.ev.ID == ev.ID {
 				m.dialog.ev.Lines = ev.Lines
@@ -466,10 +481,13 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.layout()
 		case "progress":
 			m.prog = &progressState{title: ev.Title, elapsed: ev.Elapsed, expected: ev.Expected, done: ev.Done, total: ev.Total, detail: ev.Detail, at: time.Now()}
-			if ev.Remaining != nil {
+			if ev.Remaining != nil && m.deploy == nil {
 				m.eta = nil
 				if *ev.Remaining >= 0 {
 					m.eta = &runEta{seconds: *ev.Remaining, unknown: ev.RemainingUnknown, at: time.Now()}
+					if ev.Expected > 0 {
+						m.eta.activeTitle, m.eta.activeBudget = ev.Title, ev.Expected-ev.Elapsed
+					}
 				}
 			}
 			var cmds []tea.Cmd
@@ -477,8 +495,10 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				// Новый шаг - новая полоса: старая не должна «отъезжать» назад к нулю.
 				m.barTitle = ev.Title
 				m.bar = progress.New(progress.WithGradient("#5A56E0", "#3EC7A0"), progress.WithoutPercentage())
-				m.markProgress(ev.Title)
-				cmds = append(cmds, m.syncOverall())
+				if m.deploy == nil {
+					m.markProgress(ev.Title)
+					cmds = append(cmds, m.syncOverall())
+				}
 			}
 			m.layout()
 			if f, ok := m.prog.fraction(); ok {
@@ -515,6 +535,10 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case exitMsg:
+		if m.deploy != nil && m.deploy.Phase != "finished" && m.deploy.interrupted.IsZero() {
+			m.deploy.interrupted = time.Now()
+			m.sub = nil
+		}
 		m.running = false
 		m.exitCode = msg.code
 		m.exitErr = msg.err
@@ -608,6 +632,12 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				// Полоса вопроса внизу: щелчок - по её кнопкам; колесо остаётся журналу.
 				return m.dialogMouse(m.dockedMouse(msg))
 			}
+			if m.dialog != nil && m.dialog.deployInput && msg.Button == tea.MouseButtonRight {
+				local := m.dockedMouse(msg)
+				if local.Y >= 0 {
+					return m.dialogMouse(local)
+				}
+			}
 			var cmd tea.Cmd
 			m.logView, cmd = m.logView.Update(msg)
 			m.follow = m.logView.AtBottom()
@@ -659,7 +689,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
-		if m.dialog != nil && m.dialog.docked() {
+		if d := m.dialog; d != nil && d.docked() && (!d.deployInput || key == "pgup" || key == "pgdown") {
 			switch msg.String() {
 			case "up", "down", "pgup", "pgdown", "home", "end":
 				var cmd tea.Cmd
@@ -965,6 +995,8 @@ func (m model) viewHeader() string {
 		state = styleOk.Render(" " + m.spin.View() + " работает ")
 	case m.starting:
 		state = styleAccent.Render(" запускается ")
+	case m.deploy != nil && !m.deploy.interrupted.IsZero():
+		state = styleWarn.Render(fmt.Sprintf(" итог не получен · код %d ", m.exitCode))
 	case badge != "":
 		state = badge
 		badge = ""

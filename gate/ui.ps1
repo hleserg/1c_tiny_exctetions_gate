@@ -15,6 +15,7 @@
 # {"kind":"close","restart":..} - просьба к ci.exe закрыться, когда скрипт кончится без ошибки, а с restart - и
 # сразу открыться заново (после обновления гейта: в папке уже новый ci.exe).
 
+$script:UiDeployPipelineActive = $false
 $script:UiOperation = Get-Variable -Name GateOperation -ValueOnly -ErrorAction SilentlyContinue # ** Хлебников С.Ю. 20261124
 if ($PSVersionTable.PSVersion.Major -lt 6 -and $env:PSModulePath) {
     & {
@@ -421,6 +422,7 @@ function Get-UiTelemetryOption {
 
 function Start-UiAskLog {
     param([string]$Header, [string]$Kind, [string[]]$Labels = @(), [bool]$Secret = $false)
+    if ($script:UiDeployPipelineActive) { Set-DeployPipelineWait -Kind operator -Active $true }
     $question = Get-UiTelemetryQuestion $Header $Kind $Secret
     $state = [pscustomobject]@{ Watch = [System.Diagnostics.Stopwatch]::StartNew(); Logged = $false
         WaitId = [guid]::NewGuid().ToString('N'); Owner = $script:UiOperation; Outcome = 'interrupted'; Selected = @() }
@@ -437,6 +439,7 @@ function Start-UiAskLog {
 function Stop-UiAskLog {
     param($State)
     if ($null -eq $State) { return }
+    if ($script:UiDeployPipelineActive) { Set-DeployPipelineWait -Kind operator -Active $false }
     $seconds = [int]$State.Watch.Elapsed.TotalSeconds
     if ($State.Owner) {
         Write-OperationEvent $State.Owner 'step' @{status='resumed';waitId=$State.WaitId;answer=$State.Outcome;selected=$State.Selected;elapsedSeconds=$seconds}
@@ -955,6 +958,7 @@ function Write-UiProgress {
     # Title - что идёт; Elapsed - секунд с начала; Expected - сколько шло обычно (0 - неизвестно);
     # Done и Total - сделано и всего (Total 0 - неизвестно); Detail - что именно сейчас.
     param([string]$Title, [double]$Elapsed, [double]$Expected = 0, [int]$Done = -1, [int]$Total = 0, [string]$Detail = '')
+    if ($script:UiDeployPipelineActive) { Publish-DeployPipeline -Heartbeat }
     if ($script:UiOperation) {
         # Частота локальных записей также ограничена: Write-UiProgress вызывается каждые 250 мс.
         $now = [DateTime]::UtcNow

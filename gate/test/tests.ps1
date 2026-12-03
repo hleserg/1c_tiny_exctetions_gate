@@ -76,7 +76,7 @@ function New-Sandbox {
     $dir = Join-Path $workRoot $Name
     foreach ($sub in @('bin', 'tools', 'inbox', 'fake')) { New-Item -ItemType Directory -Path (Join-Path $dir $sub) -Force | Out-Null }
     # ** Хлебников С.Ю. 20261123 Песочница содержит полный комплект удалённой приёмки.
-    foreach ($script in @('run.ps1', 'ui.ps1', 'stats.ps1', 'report.ps1', 'deploy.ps1', 'settings.ps1', 'nightly.ps1', 'unittests.ps1', 'unittests-cli.ps1', 'update.ps1', 'publish.ps1', 'operation-report.ps1', 'github.ps1', 'operations.ps1', 'delivery.ps1', 'delivery-parcel.ps1', 'delivery-designer.ps1', 'delivery-git.ps1', 'delivery-worker.ps1', 'cluster-target.ps1', 'canary-users.ps1', 'locks.ps1', 'post-update.ps1', 'timeline.ps1', 'selfcheck-compare.ps1')) {
+    foreach ($script in @('run.ps1', 'ui.ps1', 'deploy-pipeline.ps1', 'stats.ps1', 'report.ps1', 'deploy.ps1', 'settings.ps1', 'nightly.ps1', 'unittests.ps1', 'unittests-cli.ps1', 'update.ps1', 'publish.ps1', 'operation-report.ps1', 'github.ps1', 'operations.ps1', 'delivery.ps1', 'delivery-parcel.ps1', 'delivery-designer.ps1', 'delivery-git.ps1', 'delivery-worker.ps1', 'cluster-target.ps1', 'canary-users.ps1', 'locks.ps1', 'post-update.ps1', 'timeline.ps1', 'selfcheck-compare.ps1')) {
         Copy-Item -LiteralPath (Join-Path $ciRoot $script) -Destination $dir
     }
     # Объединение поставок (раздел 5.26): merge1c.exe рядом с fake1c.exe (собирает CI).
@@ -353,6 +353,56 @@ function Check-DeployCommon {
         $prod = $Result.ComState.bases.erp_base
         Check (-not [bool]$prod.scheduledJobsDenied) 'в конце осталась блокировка регламентных заданий рабочей'
         Check (-not [bool]$prod.sessionsDenied) 'в конце осталась блокировка начала сеансов рабочей'
+    }
+}
+
+function Check-DeployPipelineView {
+    param($Result, [hashtable]$Expected, [string[]]$Absent = @(), [string]$Confirmation = 'Это рабочая база', [switch]$DiscoveryOnly, [switch]$SessionWait)
+    $events = @($Result.Output | Where-Object { $_.StartsWith('@@ui:') } | ForEach-Object { $_.Substring(5) | ConvertFrom-Json })
+    $plans = @($events | Where-Object kind -eq 'deployPlan')
+    Check ($plans.Count -gt 0) 'ci.exe не получил план выпуска'
+    if (-not $plans.Count) { return }
+    if ($SessionWait) { Check (@($plans | Where-Object waitKind -eq 'sessions').Count -gt 0) 'ожидание завершения сеансов не появилось в плане' }
+    $last = $plans[-1]
+    Check ($plans[0].phase -eq 'discovery' -and $last.phase -eq 'finished') 'план не начался с разведки или не завершён'
+    Check (@($plans | Where-Object phase -eq 'finished').Count -eq 1) 'у попытки не один итоговый план'
+    Check (@($last.nodes | Where-Object { $_.status -in @('pending','active') }).Count -eq 0) 'в завершённом плане остались активные или ожидающие шаги'
+    $execution = @($plans | Where-Object phase -eq 'execution' | Select-Object -First 1)
+    if ($DiscoveryOnly) {
+        Check ($execution.Count -eq 0) 'при остановке на разведке был показан план записи'
+    } else {
+        $question = @($events | Where-Object { $_.kind -in @('text','confirm') -and $_.header -match $Confirmation } | Select-Object -First 1)
+        Check ($execution.Count -eq 1 -and $question.Count -eq 1 -and
+            [array]::IndexOf($events, $execution[0]) -lt [array]::IndexOf($events, $question[0])) 'точный план не появился до вопроса о записи в рабочую базу'
+    }
+    foreach ($pattern in $Expected.Keys) {
+        $nodes = @($last.nodes | Where-Object id -like $pattern)
+        Check ($nodes.Count -gt 0 -and @($nodes | Where-Object status -ne $Expected[$pattern]).Count -eq 0) ("этап {0}: ждали {1}, получили {2}" -f $pattern, $Expected[$pattern], (@($nodes | ForEach-Object status) -join ','))
+        if ($Expected[$pattern] -in @('done','failed')) {
+            $active = @($plans | Where-Object { @($_.nodes | Where-Object { $_.id -like $pattern -and $_.status -eq 'active' }).Count })
+            Check ($active.Count -gt 0) ("этап {0} ни разу не был активен" -f $pattern)
+        }
+    }
+    foreach ($pattern in $Absent) { Check (@($last.nodes | Where-Object id -like $pattern).Count -eq 0) ("лишний этап в плане: " + $pattern) }
+}
+
+function Check-DeployDowntime {
+    param($Result, $Record, [switch]$Own)
+    $frames = @($Result.Output | Where-Object { $_.StartsWith('@@ui:') -and $_.Contains('"deployPlan"') } | ForEach-Object { $_.Substring(5) | ConvertFrom-Json })
+    if (-not $frames.Count -or $null -eq $Record) { Check $false 'нет плана или журнала для сверки простоя'; return }
+    $closed = @($frames | Where-Object downtimeActive -eq $true)
+    if (-not $Own) {
+        Check (-not $closed.Count -and @($frames | Where-Object downtimeSeconds -ne 0).Count -eq 0 -and
+            -not $Record.PSObject.Properties['downtimeSec']) 'простой приписан запуску, который не закрывал вход'
+        return
+    }
+    Check ($closed.Count -gt 0 -and [bool]$Record.PSObject.Properties['downtimeSec']) 'в плане или журнале отсутствует собственная блокировка входа'
+    if (-not $closed.Count -or -not $Record.PSObject.Properties['downtimeSec']) { return }
+    $after = @($frames | Select-Object -Skip (1 + [array]::IndexOf($frames, $closed[-1])))
+    Check ($after.Count -gt 0 -and $after[-1].phase -eq 'finished') 'после открытия базы не получен итоговый план'
+    if ($after.Count) {
+        Check ([Math]::Abs($after[0].downtimeSeconds - $Record.downtimeSec) -le 1) 'показанный простой отличается от интервала закрытия в deploy.json'
+        Check (@($after | Where-Object downtimeSeconds -ne $after[0].downtimeSeconds).Count -eq 0) 'простой продолжает расти при открытой базе'
     }
 }
 
@@ -2392,6 +2442,7 @@ function Original-Save-ProcessWindows {
                 @{ Kind = 'many'; Header = 'внешние обработки'; Indexes = @(0) },
                 $deployRiskAnswer, $deployNameAnswer)
             Check-DeployCommon $r
+            Check-DeployPipelineView $r @{ 'compare-extensions'='done'; 'compare-processings'='done'; 'load-*'='done'; 'apply-*'='done'; 'processing-*'='done'; 'canary-admin'='done'; 'release-record'='done' } -Absent @('recovery','seal-prepared')
             Check ($r.ExitCode -eq 0) ("код возврата {0}, ждали 0" -f $r.ExitCode)
             $record = Get-DeployRecord $sb
             Check ($null -ne $record) 'нет deploy.json'
@@ -2493,6 +2544,22 @@ function Original-Save-ProcessWindows {
         }
     },
     @{
+        Name = 'deploy-downtime-foreign'
+        Text = 'Вход уже закрыт до выпуска: даже при обновлении расширения чужая блокировка остаётся, собственный простой равен нулю.'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name -Config $deployConfig
+            $com = New-ComState
+            $com.bases.erp_base.sessionsDenied = $true
+            $com.bases.erp_base.permissionCode = '0'
+            $r = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Com $com -Answers @(
+                @{ Kind='one'; Header='Обновление erp_base'; Item='^Обновить все' }, $deployRiskAnswer, $deployNameAnswer)
+            Check-DeployCommon $r -LocksExpected $false
+            Check ($r.ExitCode -eq 0 -and $r.ComState.bases.erp_base.sessionsDenied) 'подтверждённая ранее блокировка не сохранена'
+            Check-DeployDowntime $r (Get-DeployRecord $sb)
+        }
+    },
+    @{
         Name = 'deploy-sessions-lock'
         Text = 'обновление выбранных: в рабочей сеанс - блокировка начала сеансов, сеанс завершён, в конце блокировки сняты'
         Run = {
@@ -2505,6 +2572,7 @@ function Original-Save-ProcessWindows {
                 $deployRiskAnswer, $deployNameAnswer,
                 @{ Kind = 'one'; Header = 'В erp_base есть сеансы'; Item = 'Поставить блокировку' })
             Check-DeployCommon $r
+            Check-DeployDowntime $r (Get-DeployRecord $sb) -Own
             Check ($r.ExitCode -eq 0) ("код возврата {0}, ждали 0" -f $r.ExitCode)
             Check (@($r.ComLog | Where-Object { $_ -match 'TerminateSession 5$' }).Count -eq 1) 'сеанс рабочей не завершён'
             Check (@($r.ComLog | Where-Object { $_ -match 'TerminateSession 6$' }).Count -eq 0) 'завершён сеанс тестовой базы'
@@ -2531,6 +2599,7 @@ function Original-Save-ProcessWindows {
                 @{ Kind = 'text'; Header = 'На сколько минут'; Text = '15' },
                 @{ Kind = 'one'; Header = 'Пользователи erp_base предупреждены'; Wait = $true })
             Check-DeployCommon $r
+            Check-DeployDowntime $r (Get-DeployRecord $sb) -Own
             Check ($r.ExitCode -eq 0) ("код возврата {0}, ждали 0" -f $r.ExitCode)
             $lock = @($r.ComLog | Where-Object { $_ -match 'UpdateInfoBase erp_base .*sessionsDenied=1' } | Select-Object -First 1)
             Check ($lock.Count -eq 1) 'блокировку начала сеансов не ставили'
@@ -2741,6 +2810,44 @@ function Original-Save-ProcessWindows {
         }
     },
     @{
+        Name = 'deploy-pipeline-decline'
+        Text = 'ci.exe показывает разведку и полный план до ввода имени. Отмена оставляет запись и блокировки незапущенными.'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name -Config $deployConfig
+            $stats = Join-Path $sb 'stats'
+            $null = [IO.Directory]::CreateDirectory($stats)
+            $date = (Get-Date).AddDays(-1).ToString('yyyy-MM-dd HH:mm:ss')
+            [IO.File]::WriteAllLines((Join-Path $stats 'durations.csv'), [string[]]@(
+                'time;source;base;run;kind;ext;title;plan;fact;status;size;hour;platform'
+                "$date;deploy;erp_base;early;other;;Выгрузить обработки erp_temp_test;0;28;OK;0;0;"
+                "$date;deploy;erp_base;early;other;;Выгрузить обработки erp_base;0;467;OK;0;0;"
+            ), $utf8Bom)
+            $r = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Com (New-ComState) -Answers @(
+                @{Kind='one'; Header='Обновление erp_base'; Item='^Обновить все'},
+                $deployRiskAnswer, @{Kind='text'; Header='Это рабочая база'; Cancel=$true})
+            Check-DeployCommon $r -LocksExpected $false
+            Check-DeployPipelineView $r @{ preflight='done'; 'load-*'='notrun'; sessions='notrun' }
+            $frames = @($r.Output | Where-Object { $_.StartsWith('@@ui:') -and $_.Contains('"deployPlan"') } | ForEach-Object { $_.Substring(5) | ConvertFrom-Json })
+            $export = @($frames | Where-Object { @($_.nodes | Where-Object { $_.id -eq 'export-processings-prod' -and $_.status -eq 'active' }).Count } | Select-Object -First 1)
+            Check ($export.Count -eq 1) 'нет отдельного этапа выгрузки справочника рабочей'
+            if ($export.Count) {
+                $nodes = @($export[0].nodes)
+                $temp = $nodes | Where-Object id -eq 'export-processings-temp'
+                $prod = $nodes | Where-Object id -eq 'export-processings-prod'
+                $compare = $nodes | Where-Object id -eq 'compare-processings'
+                Check ($temp.status -eq 'done' -and $temp.expectedSeconds -eq 28 -and $prod.expectedSeconds -eq 467) 'прежние замеры выгрузок не привязаны к своим базам'
+                Check ($compare.status -eq 'pending' -and -not $compare.PSObject.Properties['expectedSeconds'] -and
+                    @($nodes | Where-Object status -eq 'active').Count -eq 1) 'выгрузка рабочей включена также во время сравнения'
+            }
+            Check ($r.ExitCode -eq 0 -and (Get-Calls $r @('/LoadCfg')).Count -eq 0 -and
+                @($r.ComLog | Where-Object { $_ -match 'UpdateInfoBase|TerminateSession' }).Count -eq 0) 'отказ в вопросе имени запустил запись или блокировки'
+            $view = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-StatusOnly' -Com (New-ComState)
+            Check-DeployCommon $view -LocksExpected $false
+            Check (@($view.Output | Where-Object { $_.StartsWith('@@ui:') -and $_.Contains('"deployPlan"') }).Count -eq 0) 'просмотр состояния показал план исполнения выпуска'
+        }
+    },
+    @{
         Name = 'deploy-denied-hours'
         Text = 'обновление рабочей в запретные часы: остановка до записи, в тексте - окно из настроек'
         Run = {
@@ -2755,6 +2862,7 @@ function Original-Save-ProcessWindows {
                 @{ Kind = 'many'; Header = 'необновлённые расширения'; Indexes = @(0) },
                 $deployRiskAnswer)
             Check ($r.ExitCode -ne 0) 'в запретные часы deploy не остановился'
+            Check-DeployPipelineView $r @{ preflight='failed' } -Absent @('load-*','confirm-base') -DiscoveryOnly
             Check ((Get-Calls $r @('/LoadCfg')).Count -eq 0) 'в запретные часы что-то загружено'
             $window = 'с {0:00}:00 до {1:00}:00' -f (($hourNow + 2) % 24), $hourNow
             Check (@($r.Output | Where-Object { $_.Contains('обновляем только ' + $window) }).Count -gt 0) ("нет объяснения с окном {0}" -f $window)
@@ -2824,8 +2932,12 @@ function Original-Save-ProcessWindows {
             $com.bases.erp_temp_test.doneActions = $ids
             [IO.File]::WriteAllLines((Join-Path $runDir 'actions.txt'),@("action=$($ids[0])|already","action=$($ids[1])|already",'status=ok'),$utf8)
             $com.bases.erp_base.actionTargets = @($sales,$keeper,$source) # ** Хлебников С.Ю. 20261124
-            $failedRun = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Com $com -Answers $answers -Fake @{ actions = @(@{ fail = $ids[1] }) }
+            $withSession = $com.Clone()
+            $withSession.sessions = @(@{ id=17; base='erp_base'; app='1CV8C'; user='Пользователь'; host='pc' })
+            $withSessionAnswers = $answers + @{ Kind='one'; Header='есть сеансы'; Item='^Поставить блокировку' }
+            $failedRun = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Com $withSession -Answers $withSessionAnswers -Fake @{ actions = @(@{ fail = $ids[1] }) }
             Check-DeployCommon $failedRun
+            Check-DeployPipelineView $failedRun @{ sessions='done'; actions='failed'; unlock='done' } -Absent @('load-*','apply-*','processing-*') -SessionWait
             Check ($failedRun.ExitCode -ne 0) 'частичное выполнение вернуло успех'
             # ** Хлебников С.Ю. 20261124 Проверяем окончательный статус и явную подсказку без повторной загрузки.
             $ends = @(Get-ChildItem -LiteralPath (Join-Path $sb 'deploy\operations') -Recurse -Filter '*-finish.json*' |
@@ -2839,6 +2951,7 @@ function Original-Save-ProcessWindows {
             Reset-FakeState $sb
             $retry = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Com $com -Answers $answers -Fake @{ actions = @(@{ already = @($ids[0]) }) }
             Check-DeployCommon $retry
+            Check-DeployPipelineView $retry @{ sessions='done'; actions='done'; unlock='done' } -Absent @('load-*','apply-*','processing-*')
             Check ($retry.ExitCode -eq 0) 'повтор действий вернул ошибку'
             $record = Get-DeployRecord $sb
             if ($null -ne $record) {
@@ -3162,6 +3275,7 @@ function Original-Save-ProcessWindows {
             Reset-FakeState $sb
             $resumed = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-Resume' -Com (New-ComState -ProdHash 'h2') -Answers @($deployNameAnswer)
             Check-DeployCommon $resumed
+            Check-DeployPipelineView $resumed @{ 'apply-check'='done'; 'selfcheck'='done'; 'release-record'='done' } -Absent @('load-*','apply-????????????????????','processing-*','actions')
             Check ($resumed.ExitCode -eq 0 -and (Get-Calls $resumed @('canary;')).Count -gt 0) 'канарейка оставленного выпуска не проверена повторно'
             Check (@($resumed.Calls | Where-Object { $_.Line -match '/LoadCfg|/UpdateDBCfg|regepf;|actions;in=' }).Count -eq 0) 'повтор проверки записал данные'
         }
@@ -3431,6 +3545,7 @@ function Original-Save-ProcessWindows {
                 $deployRiskAnswer, $deployNameAnswer,
                 @{ Kind = 'confirm'; Header = 'Откатить\?'; Yes = $true })
             Check-DeployCommon $r
+            Check-DeployPipelineView $r @{ 'apply-????????????????????'='failed'; recovery='done'; 'selfcheck'='notrun' }
             Check ($r.ExitCode -eq 1) ("код возврата {0}, ждали 1" -f $r.ExitCode)
             $record = Get-DeployRecord $sb
             if ($null -ne $record) { Check ($record.outcome -eq 'rolledBack') ("итог {0}, ждали rolledBack" -f $record.outcome) } else { Check $false 'нет deploy.json' }
@@ -3669,6 +3784,7 @@ function Original-Save-ProcessWindows {
                 @{ Kind = 'one'; Header = 'Подготовка обновления erp_base'; Item = '^Подготовить все' },
                 $deployRiskAnswer, $deployNameAnswer)
             Check-DeployCommon $first -LocksExpected $false
+            Check-DeployPipelineView $first @{ 'load-*'='done'; 'seal-prepared'='done' } -Absent @('sessions','apply-*','actions','article')
             Check ($first.ExitCode -eq 0) ("подготовка: код возврата {0}, ждали 0" -f $first.ExitCode)
             $preparedFile = Join-Path $sb 'deploy\prepared.json'
             Check (Test-Path -LiteralPath $preparedFile) 'подготовка не записала deploy\prepared.json'
@@ -3690,6 +3806,7 @@ function Original-Save-ProcessWindows {
                 $deployRiskAnswer, $deployNameAnswer,
                 @{ Kind = 'one'; Header = 'В erp_base есть сеансы'; Item = 'Поставить блокировку' })
             Check-DeployCommon $r
+            Check-DeployPipelineView $r @{ 'prepared-copies'='done'; 'apply-check'='done'; 'apply-????????????????????'='done' } -Absent @('load-*','take-*','seal-prepared')
             Check ($r.ExitCode -eq 0) ("код возврата {0}, ждали 0" -f $r.ExitCode)
             Check ((Get-Calls $r @('/LoadCfg')).Count -eq 0) '«подготовленным» что-то загружало'
             Check ((Get-Calls $r @('/DumpCfg', 'fake\erp_base')).Count -eq 0) '«подготовленным» снимало резервную копию: она сняла бы загруженную версию'
@@ -3823,10 +3940,11 @@ function Original-Save-ProcessWindows {
             $r = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-CancelPrepared' -Answers @(
                 @{ Kind = 'confirm'; Header = 'Вернуть расширения erp_base к применённым версиям'; Yes = $true })
             Check-DeployCommon $r -LocksExpected $false
+            Check-DeployPipelineView $r @{ 'confirm-cancel'='done'; 'undo-prepared'='done' } -Absent @('load-*','apply-*','sessions') -Confirmation 'Вернуть расширения'
             Check ($r.ExitCode -eq 0) ("отмена подготовки: код возврата {0}, ждали 0" -f $r.ExitCode)
             $loads = (Get-Calls $r @('/LoadCfg', '-Extension Адаптация', 'fake\erp_base'))
             Check ($loads.Count -eq 1) ("отмена: загрузок Адаптация в рабочую {0}, ждали 1 (резервная копия)" -f $loads.Count)
-            if ($loads.Count -eq 1) { Check ($loads[0].Line.Contains('\before\erp_base_Адаптация_')) 'отмена грузила не резервную копию' }
+            if ($loads.Count -eq 1) { Check ($loads[0].Line.Contains([IO.Path]::Combine('before', 'erp_base_Адаптация_'))) 'отмена грузила не резервную копию' }
             Check ((Get-Calls $r @('/UpdateDBCfg')).Count -eq 0) 'отмена подготовки обновила конфигурацию БД'
             Check ((Get-Calls $r @('/DeleteCfg')).Count -eq 0) 'отмена подготовки удаляла расширение'
             Check (@($r.ComLog | Where-Object { $_ -match '\tUpdateInfoBase |\tTerminateSession ' }).Count -eq 0) 'подготовка или её отмена меняли блокировки или завершали сеансы'
@@ -4164,6 +4282,8 @@ function Original-Save-ProcessWindows {
                 @{ Kind = 'many'; Header = 'внешние обработки'; Indexes = @(0) },
                 $deployRiskAnswer, $deployNameAnswer)
             Check-DeployCommon $r -LocksExpected $false
+            Check-DeployDowntime $r (Get-DeployRecord $sb)
+            Check-DeployPipelineView $r @{ 'processing-*'='done'; 'release-record'='done' } -Absent @('sessions','load-*','apply-*','canary-*','mirror')
             Check ($r.ExitCode -eq 0) ("код возврата {0}, ждали 0" -f $r.ExitCode)
             Check (@($r.ComLog | Where-Object { $_ -match 'UpdateInfoBase|TerminateSession' }).Count -eq 0) 'при «только обработки» трогали свойства или сеансы рабочей'
             if ($null -ne $r.ComState) { Check ([bool]$r.ComState.bases.erp_base.scheduledJobsDenied) 'снята чужая блокировка регламентных заданий' }
@@ -4206,6 +4326,7 @@ function Original-Save-ProcessWindows {
                 $deployNameAnswer,
                 @{ Kind = 'confirm'; Header = 'подтянуть изменения в темп'; Yes = $false })
             Check-DeployCommon $r
+            Check-DeployPipelineView $r @{ 'release-history'='done'; 'load-*'='done'; 'processing-*'='done'; 'release-record'='done' } -Absent @('verdict','take-*')
             Check ($r.ExitCode -eq 0) ("код возврата {0}, ждали 0" -f $r.ExitCode)
             $confirm = @($r.Output | Where-Object { $_.StartsWith('@@ui:') -and $_.Contains('Точно откатить') })
             Check ($confirm.Count -eq 1 -and $confirm[0].Contains($firstRecord.runId) -and $confirm[0].Contains('erp_base') -and $confirm[0].Contains('Восстановить') -and $confirm[0].Contains('Адаптация')) 'перед откатом не видны выпуск, база и состав возврата'
@@ -4216,7 +4337,7 @@ function Original-Save-ProcessWindows {
             }
             else { Check $false 'нет deploy.json отката' }
             $loads = (Get-Calls $r @('/LoadCfg', '-Extension Адаптация', 'fake\erp_base'))
-            Check ($loads.Count -eq 1 -and $loads[0].Line.Contains($firstRecord.runId + '\before\erp_base_Адаптация_')) 'откат грузил не резервную копию первого обновления'
+            Check ($loads.Count -eq 1 -and $loads[0].Line.Contains([IO.Path]::Combine($firstRecord.runId, 'before', 'erp_base_Адаптация_'))) 'откат грузил не резервную копию первого обновления'
             $reg = (Get-Calls $r @('ENTERPRISE', 'regepf', 'name=Печать.epf'))
             Check ($reg.Count -eq 1) 'прежняя версия обработки не записана обратно'
             if ($reg.Count -eq 1) {
