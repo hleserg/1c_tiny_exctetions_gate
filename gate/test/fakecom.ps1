@@ -330,6 +330,17 @@ function New-FakeComConnection {
             $enumManagers | Add-Member NoteProperty $entry.Name $manager
         }
     }
+    $constants = [pscustomobject]@{}
+    if ($null -ne $baseState -and $baseState.PSObject.Properties['bspRlsEnabled']) {
+        $rls = [pscustomobject]@{Value=$baseState.bspRlsEnabled;
+            ReadDenied=($baseState.PSObject.Properties['failBspRlsRead'] -and $baseState.failBspRlsRead)}
+        $rls | Add-Member ScriptMethod Get {
+            if ($this.ReadDenied) { throw 'Нет права чтения константы.' }
+            return $this.Value
+        }
+        $constants | Add-Member NoteProperty ОграничиватьДоступНаУровнеЗаписей $rls
+    }
+    $connection | Add-Member NoteProperty Constants $constants
     $enumMeta = [pscustomobject]@{ByName=$enumDescriptions}
     $enumMeta | Add-Member ScriptMethod Find { param($Name) return $this.ByName[$Name] }
     $metadata | Add-Member NoteProperty Enums $enumMeta

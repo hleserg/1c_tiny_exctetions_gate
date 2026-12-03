@@ -2941,6 +2941,8 @@ function Original-Save-ProcessWindows {
             $collision = @{catalog='Groups';name='New';ref='other-group';deleted=$true;folder=$false}
             $basisCard = @{catalog='Groups';name='Existing';ref=$basisRef;deleted=$false;folder=$false}
             $basis = @{group=$basisRef;enumeration='Kinds';allowed=$false}
+            $basisAllowed = $basis.Clone()
+            $basisAllowed.allowed = $true
             $exception = @{group=$basisRef;enumeration='Kinds';value='First';allowed=$true}
             $target.actionTargetEnums = @{Kinds=@('First')}
             foreach ($case in @(
@@ -2950,10 +2952,12 @@ function Original-Save-ProcessWindows {
                 @{Cards=@();Defaults=@($basis);Error='не подтверждено право БСП.*запрещено'}
                 @{Cards=@();Defaults=@($basis,$basis);Error='не подтверждено право БСП.*несколько строк'}
                 @{Cards=@();Defaults=@($basis);QueryError=$true;Error='Нет доступа к регистрам БСП'}
+                @{Cards=@();Defaults=@($basisAllowed);RlsOff=$true;Error='не подтверждено право БСП.*уровне записей выключено'}
             )) {
                 $target.actionTargets = @($person,$basisCard) + $case.Cards
                 $target.actionTargetDefaults = $case.Defaults
                 $target.failBspValueQuery = $case.ContainsKey('QueryError')
+                $target.bspRlsEnabled = -not $case.ContainsKey('RlsOff')
                 $blocked = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Com $com -Answers @($choice)
                 Check ($blocked.ExitCode -ne 0 -and ($blocked.Output -join ' ') -match $case.Error) ("Пропущено условие целевой базы: " + ($blocked.Output | Select-Object -Last 6))
                 Check (@($blocked.Calls | Where-Object { $_.Line -match 'actions;in=|/LoadCfg|/UpdateDBCfg' }).Count -eq 0) 'началась запись после провала условия'
@@ -2962,6 +2966,7 @@ function Original-Save-ProcessWindows {
             $target.actionTargets = @($person,$basisCard)
             $target.actionTargetDefaults = @($basis)
             $target.failBspValueQuery = $false
+            $target.bspRlsEnabled = $true
             $target.actionTargetExceptions = @($exception)
             $allowed = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Com $com -Answers @($choice,$deployNameAnswer)
             Check-DeployCommon $allowed

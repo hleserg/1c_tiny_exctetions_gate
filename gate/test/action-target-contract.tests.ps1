@@ -185,7 +185,7 @@ function Get-TestTargetContractHash {
         $deny.allowed = $false
         $exDeny = $exception.Clone()
         $exDeny.allowed = $false
-        $fixture = @{actionTargets=@($group);actionTargetEnums=@{Kinds=@('First','Second');OtherKinds=@('First')};doneActions=@()}
+        $fixture = @{actionTargets=@($group);bspRlsEnabled=$true;actionTargetEnums=@{Kinds=@('First','Second');OtherKinds=@('First')};doneActions=@()}
         $testCase = {
             param([array]$Defaults,[array]$Exceptions,[string]$Expected,[switch]$Tamper,[switch]$Unpinned)
             $fixture.actionTargetDefaults = $Defaults
@@ -233,7 +233,17 @@ function Get-TestTargetContractHash {
             & $testCase @($basis) @($bad) 'не булев'
             $fixture.failBspValueQuery = $true
             & $testCase @($basis) @() 'Нет доступа'
+            $fixture.bspRlsEnabled = $false
+            & $testCase @($basis) @() 'не подтверждено право БСП.*уровне записей выключено'
             $fixture.failBspValueQuery = $false
+            $fixture.bspRlsEnabled = 'true'
+            & $testCase @($basis) @() 'не булев'
+            $fixture.Remove('bspRlsEnabled')
+            & $testCase @($basis) @() 'не подтверждено право БСП.*ОграничиватьДоступНаУровнеЗаписей'
+            $fixture.bspRlsEnabled = $true
+            $fixture.failBspRlsRead = $true
+            & $testCase @($basis) @() 'не подтверждено право БСП.*нет права чтения константы'
+            $fixture.failBspRlsRead = $false
             & $testCase @($basis) @() 'SHA-256' -Tamper
             & $testCase @($basis) @() 'SHA-256' -Unpinned
             $fixture.doneActions = @('prior')

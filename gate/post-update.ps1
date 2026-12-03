@@ -197,6 +197,16 @@ function Assert-GateBspValueAllowed {
     param($Connection,$Member,$Metadata,$Rule,$Card,[string]$Id)
     $enumName = $Rule.Value.Enumeration
     $valueName = $Rule.Value.Name
+    $reason = "Действие {0}: не подтверждено право БСП для «{1}» на {2}.{3}" -f $Id,$Rule.LookupName,$enumName,$valueName
+    try {
+        $constants = & $Member $Connection 'Constants'
+        $rls = & $Member $constants 'ОграничиватьДоступНаУровнеЗаписей'
+        $enabled = & $Member $rls 'Get' @()
+    } catch {
+        throw ("{0}: не прочитана константа ОграничиватьДоступНаУровнеЗаписей: {1}" -f $reason,$_.Exception.Message)
+    }
+    if ($enabled -isnot [bool]) { throw ("{0}: значение константы ОграничиватьДоступНаУровнеЗаписей не булево." -f $reason) }
+    if (-not $enabled) { throw ("{0}: ограничение доступа на уровне записей выключено." -f $reason) }
     $enumerations = & $Member $Metadata 'Enums'
     $description = & $Member $enumerations 'Find' @($enumName)
     if ($null -eq $description) { throw ("Действие {0}: в целевой базе нет перечисления {1}." -f $Id,$enumName) }
@@ -221,7 +231,6 @@ function Assert-GateBspValueAllowed {
     $null = & $Member $query 'SetParameter' @('Значение',$value)
     $result = & $Member $query 'Execute' @()
     $rows = & $Member $result 'Select' @()
-    $reason = "Действие {0}: не подтверждено право БСП для «{1}» на {2}.{3}" -f $Id,$Rule.LookupName,$enumName,$valueName
     if (-not (& $Member $rows 'Next' @())) { throw ("{0}: отсутствует строка расчёта." -f $reason) }
     $byDefault = & $Member $rows 'ВсеРазрешены'
     $allowed = & $Member $rows 'Разрешено'
