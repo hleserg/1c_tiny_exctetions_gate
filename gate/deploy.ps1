@@ -4975,6 +4975,75 @@ function Get-GitDumpComparisonText {
         if ($xml.LastChild.NodeType -eq 'Whitespace') { $null = $xml.RemoveChild($xml.LastChild) }
         return $xml.OuterXml.Replace("`r`n", "`n")
     }
+    elseif ($Kind -eq 'rights') {
+        $ns.AddNamespace('ro', 'http://v8.1c.ru/8.2/roles')
+        if (-not $xml.SelectSingleNode('/ro:Rights', $ns)) { return $null }
+        $decl = $xml.FirstChild
+        if ($null -ne $decl -and $decl.NodeType -eq 'XmlDeclaration' -and $decl.Encoding -ieq 'utf-8') { $decl.Encoding = '' }
+        foreach ($child in @($xml.ChildNodes)) {
+            if ($child.NodeType -eq 'Whitespace') { $null = $xml.RemoveChild($child) }
+        }
+        # Конфигуратор выгружает блоки object, right и restrictionTemplate в собственном порядке.
+        # Перестановка по уникальным именам не меняет права; состав, значения, флаги и тексты RLS сверяются.
+        $objects = $xml.SelectNodes('/ro:Rights/ro:object', $ns)
+        $byObject = [Collections.Generic.SortedDictionary[string,System.Xml.XmlNode]]::new([StringComparer]::Ordinal)
+        foreach ($obj in $objects) {
+            $nameNodes = $obj.SelectNodes('ro:name', $ns)
+            if ($nameNodes.Count -ne 1 -or $nameNodes[0].HasAttributes -or $nameNodes[0].ChildNodes.Count -ne 1 -or $nameNodes[0].FirstChild.NodeType -ne 'Text') { return $null }
+            $objName = $nameNodes[0].InnerText
+            if (-not $objName -or $byObject.ContainsKey($objName)) { return $null }
+            $objCopy = $obj.CloneNode($true)
+            $rights = $objCopy.SelectNodes('ro:right', $ns)
+            if ($rights.Count -gt 0) {
+                $byRight = [Collections.Generic.SortedDictionary[string,System.Xml.XmlNode]]::new([StringComparer]::Ordinal)
+                foreach ($right in $rights) {
+                    $rNameNodes = $right.SelectNodes('ro:name', $ns)
+                    if ($rNameNodes.Count -ne 1 -or $rNameNodes[0].HasAttributes -or $rNameNodes[0].ChildNodes.Count -ne 1 -or $rNameNodes[0].FirstChild.NodeType -ne 'Text') { return $null }
+                    $rName = $rNameNodes[0].InnerText
+                    if (-not $rName -or $byRight.ContainsKey($rName)) { return $null }
+                    $byRight.Add($rName, $right.CloneNode($true))
+                }
+                if ($rights.Count -gt 1) {
+                    $ri = 0
+                    foreach ($sortedRight in $byRight.Values) {
+                        $null = $objCopy.ReplaceChild($sortedRight, $rights[$ri++])
+                    }
+                }
+            }
+            $byObject.Add($objName, $objCopy)
+        }
+        $oi = 0
+        foreach ($sortedObj in $byObject.Values) {
+            $null = $objects[$oi].ParentNode.ReplaceChild($sortedObj, $objects[$oi])
+            $oi++
+        }
+        $templates = $xml.SelectNodes('/ro:Rights/ro:restrictionTemplate', $ns)
+        if ($templates.Count -gt 0) {
+            $byTemplate = [Collections.Generic.SortedDictionary[string,System.Xml.XmlNode]]::new([StringComparer]::Ordinal)
+            foreach ($tmpl in $templates) {
+                $tNameNodes = $tmpl.SelectNodes('ro:name', $ns)
+                if ($tNameNodes.Count -ne 1 -or $tNameNodes[0].HasAttributes -or $tNameNodes[0].ChildNodes.Count -ne 1 -or $tNameNodes[0].FirstChild.NodeType -ne 'Text') { return $null }
+                $tName = $tNameNodes[0].InnerText
+                if (-not $tName -or $byTemplate.ContainsKey($tName)) { return $null }
+                $byTemplate.Add($tName, $tmpl.CloneNode($true))
+            }
+            if ($templates.Count -gt 1) {
+                $ti = 0
+                foreach ($sortedTmpl in $byTemplate.Values) {
+                    $null = $templates[$ti].ParentNode.ReplaceChild($sortedTmpl, $templates[$ti])
+                    $ti++
+                }
+            }
+        }
+        foreach ($element in $xml.SelectNodes('//*[* and not(text()[normalize-space()])]')) {
+            $children = @($element.ChildNodes)
+            if ($children.Where({ $_.NodeType -in @('Text', 'CDATA') }, 'First').Count) { continue }
+            foreach ($child in $children) {
+                if ($child.NodeType -eq 'Whitespace') { $null = $element.RemoveChild($child) }
+            }
+        }
+        return $xml.OuterXml.Replace("`r`n", "`n")
+    }
     elseif ($Kind -eq 'criterion') {
         $nodes = $xml.SelectNodes('/m:MetaDataObject/m:FilterCriterion/m:Properties/m:Type/v:Type', $ns)
         if ($nodes.Count -eq 0) { return $null }
@@ -5358,6 +5427,7 @@ function Get-GitDumpComparisonKind {
         if ($Local.ContainsKey($module) -and $Remote.ContainsKey($module)) { return 'module' }
         return 'document'
     }
+    if ($Path -match '^extensions/[^/]+/Roles/[^/]+/Ext/Rights\.xml$') { return 'rights' }
     if ($Path -match '^(?:extensions|processings)/[^/]+/.+\.xml$' -and
         $Path -notmatch '^extensions/[^/]+/Configuration\.xml$' -and
         $Path -notmatch '/Roles/[^/]+/Ext/Rights\.xml$') { return 'xml' }
