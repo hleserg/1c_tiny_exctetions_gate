@@ -4274,7 +4274,12 @@ function Get-TempSnapshot {
         $items = @()
         $folders = @{}
         $skipped = @()
-        if ($names.Count -gt 0) { Write-Line ("Выгружено расширений из {0}: {1} из {2}" -f $script:TempBase, $exported, $names.Count) }
+        $extItems = @{}
+        if ($names.Count -gt 0) {
+            Write-Line ("Выгружено расширений из {0}: {1} из {2}" -f $script:TempBase, $exported, $names.Count)
+            $extStates = Get-ExtensionStates -BaseName $script:TempBase -User $script:TempUser -Password $script:TempPassword
+            if ($extStates.Ok -and $null -ne $extStates.Items) { $extItems = $extStates.Items }
+        }
         if ($WithProcessings) {
             $taken = Add-GitProcessingSnapshot -Files $files -BaseName $script:TempBase -User $script:TempUser -Password $script:TempPassword `
                 -Root (Join-Path $Setup.Work 'processings') -EpfDir (Join-Path $script:RunDir 'epf') -Source 'temp'
@@ -4283,7 +4288,7 @@ function Get-TempSnapshot {
             $skipped = @($taken.Skipped)
             $prefixes.Add('processings/')
         }
-        return [pscustomobject]@{ Files = $files; Missing = $missing.ToArray(); Prefixes = $prefixes.ToArray(); Processings = $items; Folders = $folders; Skipped = $skipped }
+        return [pscustomobject]@{ Files = $files; Missing = $missing.ToArray(); Prefixes = $prefixes.ToArray(); Extensions = $extItems; Processings = $items; Folders = $folders; Skipped = $skipped }
     }
     finally {
         if ($script:UiChannelDir) { Send-UiEvent @{ kind = 'snapshot-extensions'; done = 0; total = 0 } }
@@ -4898,6 +4903,12 @@ function Get-GitFileSha256 {
     param([string]$Path)
     $sha = [System.Security.Cryptography.SHA256]::Create()
     try { return (-join @($sha.ComputeHash([System.IO.File]::ReadAllBytes($Path)) | ForEach-Object { $_.ToString('x2') })) } finally { $sha.Dispose() }
+}
+
+function Get-GitTextSha256 {
+    param([string]$Text)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { return (-join @($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($Text)) | ForEach-Object { $_.ToString('x2') })) } finally { $sha.Dispose() }
 }
 
 function Write-GitKitTarget {
@@ -5556,6 +5567,9 @@ function Get-GitSnapshotComparison {
             if ($null -eq $rec -or -not ($rec -is [System.Collections.IDictionary])) { continue }
             $extCommit = [string]$rec['commit']
             if (-not $extCommit -or $extCommit -eq $KnownCommit) { continue }
+            $extPrefix = 'extensions/' + $extName + '/'
+            $recPrint = [string]$rec['sourcePrint']
+            if ($recPrint -and $recPrint -ceq (Get-GitFolderPrint $KnownFiles $extPrefix)) { continue }
             $extFiles = $null
             if ($commitCache.ContainsKey($extCommit)) { $extFiles = $commitCache[$extCommit] }
             else {
@@ -5565,7 +5579,6 @@ function Get-GitSnapshotComparison {
             }
             if ($null -eq $extFiles) { continue }
             if (-not $clonedKnown) { $knownSource = $KnownFiles.Clone(); $clonedKnown = $true }
-            $extPrefix = 'extensions/' + $extName + '/'
             foreach ($k in @($knownSource.Keys)) {
                 if (([string]$k).StartsWith($extPrefix, [StringComparison]::Ordinal)) { $knownSource.Remove($k) }
             }
@@ -5580,6 +5593,44 @@ function Get-GitSnapshotComparison {
     $head = $known
     if (-not [object]::ReferenceEquals($knownSource, $HeadFiles)) {
         $head = Get-GitDumpComparisonFiles $Setup $Local $localShas $HeadFiles $cache
+    }
+    # Если в базе совпадают и HashSum (конфигурация БД через COM), и dumpSha256 (отпечаток выгрузки редактируемой
+    # конфигурации /DumpConfigToFiles сразу после загрузки гейтом), ручных правок не было даже без F7 (Ctrl+S):
+    # переформатирование XML Конфигуратором не даёт ложный PR. При совпадении sourcePrint с main перезагрузка не нужна.
+    if ($null -ne $State -and $null -ne $Snapshot -and $State.Contains('loadedExtensions') -and $State['loadedExtensions'].Count -gt 0 -and
+        $null -ne $Snapshot.PSObject.Properties['Extensions'] -and $null -ne $Snapshot.Extensions -and $Snapshot.Extensions.Count -gt 0) {
+        $extHeadIsSameRef = [object]::ReferenceEquals($known, $head)
+        $extKnownCloned = $false
+        $extHeadCloned = $false
+        foreach ($extName in @($State['loadedExtensions'].Keys)) {
+            $rec = $State['loadedExtensions'][$extName]
+            if ($null -eq $rec -or -not ($rec -is [System.Collections.IDictionary])) { continue }
+            $recHash = [string]$rec['hash']
+            $recDumpSha = ([string]$rec['dumpSha256']).ToLowerInvariant()
+            $recPrint = [string]$rec['sourcePrint']
+            if (-not $recHash -or $recDumpSha -notmatch '^[0-9a-f]{64}$' -or -not $Snapshot.Extensions.ContainsKey($extName)) { continue }
+            $curExt = $Snapshot.Extensions[$extName]
+            $curHash = if ($null -ne $curExt -and $null -ne $curExt.PSObject.Properties['Hash']) { [string]$curExt.Hash } else { '' }
+            if (-not $curHash -or $curHash -cne $recHash) { continue }
+            $prefix = 'extensions/' + $extName + '/'
+            if (-not (Get-GitFolderPrint $KnownFiles $prefix) -and -not (Get-GitFolderPrint $HeadFiles $prefix)) { continue }
+            $localRel = Get-GitRelativeFiles $localShas ('extensions/' + $extName)
+            if ($localRel.Count -eq 0) { continue }
+            $curDumpSha = Get-GitTextSha256 (Get-GitFolderPrint $localShas $prefix)
+            if ($curDumpSha -cne $recDumpSha) { continue }
+            if (-not $extKnownCloned) { $known = $known.Clone(); $extKnownCloned = $true }
+            foreach ($rel in (Get-GitRelativeFiles $known ('extensions/' + $extName)).Keys) { $known.Remove($prefix + $rel) }
+            foreach ($rel in $localRel.Keys) { $known[$prefix + $rel] = $localRel[$rel] }
+            $publishedVersion = $true
+            $headPrint = Get-GitFolderPrint $HeadFiles $prefix
+            if ($recPrint -and $recPrint -ceq $headPrint) {
+                if ($extHeadIsSameRef -or -not $extHeadCloned) { $head = $head.Clone(); $extHeadCloned = $true; $extHeadIsSameRef = $false }
+                foreach ($rel in (Get-GitRelativeFiles $head ('extensions/' + $extName)).Keys) { $head.Remove($prefix + $rel) }
+                foreach ($rel in $localRel.Keys) { $head[$prefix + $rel] = $localRel[$rel] }
+            }
+            $shortHash = if ($recHash.Length -gt 12) { $recHash.Substring(0, 12) } else { $recHash }
+            Write-RunLog ("git: расширение {0} по HashSum ({1}) и дампу ({2}) совпадает с загруженным гейтом" -f $extName, $shortHash, $recDumpSha.Substring(0, 12))
+        }
     }
     # Если бинарный файл обработки в базе по SHA-256 побайтно совпадает с тем, что сам гейт записал в temp,
     # ручных правок исходников в базе точно нет. Если и в main папка не менялась, повторная сборка не нужна.
@@ -6124,7 +6175,7 @@ function Invoke-GitImport {
         Save-GitImportResult -Setup $Setup -Ran $true -Run $fresh[0].Name -Code $runCode -Note ('загрузилось не всё: ' + ($notLoaded -join ', ')) -Outcome 'partial' -Commit $head.Sha
     }
     else {
-        Save-GitLoadedObjects -Setup $Setup -State $State -RunDir $fresh[0].FullName -RunId $fresh[0].Name -Commit $head.Sha -HeadFiles $headFiles -ToLoad $toLoad.ToArray() -Verdict $result -SkipExtensions
+        Save-GitLoadedObjects -Setup $Setup -State $State -RunDir $fresh[0].FullName -RunId $fresh[0].Name -Commit $head.Sha -HeadFiles $headFiles -ToLoad $toLoad.ToArray() -Verdict $result
         Set-GitLoaded -Setup $Setup -State $State -Commit $head.Sha -Run $fresh[0].Name
         Write-Line ("{0} теперь на {1}, коммит {2} (прогон {3}, вердикт {4})." -f $script:TempBase, $Setup.Branch, (Get-GitShort $head.Sha), $fresh[0].Name, $result.verdict) 'Green'
         Save-GitImportResult -Setup $Setup -Ran $true -Run $fresh[0].Name -Code $runCode -Note ('загрузка из git, коммит ' + (Get-GitShort $head.Sha)) -Outcome 'loaded' -Commit $head.Sha
@@ -6534,13 +6585,58 @@ function Save-GitLoadedObjects {
             elseif ($entry.Kind -eq 'processing') { $wantedProc += $entry }
         }
     }
+    $checkedExtensions = $null
+    if ($null -ne $Verdict) {
+        $cs = Get-UiField $Verdict 'checkedState' $null
+        if ($null -ne $cs -and [bool](Get-UiField $cs 'ok' $false)) { $checkedExtensions = Get-UiField $cs 'extensions' $null }
+    }
+    else {
+        $csFile = Join-Path $RunDir 'checked-state.json'
+        if (Test-Path -LiteralPath $csFile) {
+            try {
+                $cs = [System.IO.File]::ReadAllText($csFile, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF) | ConvertFrom-Json
+                if ($null -ne $cs -and [bool](Get-UiField $cs 'ok' $false)) { $checkedExtensions = Get-UiField $cs 'extensions' $null }
+            }
+            catch { Write-RunLog ("git: checked-state.json прогона {0} не прочитан: {1}" -f $RunId, $_.Exception.Message) }
+        }
+    }
     $changed = $false
     if (-not $SkipExtensions) {
         foreach ($item in $items) {
             if (-not [bool](Get-UiField $item 'loaded' $false)) { continue }
             $name = [string](Get-UiField $item 'name' '')
             if (-not $name -or -not $wantedExt.ContainsKey($name)) { continue }
-            $State['loadedExtensions'][$name] = [ordered]@{ commit = $Commit; sourcePrint = (Get-GitFolderPrint $HeadFiles ('extensions/' + $name + '/')) }
+            $extHash = [string](Get-UiField $item 'loadedHash' '')
+            if (-not $extHash -and $null -ne $checkedExtensions) {
+                $extEntry = Get-UiField $checkedExtensions $name $null
+                if ($null -ne $extEntry) { $extHash = [string](Get-UiField $extEntry 'hash' '') }
+            }
+            $extRecord = [ordered]@{ commit = $Commit; sourcePrint = (Get-GitFolderPrint $HeadFiles ('extensions/' + $name + '/')) }
+            if ($extHash) {
+                $extDumpSha = ''
+                $extDumpDir = Join-Path (Join-Path $Setup.Work 'extensions') $name
+                try {
+                    $postDump = Update-DumpDir -BaseName $script:TempBase -Extension $name -Dir $extDumpDir
+                    if ($postDump.Ok) {
+                        $postFiles = @{}
+                        $extPrefix = 'extensions/' + $name + '/'
+                        Add-GitSnapshotFiles -Files $postFiles -Dir $postDump.Dir -Prefix $extPrefix
+                        if ($postFiles.Count -gt 0) {
+                            $postShas = @{}
+                            foreach ($postPath in $postFiles.Keys) { $postShas[$postPath] = Get-GitBlobSha ([System.IO.File]::ReadAllBytes($postFiles[$postPath])) }
+                            $extDumpSha = Get-GitTextSha256 (Get-GitFolderPrint $postShas $extPrefix)
+                        }
+                    }
+                }
+                catch {
+                    Write-RunLog ("git: контрольный дамп расширения {0} после загрузки не снят: {1}" -f $name, $_.Exception.Message)
+                }
+                if ($extDumpSha) {
+                    $extRecord['hash'] = $extHash
+                    $extRecord['dumpSha256'] = $extDumpSha
+                }
+            }
+            $State['loadedExtensions'][$name] = $extRecord
             $changed = $true
         }
     }
@@ -6591,7 +6687,16 @@ function Set-GitLoaded {
     $State['commit'] = $Commit
     $State['how'] = 'load'
     $State['run'] = $Run
-    $State['loadedExtensions'] = [hashtable]::new([StringComparer]::Ordinal)
+    $keptExt = [hashtable]::new([StringComparer]::Ordinal)
+    if ($State.Contains('loadedExtensions') -and $null -ne $State['loadedExtensions']) {
+        foreach ($extName in @($State['loadedExtensions'].Keys)) {
+            $rec = $State['loadedExtensions'][$extName]
+            if ($null -ne $rec -and ($rec -is [System.Collections.IDictionary]) -and [string]$rec['hash'] -and [string]$rec['dumpSha256']) {
+                $keptExt[$extName] = $rec
+            }
+        }
+    }
+    $State['loadedExtensions'] = $keptExt
     if ([string]$State['pendingCommit']) {
         foreach ($name in @('pendingBranch', 'pendingUrl', 'pendingCommit')) { $State[$name] = '' }
         $State['pendingNumber'] = 0
