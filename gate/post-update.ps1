@@ -78,6 +78,15 @@ function Assert-ActionResult {
 }
 
 # ** Хлебников С.Ю. 20261203 Однозначная действующая карточка. Возвращаем типизированную ссылку для проверки связей.
+function Get-GateExpectedUuid {
+    param($Rule,[string]$Id)
+    $expected = [guid]::Empty
+    if (-not [guid]::TryParseExact([string]$Rule['ExpectedRef'],'D',[ref]$expected) -or $expected -eq [guid]::Empty) {
+        throw ("Действие {0}: для {1} «{2}» нужен подтверждённый UUID в ExpectedRef." -f $Id,$Rule['Catalog'],$Rule['LookupName'])
+    }
+    return $expected
+}
+
 function Get-GateTargetCard {
     param($Connection,$Member,$Metadata,$Rule,[string]$Id)
     $catalog = [string]$rule['Catalog']
@@ -87,9 +96,7 @@ function Get-GateTargetCard {
     }
     if ($rule['ParentName']) { throw ("Действие {0}: для LookupName не задаётся ParentName." -f $id) }
     $expected = [guid]::Empty
-    if ($rule.Contains('ExpectedRef') -and (-not [guid]::TryParseExact([string]$rule['ExpectedRef'],'D',[ref]$expected) -or $expected -eq [guid]::Empty)) {
-        throw ("Действие {0}: для {1} «{2}» нужен подтверждённый UUID в ExpectedRef." -f $id,$catalog,$lookup)
-    }
+    if ($rule.Contains('ExpectedRef')) { $expected = Get-GateExpectedUuid $rule $Id }
     $catalogs = & $member $metadata 'Catalogs'
     $description = & $member $catalogs 'Find' @($catalog)
     if ($null -eq $description) { throw ("Действие {0}: справочника {1} нет в рабочей базе." -f $id,$catalog) }
@@ -100,9 +107,15 @@ function Get-GateTargetCard {
     $null = & $member $query 'SetParameter' @('Имя', $lookup)
     $result = & $member $query 'Execute' @()
     $rows = & $member $result 'Select' @()
-    if (-not (& $member $rows 'Next' @())) { throw ("Действие {0}: в справочнике {1} нет элемента «{2}»." -f $id,$catalog,$lookup) }
+    $found = & $member $rows 'Next' @()
+    if ($Rule['Expectation'] -ceq 'Absent') {
+        if ($found) { throw ("Действие {0}: в справочнике {1} уже есть запись с именем «{2}»." -f $Id,$catalog,$lookup) }
+        return
+    }
+    if (-not $found) { throw ("Действие {0}: в справочнике {1} нет элемента «{2}»." -f $id,$catalog,$lookup) }
     $inactive = (& $member $rows 'Удалена') -or (& $member $rows 'Папка')
     $card = & $member $rows 'Карточка'
+    if ($null -eq $card) { throw ("Действие {0}: справочник {1} не вернул ссылку для найденной карточки." -f $Id,$catalog) }
     if (& $member $rows 'Next' @()) { throw ("Действие {0}: найдено несколько записей {1} с именем «{2}»." -f $id,$catalog,$lookup) }
     if ($inactive) { throw ("Действие {0}: «{1}» в справочнике {2} помечена на удаление или это папка." -f $id,$lookup,$catalog) }
     if ($expected -ne [guid]::Empty) {
@@ -140,6 +153,45 @@ function Assert-GateTargetRelation {
 }
 # ** Хлебников С.Ю. 20261203 конец
 
+# ** Хлебников С.Ю. 20261203 Отсутствие исходного членства проверяется также после переименования группы или профиля.
+function Assert-GateNoDirectMember {
+    param($Connection,$Member,$Metadata,$Rule,[string]$Id)
+    $link = $Rule['Link']
+    $person = $Rule['Member']
+    $catalog = [string]$Rule['Catalog']
+    $table = [string]$person['Table']
+    $field = [string]$person['Field']
+    $linkedField = [string]$link['Field']
+    foreach ($name in @($catalog,$link['Catalog'],$table,$field,$linkedField)) {
+        if ($name -cnotmatch '^[\p{L}_][\p{L}\p{Nd}_]*$') { throw ("Действие {0}: неверное имя метаданных в NoDirectMember." -f $Id) }
+    }
+    if ([string]::IsNullOrWhiteSpace($Rule['LookupName']) -or [string]::IsNullOrWhiteSpace($link['LookupName'])) {
+        throw ("Действие {0}: в NoDirectMember нужны точные имена исходной и связанной карточек." -f $Id)
+    }
+    $personRef = Get-GateTargetCard $Connection $Member $Metadata $person $Id
+    $catalogs = & $Member $Connection 'Catalogs'
+    $text = "ВЫБРАТЬ ПЕРВЫЕ 1 Состав.Ссылка ИЗ Справочник.$catalog.$table КАК Состав
+        ГДЕ Состав.$field = &Участник
+        И (Состав.Ссылка = &ИсходнаяКарточка ИЛИ Состав.Ссылка.Наименование = &ИмяКарточки
+        ИЛИ Состав.Ссылка.$linkedField = &СвязаннаяКарточка ИЛИ Состав.Ссылка.$linkedField.Наименование = &ИмяСвязи)"
+    $query = & $Member $Connection 'NewObject' @('Query',$text)
+    foreach ($entry in @(@{Parameter='ИсходнаяКарточка';Item=$Rule},@{Parameter='СвязаннаяКарточка';Item=$link})) {
+        $manager = & $Member $catalogs $entry.Item['Catalog']
+        $uuid = & $Member $Connection 'NewObject' @('UUID',(Get-GateExpectedUuid $entry.Item $Id).ToString())
+        $reference = & $Member $manager 'GetRef' @($uuid)
+        if ($null -eq $reference) { throw ("Действие {0}: справочник {1} не вернул ссылку по UUID." -f $Id,$entry.Item['Catalog']) }
+        $null = & $Member $query 'SetParameter' @($entry.Parameter,$reference)
+    }
+    $null = & $Member $query 'SetParameter' @('Участник',$personRef)
+    $null = & $Member $query 'SetParameter' @('ИмяКарточки',$Rule['LookupName'])
+    $null = & $Member $query 'SetParameter' @('ИмяСвязи',$link['LookupName'])
+    $result = & $Member $query 'Execute' @()
+    if (-not (& $Member $result 'IsEmpty' @())) {
+        throw ("Действие {0}: найдено прямое членство для исходной карточки «{1}» или её профиля «{2}». Проверьте сопоставление." -f $Id,$Rule['LookupName'],$link['LookupName'])
+    }
+}
+# ** Хлебников С.Ю. 20261203 конец
+
 function Get-GatePinnedTargets {
     param([string]$Id,[string]$Hash,[string]$Json)
     if (-not $Json) { throw ("Действие {0}: в профиле отсутствует контракт адресатов проверенного действия." -f $Id) }
@@ -165,13 +217,30 @@ function Get-GatePinnedTargets {
                 }
                 $rule[$prop.Name] = $related
             } else {
-                if ($prop.Name -notin @('Catalog','LookupName','ExpectedRef','TargetServer','TargetBase','WhenPending') -or $prop.Value -isnot [string]) {
+                if ($prop.Name -notin @('Catalog','LookupName','ExpectedRef','TargetServer','TargetBase','WhenPending','Expectation') -or $prop.Value -isnot [string]) {
                     throw ("Действие {0}: неверное поле контракта адресатов {1}." -f $Id,$prop.Name)
                 }
                 $rule[$prop.Name] = $prop.Value
             }
         }
         if (-not $rule['Catalog'] -or -not $rule['LookupName']) { throw ("Действие {0}: контракту нужны Catalog и LookupName." -f $Id) }
+        if ($rule.Contains('Expectation')) {
+            switch -CaseSensitive ($rule.Expectation) {
+                'NoDirectMember' {
+                    if (-not $rule.Contains('Link') -or -not $rule.Contains('Member')) {
+                        throw ("Действие {0}: NoDirectMember требует Link и Member." -f $Id)
+                    }
+                    $null = Get-GateExpectedUuid $rule $Id
+                    $null = Get-GateExpectedUuid $rule.Link $Id
+                }
+                'Absent' {
+                    if ($rule.Contains('ExpectedRef') -or $rule.Contains('Link') -or $rule.Contains('Member')) {
+                        throw ("Действие {0}: Absent проверяет все записи по имени, для него нельзя задавать ExpectedRef, Link или Member." -f $Id)
+                    }
+                }
+                default { throw ("Действие {0}: неизвестная проверка Expectation «{1}»." -f $Id,$rule.Expectation) }
+            }
+        }
         $rule
     }
 }
@@ -209,6 +278,11 @@ function Assert-GateActionTargets {
     foreach ($id in $Ids) {
         if ((-not $Rules.ContainsKey($id) -and -not $Pins.ContainsKey($id)) -or (& $completed $id)) { continue }
         $targets = @($Rules[$id] | Where-Object { $null -ne $_ })
+        foreach ($localRule in $targets) {
+            if ($localRule -is [System.Collections.IDictionary] -and $localRule.Contains('Expectation')) {
+                throw ("Действие {0}: Expectation допускается только в закреплённом по SHA-256 ContractJson." -f $id)
+            }
+        }
         $contracts = @($targets | Where-Object { $_ -is [System.Collections.IDictionary] -and $_.Contains('ContractJson') })
         if ($contracts.Count -or $Pins.ContainsKey($id)) {
             if (-not $Pins.ContainsKey($id)) { throw ("Действие {0}: проверенный исполнитель не закрепил SHA-256 адресатов." -f $id) }
@@ -247,6 +321,10 @@ function Assert-GateActionTargets {
             if (($rule.Contains('ExpectedRef') -or $rule.Contains('Link') -or $rule.Contains('Member')) -and -not $lookup) { throw ("Действие {0}: ExpectedRef, Link и Member требуют LookupName." -f $id) }
             # ** Хлебников С.Ю. 20261203 НайтиПоНаименованию без родителя может вернуть и помеченный одноимённый элемент.
             if ($lookup) {
+                if ($rule['Expectation'] -ceq 'NoDirectMember') {
+                    Assert-GateNoDirectMember $Connection $member $metadata $rule $id
+                    continue
+                }
                 $card = Get-GateTargetCard $Connection $member $metadata $rule $id
                 foreach ($kind in @('Link','Member')) {
                     if ($rule.Contains($kind)) { Assert-GateTargetRelation $Connection $member $metadata $rule $card $id $kind }

@@ -2896,6 +2896,69 @@ function Original-Save-ProcessWindows {
         }
     },
     @{
+        Name = 'deploy-target-absence'
+        Text = 'Выполнить только проверенные действия: целевые условия перед записью даже после already в тестовой, пропуск по собственной квитанции рабочей базы.'
+        Run = {
+            param($Name)
+            $id = '20261201-02-Замена'
+            $old = '20261201-01-Исходное'
+            $groupRef = '10000000-0000-4000-8000-000000000001'
+            $profileRef = '20000000-0000-4000-8000-000000000002'
+            $rules = @(
+                @{Expectation='NoDirectMember';Catalog='Groups';LookupName='Source';ExpectedRef=$groupRef
+                    Link=@{Field='Profile';Catalog='Profiles';LookupName='Source';ExpectedRef=$profileRef}
+                    Member=@{Table='Users';Field='User';Catalog='Users';LookupName='Person'}}
+                @{Expectation='Absent';Catalog='Groups';LookupName='New'}
+            )
+            foreach ($rule in $rules) { $rule.WhenPending=$old; $rule.TargetServer=$deployConfig.Server; $rule.TargetBase=$deployConfig.ProdBase }
+            $json = ConvertTo-Json -InputObject $rules -Depth 5 -Compress
+            $config = $deployConfig.Clone()
+            $config.ActionsRegister = 'ВыполненныеДействия'
+            $config.DeployActionTargets = @{$id=@{ContractJson=$json};$old=@{RetiredBy=$id}}
+            $sb = New-Sandbox $Name -Config $config
+            $runDir = Join-Path $sb 'runs\20261201-090000'
+            $actions = New-Item -ItemType Directory -Path (Join-Path $runDir 'actions') -Force
+            $epf = Join-Path $actions.FullName 'ДействияПослеОбновления.epf'
+            [IO.File]::WriteAllBytes($epf,[byte[]]@(65,66))
+            $proof = @{ ids=@($id);sha256=(Get-FileHash -LiteralPath $epf).Hash;commit='';branch=''
+                done=$config.ActionsRegister;history='';targetRuleHashes=@{$id=(Get-TestTargetContractHash $json)} }
+            $checked = @{ok=$true;extensions=@{'Адаптация'=@{hash='h2'};'Доработки'=@{hash='hd'}};processings=@{}}
+            $verdict = @{baseKey='erp_temp_test';verdict='GREEN';kit='';steps=@();kitDecision='';gateVersion='test'
+                checkedState=$checked;requestedActionIds=@($id);verifiedActions=$proof;kitProcessings=@()}
+            [IO.File]::WriteAllText((Join-Path $runDir 'verdict.json'),($verdict | ConvertTo-Json -Depth 8),$utf8)
+            [IO.File]::WriteAllLines((Join-Path $runDir 'actions.txt'),@("action=$id|already",'status=ok'),$utf8)
+            $choice = @{Kind='one';Header='Обновление erp_base';Item='^Выполнить только проверенные действия'}
+            $com = New-ComState -ProdHash 'h2'
+            $com.bases.erp_temp_test.doneActions = @($old,$id)
+            $target = $com.bases.erp_base
+            $target.actionTargetCatalogs = @('Groups','Profiles','Users')
+            $person = @{catalog='Users';name='Person';ref='member-id';deleted=$false;folder=$false}
+            $renamed = @{catalog='Groups';name='Renamed';ref=$groupRef;deleted=$false;folder=$false
+                links=@{Profile=$profileRef};members=@{Users=@{User=@('member-id')}}}
+            $collision = @{catalog='Groups';name='New';ref='other-group';deleted=$true;folder=$false}
+            foreach ($case in @(
+                @{Cards=@($person,$renamed);Error='прямое членство'}
+                @{Cards=@($person,$collision);Error='уже есть запись'}
+            )) {
+                $target.actionTargets = $case.Cards
+                $blocked = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Com $com -Answers @($choice)
+                Check ($blocked.ExitCode -ne 0 -and ($blocked.Output -join ' ') -match $case.Error) ("Пропущено условие целевой базы: " + ($blocked.Output | Select-Object -Last 6))
+                Check (@($blocked.Calls | Where-Object { $_.Line -match 'actions;in=|/LoadCfg|/UpdateDBCfg' }).Count -eq 0) 'началась запись после провала условия'
+                Check (($blocked.ComLog -join ' ') -notmatch 'UpdateInfoBase|TerminateSession') 'до проверки менялись блокировки или сеансы'
+            }
+            $target.actionTargets = @($person)
+            $allowed = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Com $com -Answers @($choice,$deployNameAnswer)
+            Check-DeployCommon $allowed
+            Check ($allowed.ExitCode -eq 0 -and @($allowed.Calls | Where-Object { $_.Line -match 'actions;in=' }).Count -gt 0) ("Не выполнены проверенные действия: " + ($allowed.Output | Select-Object -Last 6))
+            $target.actionTargets = @($person,$renamed,$collision)
+            $target.doneActions = @($old)
+            Reset-FakeState $sb
+            $prior = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Com $com -Answers @($choice,$deployNameAnswer)
+            Check-DeployCommon $prior
+            Check ($prior.ExitCode -eq 0) ("Пропущена квитанция предшественника в целевой базе: " + ($prior.Output | Select-Object -Last 6))
+        }
+    },
+    @{
         Name = 'deploy-resume'
         Text = 'Продолжение выпуска из журнала прежней версии: тот же прогон, только оставшиеся действия и проверки, без повторной загрузки.'
         Run = {

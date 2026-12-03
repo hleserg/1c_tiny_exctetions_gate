@@ -93,6 +93,14 @@ function Get-FakeComList {
     return , @($property.Value)
 }
 
+function Get-FakeActionTargetRows {
+    param($BaseState,[string]$Catalog)
+    foreach ($row in (Get-FakeComList $BaseState 'actionTargets')) {
+        # В старых фикстурах имя справочника не записывалось.
+        if (-not $row.PSObject.Properties['catalog'] -or $row.catalog -ieq $Catalog) { $row }
+    }
+}
+
 function New-FakeComData {
     # Двоичные данные 1С: Write(путь) пишет их в файл.
     param([byte[]]$Bytes)
@@ -244,8 +252,27 @@ function New-FakeComConnection {
     $registers = [pscustomobject]@{}
     $registers | Add-Member ScriptMethod Find { param($Name) return $Name }
     $metadata | Add-Member -NotePropertyName InformationRegisters -NotePropertyValue $registers
-    $catalogs = [pscustomobject]@{}
-    $catalogs | Add-Member ScriptMethod Find { param($Name) return [pscustomobject]@{Hierarchical = $Name -ne 'Пользователи'} }
+    $names = Get-FakeComList $baseState 'actionTargetCatalogs'
+    $catalogs = [pscustomobject]@{Declared=$names}
+    $catalogs | Add-Member ScriptMethod Find {
+        param($Name)
+        if ($this.Declared.Count -and $this.Declared -notcontains $Name) { return $null }
+        return [pscustomobject]@{Hierarchical = $Name -ne 'Пользователи'}
+    }
+    $managers = [pscustomobject]@{}
+    if (-not $names.Count) {
+        $names = @((Get-FakeComList $baseState 'actionTargets') | Where-Object { $_.PSObject.Properties['catalog'] } | ForEach-Object { $_.catalog } | Sort-Object -Unique)
+    }
+    foreach ($name in $names) {
+        $manager = [pscustomobject]@{Name=$name}
+        $manager | Add-Member ScriptMethod GetRef {
+            param($Uuid)
+            if ($Uuid -isnot [guid]) { throw 'GetRef ожидает UUID.' }
+            return [pscustomobject]@{Catalog=$this.Name;Id=$Uuid.ToString()}
+        }
+        $managers | Add-Member NoteProperty $name $manager
+    }
+    $connection | Add-Member NoteProperty Catalogs $managers
     $metadata | Add-Member -NotePropertyName Catalogs -NotePropertyValue $catalogs
     # ** Хлебников С.Ю. 20261124 конец
     $connection | Add-Member -NotePropertyName Metadata -NotePropertyValue $metadata
@@ -267,6 +294,7 @@ function New-FakeComConnection {
     $connection | Add-Member -MemberType ScriptMethod -Name NewObject -Value {
         param($TypeName, $QueryText = '')
         # ** Хлебников С.Ю. 20261124 Минимальные коллекции для чтения журнала регистрации.
+        if ($TypeName -eq 'UUID') { return [guid]::Parse($QueryText) }
         if ($TypeName -eq 'Array') { return ,(New-Object System.Collections.ArrayList) }
         if ($TypeName -eq 'Structure') {
             $filter = [pscustomobject]@{ Values = @{} }
@@ -301,11 +329,46 @@ function New-FakeComConnection {
                 $result | Add-Member ScriptMethod IsEmpty { return $this.Empty }
                 return $result
             }
+            if ($this.Text -match 'ИЗ Справочник\.(\w+)\.(\w+) КАК Состав') {
+                $catalog = $Matches[1]
+                $table = $Matches[2]
+                if ($baseState.PSObject.Properties['failTargetMembershipQuery'] -and $baseState.failTargetMembershipQuery) {
+                    throw 'Ошибка чтения табличной части.'
+                }
+                if ($this.Text -notmatch 'ГДЕ Состав\.(\w+) = &Участник') { throw 'Пропущен отбор по участнику.' }
+                $field = $Matches[1]
+                if ($this.Text -notmatch 'Состав\.Ссылка\.(\w+) = &СвязаннаяКарточка') { throw 'Пропущен отбор по связанной карточке.' }
+                $linkedField = $Matches[1]
+                $sourceRef = $this.Parameters['ИсходнаяКарточка']
+                $linkRef = $this.Parameters['СвязаннаяКарточка']
+                $personRef = $this.Parameters['Участник']
+                if ($sourceRef.Catalog -ine $catalog -or -not $linkRef.Catalog -or -not $personRef.Catalog) { throw 'Ожидались ссылки справочников.' }
+                $bySourceRef = $this.Text -match 'Состав\.Ссылка = &ИсходнаяКарточка\b'
+                $bySourceName = $this.Text -match 'Состав\.Ссылка\.Наименование = &ИмяКарточки\b'
+                $byLinkName = $this.Text -match ("Состав\.Ссылка\.{0}\.Наименование = &ИмяСвязи\b" -f $linkedField)
+                $linkIds = @(Get-FakeActionTargetRows $baseState $linkRef.Catalog | Where-Object { $_.name -ieq $this.Parameters['ИмяСвязи'] } | ForEach-Object { $_.ref })
+                $found = $false
+                foreach ($row in (Get-FakeActionTargetRows $baseState $catalog)) {
+                    if (-not $row.PSObject.Properties['members']) { continue }
+                    $section = $row.members.PSObject.Properties[$table]
+                    if (-not $section -or (Get-FakeComList $section.Value $field) -notcontains $personRef.Id) { continue }
+                    $linked = ''
+                    if ($row.PSObject.Properties['links'] -and $row.links.PSObject.Properties[$linkedField]) { $linked = $row.links.$linkedField }
+                    if (($bySourceRef -and $row.ref -eq $sourceRef.Id) -or ($bySourceName -and $row.name -ieq $this.Parameters['ИмяКарточки']) -or
+                        $linked -eq $linkRef.Id -or ($byLinkName -and $linkIds -contains $linked)) {
+                        $found = $true
+                        break
+                    }
+                }
+                $result = [pscustomobject]@{Empty=-not $found}
+                $result | Add-Member ScriptMethod IsEmpty { return $this.Empty }
+                return $result
+            }
             if ($this.Text -match 'Связи\.Ссылка = &Карточка И Связи\.(\w+) = &Значение') {
                 $field = $Matches[1]
                 $cardId = $this.Parameters['Карточка'].Id
                 $expectedId = $this.Parameters['Значение'].Id
-                $hit = (Get-FakeComList $baseState 'actionTargets') | Where-Object { $_.ref -eq $cardId }
+                $hit = Get-FakeActionTargetRows $baseState $this.Parameters['Карточка'].Catalog | Where-Object { $_.ref -eq $cardId }
                 if ($this.Text -match 'ИЗ Справочник\.\w+\.(\w+) КАК Связи') { $refs = @($hit.members.($Matches[1]).$field) }
                 else { $refs = @($hit.links.$field) }
                 $result = [pscustomobject]@{CountRows=@($refs | Where-Object { $_ -eq $expectedId }).Count}
@@ -318,15 +381,16 @@ function New-FakeComConnection {
             }
             if ($this.Text -match 'Цель\.ПометкаУдаления КАК Удалена') {
                 $name = $this.Parameters['Имя']
-                $hits = @((Get-FakeComList $baseState 'actionTargets') | Where-Object { $_.name -ieq $name } | Select-Object -First 2)
-                $result = [pscustomobject]@{Items=$hits}
+                $catalog = [regex]::Match($this.Text,'ИЗ Справочник\.(\w+) КАК Цель').Groups[1].Value
+                $hits = @(Get-FakeActionTargetRows $baseState $catalog | Where-Object { $_.name -ieq $name } | Select-Object -First 2)
+                $result = [pscustomobject]@{Items=$hits;Catalog=$catalog}
                 $result | Add-Member ScriptMethod Select {
-                    $rows = [pscustomobject]@{Items=$this.Items;Index=-1;Удалена=$false;Папка=$false;Карточка=$null}
+                    $rows = [pscustomobject]@{Items=$this.Items;Catalog=$this.Catalog;Index=-1;Удалена=$false;Папка=$false;Карточка=$null}
                     $rows | Add-Member ScriptMethod Next {
                         $this.Index++
                         if ($this.Index -ge $this.Items.Count) { return $false }
                         $item = $this.Items[$this.Index]
-                        $ref = [pscustomobject]@{Id=if ($item.PSObject.Properties['ref']) { $item.ref } else { '' }}
+                        $ref = [pscustomobject]@{Catalog=$this.Catalog;Id=if ($item.PSObject.Properties['ref']) { $item.ref } else { '' }}
                         $ref | Add-Member ScriptMethod UUID { return $this.Id }
                         $this.Карточка = $ref
                         $this.Удалена = $item.deleted
@@ -339,7 +403,8 @@ function New-FakeComConnection {
             }
             if ($this.Text -match 'Цель\.Ссылка ИЗ Справочник\.') {
                 $hits = 0
-                foreach ($row in (Get-FakeComList $baseState 'actionTargets')) {
+                $catalog = [regex]::Match($this.Text,'ИЗ Справочник\.(\w+) КАК Цель').Groups[1].Value
+                foreach ($row in (Get-FakeActionTargetRows $baseState $catalog)) {
                     if ($row.deleted -or $row.folder) { continue }
                     if ($this.Parameters.ContainsKey('Папка') -and $row.parent -ine $this.Parameters['Папка']) { continue }
                     $name = [string]$this.Parameters['Имя']
