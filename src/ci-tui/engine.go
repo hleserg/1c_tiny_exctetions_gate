@@ -21,6 +21,7 @@ const uiPrefix = "@@ui:"
 
 // uiEvent - строка «@@ui:{json}» из вывода движка.
 type uiEvent struct {
+	deployPlanFields
 	Kind        string     `json:"kind"`
 	ID          int        `json:"id"`
 	Header      string     `json:"header"`

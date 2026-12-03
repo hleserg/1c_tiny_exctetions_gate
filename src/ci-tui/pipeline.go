@@ -45,6 +45,7 @@ func isPseudoStep(name string) bool {
 // и плашка вердикта. Событие reset шлёт меню гейта, когда человек выбрал следующее действие: до своего плана
 // новый скрипт не должен показывать шаги и вердикт прошлого прогона. Журнал справа не трогается.
 func (m *model) resetRun() {
+	m.deploy = nil
 	m.steps = nil
 	m.pipe = nil
 	m.parallel = nil
@@ -259,6 +260,9 @@ func (m *model) touchActive() {
 }
 
 func (m *model) pipeFraction() float64 {
+	if m.deploy != nil {
+		return m.deploy.fraction()
+	}
 	if len(m.pipe) == 0 {
 		return 0
 	}
@@ -483,13 +487,22 @@ func (m model) timeText() string {
 
 // В узком окне колонки шагов нет. Прогноз прогона остаётся над журналом.
 func (m model) narrowETA() string {
-	if m.width >= minWidthForSteps || m.eta == nil {
+	if m.width >= minWidthForSteps {
+		return ""
+	}
+	if m.deploy != nil {
+		return m.viewDeployPlan(m.width, max(5, m.height/3))
+	}
+	if m.eta == nil {
 		return ""
 	}
 	return wrapBlock(m.timeText(), m.width, styleDim)
 }
 
 func (m model) viewPipe(width, height int) string {
+	if m.deploy != nil {
+		return m.viewDeployPlan(width, height)
+	}
 	var b strings.Builder
 	done := 0
 	for _, n := range m.pipe {
