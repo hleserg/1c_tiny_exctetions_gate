@@ -139,6 +139,12 @@ param(
     [Parameter(ParameterSetName = 'Run')]
     [string]$KitBranch = '',
 
+    # Вложенный прогон из меню сверяет базу с выбором оператора до первого подключения.
+    [Parameter(ParameterSetName = 'Run')]
+    [string]$GitMenuServer = '',
+    [Parameter(ParameterSetName = 'Run')]
+    [string]$GitMenuBase = '',
+
     # Папка действий после обновления (файлы <ГГГГММДД>-<NN>-<имя>.bsl, раздел 5.24): новые действия гейт выполняет
     # в тестовой базе после загрузки и канареечного входа. Без ключа - папка actions комплекта.
     [Parameter(ParameterSetName = 'Run')]
@@ -2732,6 +2738,12 @@ if (-not $showMainMenu) {
 $script:Server = [string](Get-Setting $cfg 'Server' '')
 $script:Base = [string](Get-Setting $cfg 'Base' '')
 $script:FileBase = [string](Get-Setting $cfg 'File' '')
+if ($PSBoundParameters.ContainsKey('GitMenuBase') -or $PSBoundParameters.ContainsKey('GitMenuServer')) {
+    if (-not ($Kit -or $ActionsDir) -or -not $GitMenuServer -or -not $GitMenuBase -or $script:FileBase -or
+        $GitMenuServer -ine $script:Server -or $GitMenuBase -ine $script:Base) {
+        throw ("Назначение прогона не совпадает с выбранной базой {0}\{1}. Проверьте профиль и выберите загрузку заново." -f $GitMenuServer,$GitMenuBase)
+    }
+}
 # Код разрешения входа (/UC): нужен, когда в базе установлена блокировка начала сеансов с кодом.
 # Код разрешения входа: один и тот же для блокировки, которую ставит гейт, и для всех входов в базу. Пусто - 0.
 $script:UnlockCode = [string](Get-Setting $cfg 'UnlockCode' '0')
@@ -5013,7 +5025,8 @@ if ($showMainMenu) {
         # Расширения и обработки через git (deploy.ps1 -GitImport/-GitExport, раздел 5.23).
         $gitRepo = [string](Get-Setting $cfg 'ExtensionsRepo' '')
         if ($gitRepo -and (Test-Path -LiteralPath (Join-Path $Root 'deploy.ps1'))) {
-            $menu.Add((New-MenuItem 'gitimport' 'Загрузить из git' ('в {0} из {1}' -f $script:Base, $gitRepo)))
+            $importBranch = [string](Get-Setting $cfg 'ExtensionsBranch' 'main')
+            $menu.Add((New-MenuItem 'gitimport' 'Загрузить из git' ('в {0} из {1}, ветка {2}' -f $script:Base, $gitRepo, $importBranch)))
             $menu.Add((New-MenuItem 'gitexport' 'Выгрузить temp в git' ('правки {0} - веткой и pull request' -f $script:Base)))
             # Приёмка поставок подрядчика (раздел 5.26): «Входящие» -> git -> CI -> temp -> гейт.
             $deliveryWaiting = 0
@@ -5255,6 +5268,10 @@ if ($showMainMenu) {
             # deploy.ps1 отдельным процессом run.ps1); выгрузить - коммит или ветка и pull request; снимок рабочей -
             # её внешние обработки в ветку prod. Потом - в меню.
             $gitArgs = @{ GitImport = ($choice -eq 'gitimport'); GitExport = ($choice -eq 'gitexport'); GitProd = ($choice -eq 'gitprod') }
+            if ($choice -eq 'gitimport') {
+                $gitArgs['GitImportMenuTarget'] = @{ Server = $script:Server; Base = $script:Base; Repo = $gitRepo; Branch = $importBranch }
+                $gitArgs['Config'] = $configPath
+            }
             if ($UiChannel) { $gitArgs['UiChannel'] = $UiChannel }
             try { & (Join-Path $Root 'deploy.ps1') @gitArgs }
             catch { Write-Host ("Не получилось: {0}" -f $_.Exception.Message) -ForegroundColor Red }

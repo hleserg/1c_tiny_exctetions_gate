@@ -51,6 +51,8 @@
                 @{ Kind='one'; Header='Посмотрел'; Item='Вернуться в меню' },
                 @{ Kind='one'; Header='Гейт расширений'; Item='^Выход' })
             Check-DeployCommon $result -LocksExpected $false
+            Check (-not $result.RunDir -and (Get-Calls $result @('/LoadConfigFromFiles')).Count -eq 0) 'после отмены конфликта через меню началась загрузка'
+            Check (@(Get-ChildItem -LiteralPath (Join-Path $sb 'git/ext') -Directory -Filter 'kit-*').Count -eq 0) 'после отмены конфликта через меню появился комплект'
             $events = @(Get-ChildItem -Path (Join-Path $sb 'deploy\operations\*\*-*.json*') -File | ForEach-Object {
                 $record = [IO.File]::ReadAllText($_.FullName) | ConvertFrom-Json
                 if ($record.PSObject.Properties['operation'] -and $record.operation -eq 'GitImport') { $record }

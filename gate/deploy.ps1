@@ -110,6 +110,8 @@ param(
     # Репозиторий расширений (ExtensionsRepo): выгрузить temp в git или загрузить из git в temp. Рабочую не трогает.
     [switch]$GitExport,
     [switch]$GitImport,
+    # Цель, которую оператор выбрал в главном меню run.ps1.
+    [hashtable]$GitImportMenuTarget,
     # Снимок внешних обработок рабочей в ветку prod репозитория расширений (ExtensionsProdBranch). Рабочую только читает.
     [switch]$GitProd,
     # Типовая конфигурация temp - в репозиторий TypicalRepo (только для чтения агентами), если её версия изменилась.
@@ -1041,6 +1043,14 @@ function Write-DeployCancellation {
 }
 # ** Хлебников С.Ю. 20261124 конец
 
+if ($PSBoundParameters.ContainsKey('GitImportMenuTarget')) {
+    $fromMenu = $MyInvocation.ScriptName -eq (Join-Path $Root 'run.ps1')
+    # После открытия журнала операций deploy.ps1 повторно вызывает себя с теми же параметрами.
+    $fromOperation = $OperationContext -and $MyInvocation.ScriptName -eq $PSCommandPath
+    if (-not $GitImport -or $GitUnattended -or -not ($fromMenu -or $fromOperation)) {
+        throw 'Выбор загрузки из Git передаёт только интерактивное главное меню.'
+    }
+}
 if ($Resume) {
     $otherModes = @($PSBoundParameters.Keys | Where-Object { $_ -notin @('Config','Resume','UiChannel','OperationContext','ParentOperationId') -and
         $_ -notin [System.Management.Automation.Cmdlet]::CommonParameters })
@@ -5589,6 +5599,13 @@ function Invoke-GitImport {
     # Возвращает код прогона.
     # ExpectCommit - грузить только этот коммит (приёмка поставки: проверенный SHA); main другой - не грузить.
     param($Setup, $State, [switch]$Unattended, [string]$ExpectCommit = '')
+    $menuConfirmed = $null -ne $GitImportMenuTarget
+    if ($menuConfirmed -and ($GitImportMenuTarget.Server -ine $script:Server -or $GitImportMenuTarget.Base -ine $script:TempBase -or
+        $GitImportMenuTarget.Repo -cne $Setup.Repo -or $GitImportMenuTarget.Branch -cne $Setup.Branch)) {
+        throw ("После выбора в меню изменилось назначение загрузки: {0}\{1}, {2}@{3} → {4}\{5}, {6}@{7}. Выберите загрузку заново." -f
+            $GitImportMenuTarget.Server, $GitImportMenuTarget.Base, $GitImportMenuTarget.Repo, $GitImportMenuTarget.Branch,
+            $script:Server, $script:TempBase, $Setup.Repo, $Setup.Branch)
+    }
     Write-OperationEvent $script:GateOperation 'step' @{stage='git-read';title='Чтение состояния ветки Git';step=1;total=5}
     Save-GitImportResult -Setup $Setup -Ran $false -Run '' -Code 0 -Note 'загрузка не закончилась' -Outcome 'nostart'
     $head = Get-GhHead -Gh $Setup.Gh -Branch $Setup.Branch
@@ -5605,7 +5622,7 @@ function Invoke-GitImport {
     $knownFiles = $headFiles
     if ($known -and $known -ne $head.Sha) {
         try { $knownFiles = Get-GhFiles -Gh $Setup.Gh -Commit $known }
-        catch { Write-Line ("  коммита {0}, которому соответствовал temp, в {1} нет: сравниваю с {2}" -f (Get-GitShort $known), $Setup.Repo, $Setup.Branch) 'Yellow'; $known = ''; $knownFiles = $headFiles }
+        catch { $menuConfirmed = $false; Write-Line ("  коммита {0}, которому соответствовал temp, в {1} нет: сравниваю с {2}" -f (Get-GitShort $known), $Setup.Repo, $Setup.Branch) 'Yellow'; $known = ''; $knownFiles = $headFiles }
     }
     $knownName = Get-GitShort $known
     if (-not $known) { $knownName = ('{0} ({1})' -f $Setup.Branch, (Get-GitShort $head.Sha)) }
@@ -5676,6 +5693,7 @@ function Invoke-GitImport {
         }
         $driftBase = $known
         if (-not $driftBase) { $driftBase = $head.Sha }
+        $menuConfirmed = $false
         $saveDrift = $true
         if (-not $Unattended) {
             $choice = Select-UiOne -Header ("В {0} правки после прошлой загрузки из git: что делать?" -f $script:TempBase) -Items @(
@@ -5699,6 +5717,7 @@ function Invoke-GitImport {
         Write-Line ("Загружаю {0} поверх правок {1}: так решили." -f $Setup.Branch, $script:TempBase) 'Yellow'
     }
     elseif (-not $supersededSnapshot -and (Test-GitPendingSourceChanges $Setup $State $head.Sha)) {
+        $menuConfirmed = $false
         if ($Unattended) {
             Write-Line ("Правки {0} из pull request #{1} ещё не в {2}: без человека {2} не гружу." -f $script:TempBase, $State['pendingNumber'], $Setup.Branch) 'Yellow'
             Save-GitImportResult -Setup $Setup -Ran $false -Run '' -Code 0 -Note ("pull request #{0} с правками temp не слит: main не грузил" -f $State['pendingNumber']) -Outcome 'pending' -Commit $head.Sha
@@ -5738,7 +5757,7 @@ function Invoke-GitImport {
         if ($manifestRefs.ContainsKey($name)) { $ref = [string]$manifestRefs[$name].ref }
         # <имя>~<ссылка> - не основной элемент с этим именем объекта: без ссылки из manifest.json загрузка писала бы в
         # основной - такую не гружу.
-        if ($name.Contains('~') -and -not $ref) { Write-Line ("  {0}: в {1} не такая, как в {2}, но это не основной элемент справочника с этим именем и его ссылки нет в manifest.json - не гружу" -f $prefix.TrimEnd('/'), $Setup.Branch, $script:TempBase) 'Yellow'; continue }
+        if ($name.Contains('~') -and -not $ref) { $menuConfirmed = $false; Write-Line ("  {0}: в {1} не такая, как в {2}, но это не основной элемент справочника с этим именем и его ссылки нет в manifest.json - не гружу" -f $prefix.TrimEnd('/'), $Setup.Branch, $script:TempBase) 'Yellow'; continue }
         # Помеченный на удаление элемент не обновляется: запись в него - не то, что ждут от правки в git.
         if ($name.Contains('~') -and [bool](Get-UiField $manifestRefs[$name] 'deleted' $false)) { Write-Line ("  {0}: в {1} не такая, как в {2}, но это не основной элемент справочника с этим именем, он помечен на удаление - не гружу" -f $prefix.TrimEnd('/'), $Setup.Branch, $script:TempBase) 'Yellow'; continue }
         $toLoad.Add([pscustomobject]@{ Kind = 'processing'; Name = $name; Prefix = $prefix; Ref = $ref; Binary = $null })
@@ -5755,8 +5774,8 @@ function Invoke-GitImport {
         if ($inTemp.Count -gt 0) { continue }
         $toLoad.Add([pscustomobject]@{ Kind = 'binary'; Name = $name; Prefix = ('binaries/' + $name + '/'); Ref = $ref; Binary = $entry })
     }
-    foreach ($name in @($tracked.Extensions | Where-Object { @($headTracked.Extensions) -notcontains $_ })) { Write-Line ("  в {0} больше нет расширения {1}: из {2} не убираю" -f $Setup.Branch, $name, $script:TempBase) 'Yellow' }
-    foreach ($name in @($tracked.Processings | Where-Object { @($headTracked.Processings) -notcontains $_ })) { Write-Line ("  в {0} больше нет обработки {1}: из {2} не убираю" -f $Setup.Branch, $name, $script:TempBase) 'Yellow' }
+    foreach ($name in @($tracked.Extensions | Where-Object { @($headTracked.Extensions) -notcontains $_ })) { $menuConfirmed = $false; Write-Line ("  в {0} больше нет расширения {1}: из {2} не убираю" -f $Setup.Branch, $name, $script:TempBase) 'Yellow' }
+    foreach ($name in @($tracked.Processings | Where-Object { @($headTracked.Processings) -notcontains $_ })) { $menuConfirmed = $false; Write-Line ("  в {0} больше нет обработки {1}: из {2} не убираю" -f $Setup.Branch, $name, $script:TempBase) 'Yellow' }
     # Действия после обновления (раздел 5.24) - actions/*.bsl в main. В прогон идут все: выполненные обработка
     # пропускает по регистру. Прогон только ради действий - если есть файлы, которых нет среди выполненных в temp.
     $actionFiles = @(@($headFiles.Keys) | ForEach-Object { [string]$_ } | Where-Object { $_ -match '^actions/[^/]+\.bsl$' } | Sort-Object)
@@ -5800,7 +5819,7 @@ function Invoke-GitImport {
         foreach ($line in $allIncomingFiles) { Write-RunLog ('    ' + $line) }
         Write-UiFold -Title ("Список файлов ({0})" -f $allIncomingFiles.Count) -Summary 'полный список' -Lines $allIncomingFiles -Style 'dim'
     }
-    if ($Unattended) { Write-Line ("Загружаю в {0} из {1} (коммит {2}): {3}" -f $script:TempBase, $Setup.Branch, (Get-GitShort $head.Sha), $what) 'Cyan' }
+    if ($Unattended -or $menuConfirmed) { Write-Line ("Загружаю в {0} из {1} (коммит {2}): {3}" -f $script:TempBase, $Setup.Branch, (Get-GitShort $head.Sha), $what) 'Cyan' }
     else {
         $answer = Confirm-Ui -Question ("Загрузить в {0} из {1} (коммит {2}): {3} - прогоном гейта?" -f $script:TempBase, $Setup.Branch, (Get-GitShort $head.Sha), $what) -Yes 'Загрузить' -No 'Отмена'
         if (-not $answer) { Write-Line ("Отмена: {0} не трогаю." -f $script:TempBase); $script:DeployBranchOutcome = 'cancelled'; return 0 }
@@ -5858,6 +5877,9 @@ function Invoke-GitImport {
     if ($toLoad.Count -gt 0) { $runArgs += @('-Kit', (& $quote $kitDir)) }
     else { $runArgs += @('-ActionsDir', (& $quote $actionsDir)) }
     $runArgs += @('-KitSource', (& $quote ("git {0}@{1}" -f $Setup.Repo, [string]$head.Sha)), '-KitBranch', (& $quote $Setup.Branch))
+    if ($null -ne $GitImportMenuTarget) {
+        $runArgs += @('-GitMenuServer', (& $quote $script:Server), '-GitMenuBase', (& $quote $script:TempBase))
+    }
     if ($Config) { $runArgs += @('-Config', (& $quote $Config)) }
     if ($UiChannel) { $runArgs += @('-UiChannel', (& $quote $UiChannel)) }
     # Без человека - как ночной прогон: вопросов нет, комплект остаётся (temp идёт за main, красное видно в итоге).

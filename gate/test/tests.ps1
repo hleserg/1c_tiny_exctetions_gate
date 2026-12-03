@@ -5227,6 +5227,81 @@ function Original-Save-ProcessWindows {
         }
     },
     @{
+        Name = 'git-import-menu-once'
+        Text = 'Отказ в прямом CLI оставляет комплект незапущенным. Тот же план из главного меню запускает настоящий прогон сразу после выбора пункта.'
+        Run = {
+            param($Name)
+            $sb = New-GitSandbox $Name
+            $gh = Get-FakeGh $sb
+            $com = New-ComState -TempProcessings @((New-PrintProcessing '1' $printOld))
+            $fake = @{ dumps = (New-GitDumps) }
+            $boot = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake $fake -Com $com -Answers $gitBootstrapAnswers
+            Check-DeployCommon $boot -LocksExpected $false
+            $base = (Read-GitStateFile $sb).pendingCommit
+            Set-GhBranch $gh 'main' $base
+            $path = 'extensions/Доработки/CommonModules/Д/Ext/Module.bsl'
+            $change = [pscustomobject]@{ Path = $path; Bytes = $utf8.GetBytes('Процедура ИзGit() КонецПроцедуры') }
+            $head = New-GhCommit -Gh $gh -Parent $base -Changes @($change) -Message 'Правка одного модуля'
+            Set-GhBranch $gh 'main' $head
+
+            Reset-FakeState $sb
+            $declined = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport' -Fake $fake -Com $com -Answers @(
+                @{ Kind='confirm'; Header='Загрузить в erp_temp_test из main'; Yes=$false })
+            Check-DeployCommon $declined -LocksExpected $false
+            Check ($declined.ExitCode -eq 0 -and -not $declined.RunDir -and (Read-GitStateFile $sb).commit -eq $base) 'прямой вызов после отказа начал прогон или принял новый коммит'
+            Check (@(Get-ChildItem -LiteralPath (Join-Path $sb 'git/ext') -Directory -Filter 'kit-*').Count -eq 0) 'при отказе от плана уже подготовлен комплект'
+            Check ((Get-Calls $declined @('/LoadConfigFromFiles')).Count -eq 0) 'после отказа началась загрузка расширения'
+
+            Reset-FakeState $sb
+            $menu = Invoke-Script -Sandbox $sb -Fake $fake -Com $com -Answers @(
+                @{ Kind='one'; Header='Гейт расширений'; Item='^Загрузить из git' },
+                @{ Kind='one'; Header='Посмотрел'; Item='Вернуться в меню' },
+                @{ Kind='one'; Header='Гейт расширений'; Item='^Выход' })
+            Check-Common $menu
+            Check-Verdict $menu 'GREEN' 0
+            Check (@($menu.Output | Where-Object { $_ -match 'Загрузка изменит в erp_temp_test' }).Count -eq 1 -and
+                @($menu.Output | Where-Object { $_.Contains('~ ' + $path) }).Count -eq 1) 'перед автоматической загрузкой в меню не показан план и изменённый модуль'
+            Check ((Get-Calls $menu @('/LoadConfigFromFiles', '-Extension Доработки')).Count -eq 1) 'пункт меню не загрузил изменённое расширение ровно один раз'
+            Check ($null -ne $menu.Verdict -and $menu.Verdict.kitSource -eq ('git owner/ext@' + $head) -and
+                (Read-GitStateFile $sb).commit -eq $head) 'пункт меню не проверил и не принял выбранный коммит'
+        }
+    },
+    @{
+        Name = 'git-import-menu-target'
+        Text = 'Подмена назначения после показа меню, передача выбора сторонним скриптом и смена базы перед дочерним прогоном отвергаются до обращения к 1С.'
+        Run = {
+            param($Name)
+            $sb = New-GitSandbox $Name -Extra @{ ExtensionsBranch = 'main' }
+            $com = New-ComState
+            $switchBranch = {
+                $path = Join-Path $sb 'config.psd1'
+                $cfgText = [IO.File]::ReadAllText($path, $utf8)
+                [IO.File]::WriteAllText($path, $cfgText.Replace("ExtensionsBranch = 'main'", "ExtensionsBranch = 'other'"), $utf8Bom)
+            }
+            $changed = Invoke-Script -Sandbox $sb -Com $com -Answers @(
+                @{ Kind='one'; Header='Гейт расширений'; Item='^Загрузить из git'; BeforeAnswer=$switchBranch },
+                @{ Kind='one'; Header='Посмотрел'; Item='Вернуться в меню' },
+                @{ Kind='one'; Header='Гейт расширений'; Item='^Выход' })
+            Check ($changed.Unexpected.Count -eq 0 -and $changed.UnusedAnswers -eq 0 -and -not $changed.TimedOut) 'после смены ветки неожиданное состояние меню'
+            Check (($changed.Output -join ' ') -match 'После выбора в меню изменилось назначение загрузки') 'пункт меню не заметил смену ветки после показа'
+            Check ($changed.Calls.Count -eq 0 -and -not $changed.RunDir) 'после смены ветки началось обращение к базе'
+
+            $direct = @'
+param([string]$UiChannel)
+& (Join-Path $PSScriptRoot 'deploy.ps1') -GitImport -GitImportMenuTarget @{Server='fake';Base='erp_temp_test';Repo='owner/ext';Branch='other'} -UiChannel $UiChannel
+exit $LASTEXITCODE
+'@
+            [IO.File]::WriteAllText((Join-Path $sb 'direct.ps1'), $direct, $utf8Bom)
+            $outside = Invoke-Script -Sandbox $sb -Script 'direct.ps1' -Com $com
+            Check ($outside.ExitCode -ne 0 -and (($outside.Output -join ' ') + $outside.Stderr) -match 'только интерактивное главное меню') 'сторонний вызывающий скрипт смог передать подтверждение меню'
+            Check ($outside.Calls.Count -eq 0 -and -not $outside.RunDir -and $outside.Questions.Count -eq 0) 'переданный напрямую выбор дошёл до базы или вопроса'
+
+            $child = Invoke-Script -Sandbox $sb -Arguments '-ActionsDir inbox -GitMenuServer fake -GitMenuBase другая' -Com $com
+            Check ($child.ExitCode -ne 0 -and (($child.Output -join ' ') + $child.Stderr) -match 'Назначение прогона не совпадает') 'дочерний прогон принял профиль другой базы'
+            Check ($child.Calls.Count -eq 0 -and $child.ComLog.Count -eq 0 -and -not $child.RunDir) 'дочерний прогон обратился к 1С до сверки базы'
+        }
+    },
+    @{
         Name = 'git-import'
         Text = '«Загрузить из git»: temp правили после загрузки - вопрос и файлы правок на экране, «Отмена» ничего не трогает; правок нет - так и сказано, названо, что изменит загрузка, прогон гейта только с тем, что изменилось в main (-KitSource с коммитом), после прогона state.json - на main'
         Run = {
