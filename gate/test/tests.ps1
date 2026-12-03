@@ -6043,6 +6043,113 @@ exit $LASTEXITCODE
         }
     },
     @{
+        Name = 'git-loaded-extension-hash'
+        Text = 'Гейт запоминает HashSum загруженного расширения из checkedState (и после обрыва с checked-state.json). Пока HashSum в базе совпадает, любой XML-шум Конфигуратора не создаёт ложный PR и не мешает загрузке новой версии main; смена HashSum при ручной правке ловится, откат состояние не перезаписывает.'
+        Run = {
+            param($Name)
+            $sb = New-GitSandbox $Name
+            $gh = Get-FakeGh $sb
+            $com = New-ComState -TempHash 'HashExtV1==' -TempProcessings @((New-PrintProcessing '1' $printOld))
+            $dumps = New-GitDumps
+            $catRel = 'Catalogs/Товары.xml'
+            $catPath = 'extensions/Адаптация/' + $catRel
+            $catV1 = '<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><Catalog><Properties><Name>Товары</Name></Properties></Catalog></MetaDataObject>'
+            $catV2 = '<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><Catalog><Properties><Name>Товары</Name><CodeLength>11</CodeLength></Properties></Catalog></MetaDataObject>'
+            $catV3 = '<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><Catalog><Properties><Name>Товары</Name><CodeLength>15</CodeLength></Properties></Catalog></MetaDataObject>'
+            $dumps['Адаптация'][$catRel] = $catV1
+            $boot = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{dumps=$dumps} -Com $com -Answers $gitBootstrapAnswers
+            Check-DeployCommon $boot -LocksExpected $false
+            $base = (Read-GitStateFile $sb).pendingCommit
+            Set-GhBranch -Gh $gh -Branch 'main' -Sha $base
+            $v2Commit = New-GhCommit -Gh $gh -Parent $base -Changes @(
+                [pscustomobject]@{Path=$catPath; Bytes=$utf8.GetBytes(([string][char]0xFEFF) + $catV2)}) -Message 'Обновить справочник v2'
+            Set-GhBranch -Gh $gh -Branch 'main' -Sha $v2Commit
+            $makeStub = {
+                param([string]$ExtHash, [string]$Decision = '', [switch]$AbortWithCheckedFile, [switch]$WriteRollbackLog)
+                @'
+param([string]$Kit = '', [string]$GitCardWatchFile = '', [string]$KitSource = '', [string]$KitBranch = '', [string]$ActionsDir = '', [string]$Config = '', [string]$UiChannel = '', [string]$OnNotGreen = '', [string]$OnSessions = '')
+$dir = Join-Path $PSScriptRoot ('runs\' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+New-Item -ItemType Directory -Path $dir -Force | Out-Null
+$items = @()
+if ($Kit) {
+    $items = @(Get-ChildItem -LiteralPath $Kit -Directory | Where-Object { $_.Name -ne 'actions' } | ForEach-Object { @{ name = $_.Name; loadTried = $true; touched = $true; loaded = $true } })
+}
+$checked = @{ ok = $true; extensions = @{ 'Адаптация' = @{ version = '2'; hash = '__HASH__' } }; processings = @{} }
+if ('__ROLLBACKLOG__' -eq '1') {
+    [IO.File]::WriteAllText((Join-Path $dir 'rollback_Адаптация.log'), 'rolled back', (New-Object System.Text.UTF8Encoding($true)))
+}
+if ('__ABORT__' -eq '1') {
+    $resume = @{ version = 1; runId = (Split-Path -Leaf $dir); baseKey = 'erp_temp_test'; kit = @{ items = $items; processings = @() } }
+    [IO.File]::WriteAllText((Join-Path $dir 'resume.json'), (ConvertTo-Json -InputObject $resume -Depth 6), (New-Object System.Text.UTF8Encoding($true)))
+    [IO.File]::WriteAllText((Join-Path $dir 'checked-state.json'), (ConvertTo-Json -InputObject $checked -Depth 6), (New-Object System.Text.UTF8Encoding($true)))
+    exit 1
+}
+$verdict = @{ baseKey = 'erp_temp_test'; verdict = 'GREEN'; runId = (Split-Path -Leaf $dir); kitDecision = '__DECISION__'; kitItems = $items; kitProcessings = @(); checkedState = $checked }
+[IO.File]::WriteAllText((Join-Path $dir 'verdict.json'), (ConvertTo-Json -InputObject $verdict -Depth 6), (New-Object System.Text.UTF8Encoding($true)))
+exit 0
+'@.Replace('__HASH__', $ExtHash).Replace('__DECISION__', $Decision).Replace('__ABORT__', $(if ($AbortWithCheckedFile) { '1' } else { '0' })).Replace('__ROLLBACKLOG__', $(if ($WriteRollbackLog) { '1' } else { '0' }))
+            }
+            # 1. Полная загрузка v2 сохраняет HashSum расширения в loadedExtensions и сохраняет его после Set-GitLoaded.
+            [IO.File]::WriteAllText((Join-Path $sb 'run.ps1'), (& $makeStub 'HashExtV2=='), $utf8Bom)
+            $loadV2 = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
+            Check-DeployCommon $loadV2 -LocksExpected $false
+            $stV2 = Read-GitStateFile $sb
+            $savedHashV2 = if ($stV2.PSObject.Properties['loadedExtensions'] -and $stV2.loadedExtensions.PSObject.Properties['Адаптация']) { [string]$stV2.loadedExtensions.'Адаптация'.hash } else { '' }
+            Check ($stV2.commit -eq $v2Commit -and $savedHashV2 -ceq 'HashExtV2==') 'после полной загрузки HashSum расширения не сохранился в loadedExtensions'
+            # 2. Конфигуратор выгружает неизвестный XML-шум, но HashSum в базе равен HashExtV2==: ни PR, ни перезагрузки.
+            $comV2 = New-ComState -TempHash 'HashExtV2==' -TempProcessings @((New-PrintProcessing '1' $printOld))
+            $dumps['Адаптация'][$catRel] = $catV2.Replace('</Properties>', '<UnknownConfiguratorTag>1</UnknownConfiguratorTag></Properties>')
+            $same = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $comV2
+            Check-DeployCommon $same -LocksExpected $false
+            Check ($same.ExitCode -eq 0 -and ($same.Output -match 'загружать нечего') -and -not (Read-GitStateFile $sb).pendingCommit) 'при совпадении HashSum расширения XML-шум Конфигуратора вызвал ложный PR или перезагрузку'
+            $expSame = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{dumps=$dumps} -Com $comV2
+            Check-DeployCommon $expSame -LocksExpected $false
+            Check ($expSame.ExitCode -eq 0 -and ($expSame.Output -match 'выгружать нечего')) 'ручная выгрузка при совпадении HashSum расширения посчитала XML-шум правкой'
+            # 3. В main вышла версия v3, в temp всё ещё v2 с XML-шумом и HashExtV2==: загрузка v3 идёт без ложного PR и обновляет HashSum.
+            $v3Commit = New-GhCommit -Gh $gh -Parent $v2Commit -Changes @(
+                [pscustomobject]@{Path=$catPath; Bytes=$utf8.GetBytes(([string][char]0xFEFF) + $catV3)}) -Message 'Обновить справочник v3'
+            Set-GhBranch -Gh $gh -Branch 'main' -Sha $v3Commit
+            [IO.File]::WriteAllText((Join-Path $sb 'run.ps1'), (& $makeStub 'HashExtV3=='), $utf8Bom)
+            $loadV3 = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $comV2
+            Check-DeployCommon $loadV3 -LocksExpected $false
+            $stV3 = Read-GitStateFile $sb
+            $savedHashV3 = if ($stV3.PSObject.Properties['loadedExtensions'] -and $stV3.loadedExtensions.PSObject.Properties['Адаптация']) { [string]$stV3.loadedExtensions.'Адаптация'.hash } else { '' }
+            Check ($stV3.commit -eq $v3Commit -and -not $stV3.pendingCommit -and $savedHashV3 -ceq 'HashExtV3==') 'при совпадении HashSum расширение не обновилось до v3 без ложного PR'
+            # 4. Откат прогона v4 не перезаписывает сохранённый HashExtV3==.
+            $v4Commit = New-GhCommit -Gh $gh -Parent $v3Commit -Changes @(
+                [pscustomobject]@{Path=$catPath; Bytes=$utf8.GetBytes(([string][char]0xFEFF) + $catV3.Replace('15', '20'))}) -Message 'Обновить справочник v4'
+            Set-GhBranch -Gh $gh -Branch 'main' -Sha $v4Commit
+            $comV3 = New-ComState -TempHash 'HashExtV3==' -TempProcessings @((New-PrintProcessing '1' $printOld))
+            $dumps['Адаптация'][$catRel] = $catV3.Replace('</Properties>', '<UnknownConfiguratorTag>3</UnknownConfiguratorTag></Properties>')
+            [IO.File]::WriteAllText((Join-Path $sb 'run.ps1'), (& $makeStub 'HashExtV4==' -Decision 'rolledBack'), $utf8Bom)
+            $rb = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $comV3
+            Check-DeployCommon $rb -LocksExpected $false
+            $stRb = Read-GitStateFile $sb
+            $savedHashRb = if ($stRb.PSObject.Properties['loadedExtensions'] -and $stRb.loadedExtensions.PSObject.Properties['Адаптация']) { [string]$stRb.loadedExtensions.'Адаптация'.hash } else { '' }
+            Check ($savedHashRb -ceq 'HashExtV3==') 'откат прогона перезаписал HashSum расширения в loadedExtensions'
+            # 5. Обрыв прогона без verdict.json, но с checked-state.json сохраняет HashExtV4== и не даёт ложный PR.
+            [IO.File]::WriteAllText((Join-Path $sb 'run.ps1'), (& $makeStub 'HashExtV4==' -AbortWithCheckedFile), $utf8Bom)
+            $ab = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $comV3
+            Check ($ab.ExitCode -eq 1) 'оборванный прогон v4 должен вернуть код 1'
+            $stAb = Read-GitStateFile $sb
+            $savedHashAb = if ($stAb.PSObject.Properties['loadedExtensions'] -and $stAb.loadedExtensions.PSObject.Properties['Адаптация']) { [string]$stAb.loadedExtensions.'Адаптация'.hash } else { '' }
+            Check ($savedHashAb -ceq 'HashExtV4==') 'при обрыве с checked-state.json HashSum расширения не сохранился'
+            $comV4 = New-ComState -TempHash 'HashExtV4==' -TempProcessings @((New-PrintProcessing '1' $printOld))
+            $dumps['Адаптация'][$catRel] = $catV3.Replace('15', '20').Replace('</Properties>', '<UnknownConfiguratorTag>4</UnknownConfiguratorTag></Properties>')
+            $afterAb = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $comV4
+            Check-DeployCommon $afterAb -LocksExpected $false
+            Check ($afterAb.ExitCode -eq 0 -and ($afterAb.Output -match 'загружать нечего') -and (Read-GitStateFile $sb).commit -eq $v4Commit) 'после обрыва с checked-state.json повторный импорт создал ложный PR'
+            # 6. Контроль: ручная правка в базе меняет HashSum -> правка обязана попасть в PR, а запись loadedExtensions сбрасывается.
+            $comManual = New-ComState -TempHash 'HashExtManual==' -TempProcessings @((New-PrintProcessing '1' $printOld))
+            $dumps['Адаптация'][$catRel] = $catV3.Replace('15', '99')
+            $manual = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $comManual
+            Check-DeployCommon $manual -LocksExpected $false
+            $stManual = Read-GitStateFile $sb
+            $stillLoaded = ($null -ne $stManual.PSObject.Properties['loadedExtensions']) -and ($null -ne $stManual.loadedExtensions.PSObject.Properties['Адаптация'])
+            Check ($manual.ExitCode -eq 0 -and $stManual.pendingCommit -and ($manual.Output -match 'Товары\.xml') -and -not $stillLoaded) 'ручная правка расширения при смене HashSum была пропущена или не сбросила loadedExtensions'
+        }
+    },
+    @{
         Name = 'git-loaded-state-after-abort'
         Text = 'После обрыва прогона без verdict.json загруженные гейтом объекты запоминаются пообъектно (для обработок по SHA-256 файла). Повторный импорт не создаёт мусорный PR, обновляет новое и ловит реальную правку в базе; откат состояние не записывает.'
         Run = {
