@@ -4905,6 +4905,12 @@ function Get-GitFileSha256 {
     try { return (-join @($sha.ComputeHash([System.IO.File]::ReadAllBytes($Path)) | ForEach-Object { $_.ToString('x2') })) } finally { $sha.Dispose() }
 }
 
+function Get-GitTextSha256 {
+    param([string]$Text)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { return (-join @($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($Text)) | ForEach-Object { $_.ToString('x2') })) } finally { $sha.Dispose() }
+}
+
 function Write-GitKitTarget {
     # <файл или папка комплекта>.gate.json: в какой элемент справочника писать (ref) и какой sha256 у файла ждать.
     # Его читает run.ps1 (New-KitProcessing): запись - режимом regepf с ref=, файл с другим хешем не ставится.
@@ -5588,9 +5594,9 @@ function Get-GitSnapshotComparison {
     if (-not [object]::ReferenceEquals($knownSource, $HeadFiles)) {
         $head = Get-GitDumpComparisonFiles $Setup $Local $localShas $HeadFiles $cache
     }
-    # Если хеш-сумма расширения в базе (COM HashSum) совпадает с тем, что сам гейт загрузил в temp,
-    # ручных правок расширения в базе не было (переформатирование XML Конфигуратором не даёт ложный PR).
-    # Если и в main папка расширения не менялась (sourcePrint совпал), повторная загрузка не нужна.
+    # Если в базе совпадают и HashSum (конфигурация БД через COM), и dumpSha256 (отпечаток выгрузки редактируемой
+    # конфигурации /DumpConfigToFiles сразу после загрузки гейтом), ручных правок не было даже без F7 (Ctrl+S):
+    # переформатирование XML Конфигуратором не даёт ложный PR. При совпадении sourcePrint с main перезагрузка не нужна.
     if ($null -ne $State -and $null -ne $Snapshot -and $State.Contains('loadedExtensions') -and $State['loadedExtensions'].Count -gt 0 -and
         $null -ne $Snapshot.PSObject.Properties['Extensions'] -and $null -ne $Snapshot.Extensions -and $Snapshot.Extensions.Count -gt 0) {
         $extHeadIsSameRef = [object]::ReferenceEquals($known, $head)
@@ -5600,8 +5606,9 @@ function Get-GitSnapshotComparison {
             $rec = $State['loadedExtensions'][$extName]
             if ($null -eq $rec -or -not ($rec -is [System.Collections.IDictionary])) { continue }
             $recHash = [string]$rec['hash']
+            $recDumpSha = ([string]$rec['dumpSha256']).ToLowerInvariant()
             $recPrint = [string]$rec['sourcePrint']
-            if (-not $recHash -or -not $Snapshot.Extensions.ContainsKey($extName)) { continue }
+            if (-not $recHash -or $recDumpSha -notmatch '^[0-9a-f]{64}$' -or -not $Snapshot.Extensions.ContainsKey($extName)) { continue }
             $curExt = $Snapshot.Extensions[$extName]
             $curHash = if ($null -ne $curExt -and $null -ne $curExt.PSObject.Properties['Hash']) { [string]$curExt.Hash } else { '' }
             if (-not $curHash -or $curHash -cne $recHash) { continue }
@@ -5609,6 +5616,8 @@ function Get-GitSnapshotComparison {
             if (-not (Get-GitFolderPrint $KnownFiles $prefix) -and -not (Get-GitFolderPrint $HeadFiles $prefix)) { continue }
             $localRel = Get-GitRelativeFiles $localShas ('extensions/' + $extName)
             if ($localRel.Count -eq 0) { continue }
+            $curDumpSha = Get-GitTextSha256 (Get-GitFolderPrint $localShas $prefix)
+            if ($curDumpSha -cne $recDumpSha) { continue }
             if (-not $extKnownCloned) { $known = $known.Clone(); $extKnownCloned = $true }
             foreach ($rel in (Get-GitRelativeFiles $known ('extensions/' + $extName)).Keys) { $known.Remove($prefix + $rel) }
             foreach ($rel in $localRel.Keys) { $known[$prefix + $rel] = $localRel[$rel] }
@@ -5620,7 +5629,7 @@ function Get-GitSnapshotComparison {
                 foreach ($rel in $localRel.Keys) { $head[$prefix + $rel] = $localRel[$rel] }
             }
             $shortHash = if ($recHash.Length -gt 12) { $recHash.Substring(0, 12) } else { $recHash }
-            Write-RunLog ("git: расширение {0} по HashSum ({1}) совпадает с загруженным гейтом" -f $extName, $shortHash)
+            Write-RunLog ("git: расширение {0} по HashSum ({1}) и дампу ({2}) совпадает с загруженным гейтом" -f $extName, $shortHash, $recDumpSha.Substring(0, 12))
         }
     }
     # Если бинарный файл обработки в базе по SHA-256 побайтно совпадает с тем, что сам гейт записал в temp,
@@ -6603,7 +6612,30 @@ function Save-GitLoadedObjects {
                 if ($null -ne $extEntry) { $extHash = [string](Get-UiField $extEntry 'hash' '') }
             }
             $extRecord = [ordered]@{ commit = $Commit; sourcePrint = (Get-GitFolderPrint $HeadFiles ('extensions/' + $name + '/')) }
-            if ($extHash) { $extRecord['hash'] = $extHash }
+            if ($extHash) {
+                $extDumpSha = ''
+                $extDumpDir = Join-Path (Join-Path $Setup.Work 'extensions') $name
+                try {
+                    $postDump = Update-DumpDir -BaseName $script:TempBase -Extension $name -Dir $extDumpDir
+                    if ($postDump.Ok) {
+                        $postFiles = @{}
+                        $extPrefix = 'extensions/' + $name + '/'
+                        Add-GitSnapshotFiles -Files $postFiles -Dir $postDump.Dir -Prefix $extPrefix
+                        if ($postFiles.Count -gt 0) {
+                            $postShas = @{}
+                            foreach ($postPath in $postFiles.Keys) { $postShas[$postPath] = Get-GitBlobSha ([System.IO.File]::ReadAllBytes($postFiles[$postPath])) }
+                            $extDumpSha = Get-GitTextSha256 (Get-GitFolderPrint $postShas $extPrefix)
+                        }
+                    }
+                }
+                catch {
+                    Write-RunLog ("git: контрольный дамп расширения {0} после загрузки не снят: {1}" -f $name, $_.Exception.Message)
+                }
+                if ($extDumpSha) {
+                    $extRecord['hash'] = $extHash
+                    $extRecord['dumpSha256'] = $extDumpSha
+                }
+            }
             $State['loadedExtensions'][$name] = $extRecord
             $changed = $true
         }
@@ -6659,7 +6691,7 @@ function Set-GitLoaded {
     if ($State.Contains('loadedExtensions') -and $null -ne $State['loadedExtensions']) {
         foreach ($extName in @($State['loadedExtensions'].Keys)) {
             $rec = $State['loadedExtensions'][$extName]
-            if ($null -ne $rec -and ($rec -is [System.Collections.IDictionary]) -and [string]$rec['hash']) {
+            if ($null -ne $rec -and ($rec -is [System.Collections.IDictionary]) -and [string]$rec['hash'] -and [string]$rec['dumpSha256']) {
                 $keptExt[$extName] = $rec
             }
         }
