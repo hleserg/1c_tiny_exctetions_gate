@@ -96,13 +96,6 @@ function Assert-GateActionTargets {
     $hasRegister = $null -ne (& $member $registers 'Find' @($Register))
     foreach ($id in $Ids) {
         if (-not $Rules.ContainsKey($id)) { continue }
-        $rule = $Rules[$id]
-        $catalog = [string]$rule['Catalog']
-        $exact = [string]$rule['NameEquals']
-        $contains = [string]$rule['NameContains']
-        if ($catalog -cnotmatch '^[\p{L}_][\p{L}\p{Nd}_]*$' -or ([bool]$exact -eq [bool]$contains)) {
-            throw ("Действие {0}: проверь Catalog и один отбор NameEquals или NameContains в DeployActionTargets." -f $id)
-        }
         if ($hasRegister) {
             $text = "ВЫБРАТЬ ПЕРВЫЕ 1 Выполненные.Действие ИЗ РегистрСведений.$Register КАК Выполненные ГДЕ Выполненные.Действие = &Действие"
             $query = & $member $Connection 'NewObject' @('Query', $text)
@@ -110,21 +103,67 @@ function Assert-GateActionTargets {
             $result = & $member $query 'Execute' @()
             if (-not (& $member $result 'IsEmpty' @())) { continue }
         }
-        $filter = 'Цель.Наименование = &Имя'
-        $value = $exact
-        if ($contains) {
-            $filter = 'ВРЕГ(Цель.Наименование) ПОДОБНО ВРЕГ(&Имя) СПЕЦСИМВОЛ "~"'
-            $value = '%' + $contains.Replace('~','~~').Replace('%','~%').Replace('_','~_').Replace('[','~[').Replace(']','~]') + '%'
+        $targets = @($Rules[$id])
+        if (-not $targets.Count) { throw ("Действие {0}: не заданы условия в DeployActionTargets." -f $id) }
+        foreach ($rule in $targets) {
+            if ($rule -isnot [System.Collections.IDictionary]) { throw ("Действие {0}: условие DeployActionTargets должно быть таблицей." -f $id) }
+            if ($rule.Contains('RetiredBy')) {
+                throw ("Действие {0} ещё не выполнено в рабочей базе. Продолжение с этим исполнителем запрещено. Нужен проверенный комплект с действием {1}." -f $id,$rule['RetiredBy'])
+            }
+            $catalog = [string]$rule['Catalog']
+            $exact = [string]$rule['NameEquals']
+            $contains = [string]$rule['NameContains']
+            $lookup = [string]$rule['LookupName']
+            if ($catalog -cnotmatch '^[\p{L}_][\p{L}\p{Nd}_]*$' -or @($exact,$contains,$lookup | Where-Object { $_ }).Count -ne 1) {
+                throw ("Действие {0}: укажи Catalog и один отбор NameEquals, NameContains или LookupName в DeployActionTargets." -f $id)
+            }
+            if ($rule.Contains('ExpectedRef') -and -not $lookup) { throw ("Действие {0}: ExpectedRef требует LookupName." -f $id) }
+            # ** Хлебников С.Ю. 20261203 НайтиПоНаименованию без родителя может вернуть и помеченный одноимённый элемент.
+            if ($lookup) {
+                if ($rule['ParentName']) { throw ("Действие {0}: для LookupName не задаётся ParentName." -f $id) }
+                $expected = [guid]::Empty
+                if ($rule.Contains('ExpectedRef') -and (-not [guid]::TryParseExact([string]$rule['ExpectedRef'],'D',[ref]$expected) -or $expected -eq [guid]::Empty)) {
+                    throw ("Действие {0}: для {1} «{2}» нужен подтверждённый UUID в ExpectedRef." -f $id,$catalog,$lookup)
+                }
+                $catalogs = & $member $metadata 'Catalogs'
+                $description = & $member $catalogs 'Find' @($catalog)
+                if ($null -eq $description) { throw ("Действие {0}: справочника {1} нет в рабочей базе." -f $id,$catalog) }
+                $folder = 'ЛОЖЬ'
+                if (& $member $description 'Hierarchical') { $folder = 'Цель.ЭтоГруппа' }
+                $text = "ВЫБРАТЬ ПЕРВЫЕ 2 Цель.ПометкаУдаления КАК Удалена, $folder КАК Папка, Цель.Ссылка КАК Карточка ИЗ Справочник.$catalog КАК Цель ГДЕ Цель.Наименование = &Имя"
+                $query = & $member $Connection 'NewObject' @('Query', $text)
+                $null = & $member $query 'SetParameter' @('Имя', $lookup)
+                $result = & $member $query 'Execute' @()
+                $rows = & $member $result 'Select' @()
+                if (-not (& $member $rows 'Next' @())) { throw ("Действие {0}: в справочнике {1} нет элемента «{2}»." -f $id,$catalog,$lookup) }
+                $inactive = (& $member $rows 'Удалена') -or (& $member $rows 'Папка')
+                $card = & $member $rows 'Карточка'
+                if (& $member $rows 'Next' @()) { throw ("Действие {0}: найдено несколько записей {1} с именем «{2}»." -f $id,$catalog,$lookup) }
+                if ($inactive) { throw ("Действие {0}: «{1}» в справочнике {2} помечена на удаление или это папка." -f $id,$lookup,$catalog) }
+                if ($expected -ne [guid]::Empty) {
+                    $uuid = & $member $card 'UUID' @()
+                    $actual = & $member $Connection 'String' @($uuid)
+                    if ($actual -ine $expected.ToString()) { throw ("Действие {0}: у «{1}» в справочнике {2} другая ссылка." -f $id,$lookup,$catalog) }
+                }
+                continue
+            }
+            # ** Хлебников С.Ю. 20261203 конец
+            $filter = 'Цель.Наименование = &Имя'
+            $value = $exact
+            if ($contains) {
+                $filter = 'ВРЕГ(Цель.Наименование) ПОДОБНО ВРЕГ(&Имя) СПЕЦСИМВОЛ "~"'
+                $value = '%' + $contains.Replace('~','~~').Replace('%','~%').Replace('_','~_').Replace('[','~[').Replace(']','~]') + '%'
+            }
+            $text = "ВЫБРАТЬ ПЕРВЫЕ 2 Цель.Ссылка ИЗ Справочник.$catalog КАК Цель ГДЕ НЕ Цель.ЭтоГруппа И НЕ Цель.ПометкаУдаления И $filter"
+            if ($rule['ParentName']) { $text += ' И Цель.Родитель.Наименование = &Папка' }
+            $query = & $member $Connection 'NewObject' @('Query', $text)
+            $null = & $member $query 'SetParameter' @('Имя', $value)
+            if ($rule['ParentName']) { $null = & $member $query 'SetParameter' @('Папка', [string]$rule['ParentName']) }
+            $result = & $member $query 'Execute' @()
+            $rows = & $member $result 'Select' @()
+            if (-not (& $member $rows 'Next' @())) { throw ("Действие {0}: в рабочей базе нет подходящих элементов справочника {1} (имя: {2}{3}, папка: {4})." -f $id,$catalog,$exact,$contains,$rule['ParentName']) }
+            if ($rule['Unique'] -and (& $member $rows 'Next' @())) { throw ("Действие {0}: в справочнике {1} найдено несколько подходящих элементов вместо одного." -f $id,$catalog) }
         }
-        $text = "ВЫБРАТЬ ПЕРВЫЕ 2 Цель.Ссылка ИЗ Справочник.$catalog КАК Цель ГДЕ НЕ Цель.ЭтоГруппа И НЕ Цель.ПометкаУдаления И $filter"
-        if ($rule['ParentName']) { $text += ' И Цель.Родитель.Наименование = &Папка' }
-        $query = & $member $Connection 'NewObject' @('Query', $text)
-        $null = & $member $query 'SetParameter' @('Имя', $value)
-        if ($rule['ParentName']) { $null = & $member $query 'SetParameter' @('Папка', [string]$rule['ParentName']) }
-        $result = & $member $query 'Execute' @()
-        $rows = & $member $result 'Select' @()
-        if (-not (& $member $rows 'Next' @())) { throw ("Действие {0}: в рабочей базе нет подходящих элементов справочника {1} (имя: {2}{3}, папка: {4})." -f $id,$catalog,$exact,$contains,$rule['ParentName']) }
-        if ($rule['Unique'] -and (& $member $rows 'Next' @())) { throw ("Действие {0}: в справочнике {1} найдено несколько подходящих элементов вместо одного." -f $id,$catalog) }
     }
 }
 # ** Хлебников С.Ю. 20261124 конец

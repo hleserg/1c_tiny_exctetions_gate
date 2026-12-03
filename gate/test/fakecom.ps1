@@ -244,6 +244,9 @@ function New-FakeComConnection {
     $registers = [pscustomobject]@{}
     $registers | Add-Member ScriptMethod Find { param($Name) return $Name }
     $metadata | Add-Member -NotePropertyName InformationRegisters -NotePropertyValue $registers
+    $catalogs = [pscustomobject]@{}
+    $catalogs | Add-Member ScriptMethod Find { param($Name) return [pscustomobject]@{Hierarchical = $Name -ne 'Пользователи'} }
+    $metadata | Add-Member -NotePropertyName Catalogs -NotePropertyValue $catalogs
     # ** Хлебников С.Ю. 20261124 конец
     $connection | Add-Member -NotePropertyName Metadata -NotePropertyValue $metadata
     $connection | Add-Member -MemberType ScriptMethod -Name Base64String -Value { param($Value) return [string]$Value }
@@ -296,6 +299,27 @@ function New-FakeComConnection {
                 $done = Get-FakeComList $baseState 'doneActions'
                 $result = [pscustomobject]@{ Empty = $done -cnotcontains $this.Parameters['Действие'] }
                 $result | Add-Member ScriptMethod IsEmpty { return $this.Empty }
+                return $result
+            }
+            if ($this.Text -match 'Цель\.ПометкаУдаления КАК Удалена') {
+                $name = $this.Parameters['Имя']
+                $hits = @((Get-FakeComList $baseState 'actionTargets') | Where-Object { $_.name -ieq $name } | Select-Object -First 2)
+                $result = [pscustomobject]@{Items=$hits}
+                $result | Add-Member ScriptMethod Select {
+                    $rows = [pscustomobject]@{Items=$this.Items;Index=-1;Удалена=$false;Папка=$false;Карточка=$null}
+                    $rows | Add-Member ScriptMethod Next {
+                        $this.Index++
+                        if ($this.Index -ge $this.Items.Count) { return $false }
+                        $item = $this.Items[$this.Index]
+                        $ref = [pscustomobject]@{Id=if ($item.PSObject.Properties['ref']) { $item.ref } else { '' }}
+                        $ref | Add-Member ScriptMethod UUID { return $this.Id }
+                        $this.Карточка = $ref
+                        $this.Удалена = $item.deleted
+                        $this.Папка = $this.Items[$this.Index].folder
+                        return $true
+                    }
+                    return $rows
+                }
                 return $result
             }
             if ($this.Text -match 'Цель\.Ссылка ИЗ Справочник\.') {

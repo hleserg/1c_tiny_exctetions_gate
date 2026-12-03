@@ -1000,6 +1000,16 @@ function Read-DeployConfig {
     if (Test-Path -LiteralPath $sitePath) {
         $site = Import-PowerShellDataFile -LiteralPath $sitePath
         foreach ($siteKey in @($site.Keys)) {
+            # ** Хлебников С.Ю. 20261203 Установленный профиль может содержать прежнюю таблицу условий. Сохраняем условия обеих сторон.
+            if ($siteKey -eq 'DeployActionTargets' -and $read[$siteKey] -is [hashtable]) {
+                foreach ($id in $site[$siteKey].Keys) {
+                    if ($read[$siteKey].ContainsKey($id)) {
+                        $read[$siteKey][$id] = @($site[$siteKey][$id]) + @($read[$siteKey][$id])
+                    } else { $read[$siteKey][$id] = $site[$siteKey][$id] }
+                }
+                continue
+            }
+            # ** Хлебников С.Ю. 20261203 конец
             $ownEmpty = $false
             if ($read.ContainsKey($siteKey)) {
                 $own = $read[$siteKey]

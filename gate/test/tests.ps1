@@ -2795,7 +2795,10 @@ function Original-Save-ProcessWindows {
             # ** Хлебников С.Ю. 20261124 Частичный выпуск возвращает ошибку также через обёртку журнала.
             $config['DeployActionTargets'] = @{
                 '20261117-01-Первое' = @{Catalog='Профили';NameContains='Продажи'}
-                '20261117-02-Второе' = @{Catalog='Профили';NameEquals='Кладовщик';ParentName='2026';Unique=$true}
+                '20261117-02-Второе' = @(
+                    @{Catalog='Профили';NameEquals='Кладовщик';ParentName='2026';Unique=$true}
+                    @{Catalog='Группы';LookupName='Склад';ExpectedRef='10000000-0000-0000-0000-000000000003'}
+                )
             }
             $config['PublishOperations'] = $true
             $config['RunFilesRepo'] = 'owner/ext'
@@ -2817,7 +2820,10 @@ function Original-Save-ProcessWindows {
             $com = New-ComState -ProdHash 'h2'
             $sales = @{ name='Опт ПРОДАЖИ'; parent=''; deleted=$false; folder=$false }
             $keeper = @{ name='Кладовщик'; parent='2026'; deleted=$false; folder=$false }
-            $com.bases.erp_base.actionTargets = @($sales,$keeper) # ** Хлебников С.Ю. 20261124
+            $source = @{name='Склад';parent='';deleted=$false;folder=$false;ref='10000000-0000-0000-0000-000000000003'}
+            $com.bases.erp_temp_test.doneActions = $ids
+            [IO.File]::WriteAllLines((Join-Path $runDir 'actions.txt'),@("action=$($ids[0])|already","action=$($ids[1])|already",'status=ok'),$utf8)
+            $com.bases.erp_base.actionTargets = @($sales,$keeper,$source) # ** Хлебников С.Ю. 20261124
             $failedRun = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Com $com -Answers $answers -Fake @{ actions = @(@{ fail = $ids[1] }) }
             Check-DeployCommon $failedRun
             Check ($failedRun.ExitCode -ne 0) 'частичное выполнение вернуло успех'
@@ -2849,6 +2855,27 @@ function Original-Save-ProcessWindows {
             $com.bases.erp_base.actionTargets = @($sales,$keeper,$keeper)
             $many = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Com $com -Answers @($answers[0])
             Check ($many.ExitCode -ne 0 -and ($many.Output -join ' ') -match 'вместо одного') 'неоднозначный точный отбор прошёл'
+            # Данные temp уже обработаны. До записи в рабочую обязательны обе карточки из второго условия.
+            $com.bases.erp_base.actionTargets = @($sales,$keeper)
+            Reset-FakeState $sb
+            $missingSecond = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Com $com -Answers @($answers[0])
+            Check ($missingSecond.ExitCode -ne 0 -and ($missingSecond.Output -join ' ') -match 'Склад') 'пропущена вторая зависимость после already в temp'
+            Check (@($missingSecond.Calls | Where-Object { $_.Line -match 'actions;in=|/UpdateDBCfg|/LoadCfg' }).Count -eq 0) 'после отсутствующей второй зависимости запущена запись'
+            Check ((@($missingSecond.ComLog | Select-Object -Skip @($many.ComLog).Count) -join ' ') -notmatch 'UpdateInfoBase|TerminateSession') 'до проверки менялись блокировки или сеансы'
+            $deletedSource = @{name='Склад';parent='';deleted=$true;folder=$false}
+            $com.bases.erp_base.actionTargets = @($sales,$keeper,$source,$deletedSource)
+            $collision = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Com $com -Answers @($answers[0])
+            Check ($collision.ExitCode -ne 0 -and ($collision.Output -join ' ') -match 'несколько.*Склад') 'помеченный одноимённый элемент прошёл точный поиск'
+            $replacement = $source.Clone()
+            $replacement.ref = '10000000-0000-0000-0000-000000000004'
+            $com.bases.erp_base.actionTargets = @($sales,$keeper,$replacement)
+            $wrongRef = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Com $com -Answers @($answers[0])
+            Check ($wrongRef.ExitCode -ne 0 -and ($wrongRef.Output -join ' ') -match 'другая ссылка') 'подмена UUID при прежнем имени прошла'
+            [IO.File]::WriteAllText((Join-Path $sb 'config.site.psd1'),(ConvertTo-Psd1 @{DeployActionTargets=@{
+                '20261117-01-Первое'=@{RetiredBy='20261117-01-ПервоеВ2'}
+            }}),$utf8)
+            $retired = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Com $com -Answers @($answers[0])
+            Check ($retired.ExitCode -ne 0 -and ($retired.Output -join ' ') -match 'комплект с действием 20261117-01-ПервоеВ2') 'старый локальный профиль скрыл замену действия'
             $com.bases.erp_base.doneActions = $ids
             $com.bases.erp_base.actionTargets = @()
             $skipped = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Com $com -Answers $answers -Fake @{ actions = @(@{ already = $ids }) }
