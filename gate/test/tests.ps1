@@ -2871,20 +2871,26 @@ function Original-Save-ProcessWindows {
             $com.bases.erp_base.actionTargets = @($sales,$keeper,$replacement)
             $wrongRef = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Com $com -Answers @($answers[0])
             Check ($wrongRef.ExitCode -ne 0 -and ($wrongRef.Output -join ' ') -match 'другая ссылка') 'подмена UUID при прежнем имени прошла'
+            $proof['targetRuleHashes'] = @{$ids[0] = ('ab' * 32)}
+            [IO.File]::WriteAllText((Join-Path $runDir 'verdict.json'), ($verdict | ConvertTo-Json -Depth 8), $utf8)
+            $missingPolicy = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Com $com -Answers @($answers[0])
+            Check ($missingPolicy.ExitCode -ne 0 -and ($missingPolicy.Output -join ' ') -match 'отсутствует контракт адресатов') 'подготовка без закреплённой карты адресатов разрешена'
+            $proof.Remove('targetRuleHashes')
+            [IO.File]::WriteAllText((Join-Path $runDir 'verdict.json'), ($verdict | ConvertTo-Json -Depth 8), $utf8)
             [IO.File]::WriteAllText((Join-Path $sb 'config.site.psd1'),(ConvertTo-Psd1 @{DeployActionTargets=@{
                 '20261117-01-Первое'=@{RetiredBy='20261117-01-ПервоеВ2'}
-            }}),$utf8)
+            }}),$utf8Bom)
             $retired = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Com $com -Answers @($answers[0])
-            Check ($retired.ExitCode -ne 0 -and ($retired.Output -join ' ') -match 'комплект с действием 20261117-01-ПервоеВ2') 'старый локальный профиль скрыл замену действия'
+            Check ($retired.ExitCode -ne 0 -and ($retired.Output -join ' ') -match 'комплект с действием 20261117-01-ПервоеВ2') ("старый локальный профиль скрыл замену действия: " + (($retired.Output | Select-Object -Last 12) -join " | "))
             $com.bases.erp_base.doneActions = $ids
             $com.bases.erp_base.actionTargets = @()
             $skipped = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Com $com -Answers $answers -Fake @{ actions = @(@{ already = $ids }) }
-            Check ($skipped.ExitCode -eq 0) 'условие ранее выполненного действия помешало выпуску'
+            Check ($skipped.ExitCode -eq 0) ("условие ранее выполненного действия помешало выпуску: " + (($skipped.Output | Select-Object -Last 12) -join " | "))
             # ** Хлебников С.Ю. 20261124 конец
             [IO.File]::WriteAllBytes($epf, [byte[]]@(67))
             Reset-FakeState $sb
             $changed = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Com $com -Answers @($answers[0])
-            Check ($changed.ExitCode -ne 0 -and ($changed.Output -join ' ') -match 'отличается от проверенной') 'подмена EPF прошла до подтверждения рабочей'
+            Check ($changed.ExitCode -ne 0 -and ($changed.Output -join ' ') -match 'отличается от проверенной') ("подмена EPF прошла до подтверждения рабочей: " + (($changed.Output | Select-Object -Last 12) -join " | "))
             Check (@($changed.Calls | Where-Object { $_.Line -match 'actions;in=' }).Count -eq 0) 'запущен другой исполнитель'
 
         }
@@ -7092,6 +7098,7 @@ $card.use = 'Отключена'
 # песочница, запуск скрипта и проверки отсюда.
 $tests = @($tests) + @(. (Join-Path $here 'deploy-contract.tests.ps1'))
 $tests = @($tests) + @(. (Join-Path $here 'action-file-preflight.tests.ps1'))
+$tests = @($tests) + @(. (Join-Path $here 'action-target-contract.tests.ps1'))
 $tests = @($tests) + @(. (Join-Path $here 'deploy-optional-file.tests.ps1'))
 # Приёмка поставок подрядчика (раздел 5.26).
 $tests = @($tests) + @(. (Join-Path $here 'delivery.tests.ps1'))

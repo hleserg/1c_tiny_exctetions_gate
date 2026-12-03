@@ -301,6 +301,21 @@ function New-FakeComConnection {
                 $result | Add-Member ScriptMethod IsEmpty { return $this.Empty }
                 return $result
             }
+            if ($this.Text -match 'Связи\.Ссылка = &Карточка И Связи\.(\w+) = &Значение') {
+                $field = $Matches[1]
+                $cardId = $this.Parameters['Карточка'].Id
+                $expectedId = $this.Parameters['Значение'].Id
+                $hit = (Get-FakeComList $baseState 'actionTargets') | Where-Object { $_.ref -eq $cardId }
+                if ($this.Text -match 'ИЗ Справочник\.\w+\.(\w+) КАК Связи') { $refs = @($hit.members.($Matches[1]).$field) }
+                else { $refs = @($hit.links.$field) }
+                $result = [pscustomobject]@{CountRows=@($refs | Where-Object { $_ -eq $expectedId }).Count}
+                $result | Add-Member ScriptMethod Select {
+                    $rows = [pscustomobject]@{Left=$this.CountRows}
+                    $rows | Add-Member ScriptMethod Next { $this.Left--; return $this.Left -ge 0 }
+                    return $rows
+                }
+                return $result
+            }
             if ($this.Text -match 'Цель\.ПометкаУдаления КАК Удалена') {
                 $name = $this.Parameters['Имя']
                 $hits = @((Get-FakeComList $baseState 'actionTargets') | Where-Object { $_.name -ieq $name } | Select-Object -First 2)
