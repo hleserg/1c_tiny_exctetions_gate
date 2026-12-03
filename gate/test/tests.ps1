@@ -5885,11 +5885,17 @@ exit 1
             Check-DeployCommon $boot -LocksExpected $false
             $state = Read-GitStateFile $sb
             $base = $state.commit
-            Set-GhBranch $gh main $base
             $files = Get-GhFiles $gh $base
             $path = 'processings/manifest.json'
-            $old = $utf8.GetString((Get-GhBlob $gh $files[$path])) | ConvertFrom-Json
-            $row = @($old)[0]
+            $bytes = Get-GhBlob $gh $files[$path]
+            $oldRows = $utf8.GetString($bytes) | ConvertFrom-Json
+            $row = @($oldRows)[0].PSObject.Copy()
+            # При первой поставке соседняя карточка ещё без ссылки, у другой в истории две строки.
+            $neighbour = [pscustomobject]@{folder='Архив';ref='20000000-1111-2222-3333-000000000002'}
+            $history = @(@{folder='Новая';ref=''},$neighbour,$row,$neighbour)
+            $source = New-GhCommit $gh $base @([pscustomobject]@{Path=$path;Bytes=$utf8.GetBytes((ConvertTo-Json -InputObject $history -Depth 6))}) 'Манифест при регистрации'
+            $base = New-GhCommit $gh $source @([pscustomobject]@{Path=$path;Bytes=$bytes}) 'Актуальные карточки'
+            Set-GhBranch $gh main $base
             $row.version = '2'
             $pending = New-GhCommit $gh $base @([pscustomobject]@{Path=$path;Bytes=$utf8.GetBytes((ConvertTo-Json -InputObject @($row) -Depth 6))}) 'Снимок версии на прежних байтах Git'
             $branch = 'temp/history-version'
@@ -5901,24 +5907,46 @@ exit 1
             $hash = [Security.Cryptography.SHA256]::Create()
             try { $sha=([BitConverter]::ToString($hash.ComputeHash($utf8.GetBytes($printNew)))).Replace('-','').ToLowerInvariant() } finally { $hash.Dispose() }
             $print = (@($files.Keys | Where-Object { $_ -like 'processings/Печать/*' } | Sort-Object | ForEach-Object { '{0}={1}' -f $_,$files[$_] }) -join "`n")
-            $state.loadedProcessings = [pscustomobject]@{'Печать'=@{commit=$base;ref=$proc.ref;sha256=$sha;sourcePrint=$print}}
+            $state.loadedProcessings = [pscustomobject]@{'Печать'=@{commit=$source;ref=$proc.ref;sha256=$sha;sourcePrint=$print}}
             [IO.File]::WriteAllText((Join-Path $sb 'git/ext/state.json'),(ConvertTo-Json $state -Depth 7),$utf8Bom)
             $id = '20261001-010000'
             $dir = New-Item -ItemType Directory -Path (Join-Path $sb ('runs/' + $id)) -Force
             $item = @{folder='Печать';ref=$proc.ref;loaded=$true;loadedSha256=$sha;newVersion='2'}
-            $verdict = @{runId=$id;baseKey='erp_temp_test';kitSource=('git owner/ext@' + $base);verdict='GREEN';kitDecision='rolledBack';kitProcessings=@($item)}
+            $verdict = @{runId=$id;baseKey='erp_temp_test';kitSource=('git owner/ext@' + $source);verdict='GREEN';kitDecision='rolledBack';kitProcessings=@($item)}
             $file = Join-Path $dir.FullName 'verdict.json'
             [IO.File]::WriteAllText($file,(ConvertTo-Json $verdict -Depth 5),$utf8Bom)
             $blocked = Invoke-Script @git -Arguments '-GitImport -GitUnattended'
             Check ($blocked.ExitCode -eq 0 -and (Read-GitStateFile $sb).pendingCommit -eq $pending) 'снимок подтверждён откатившимся прогоном'
             $verdict.kitDecision = ''
+            # У искомой ссылки в другом коммите две строки. Даже при верной квитанции версия остаётся на проверке.
+            $duplicate = [pscustomobject]@{ref=$proc.ref;folder='Вторая папка';version='1'}
+            $ambiguousRows = @($oldRows) + @($duplicate)
+            $ambiguous = New-GhCommit $gh $source @([pscustomobject]@{Path=$path;Bytes=$utf8.GetBytes((ConvertTo-Json -InputObject $ambiguousRows -Depth 6))}) 'Повторная ссылка'
+            $stateFile = Join-Path $sb 'git/ext/state.json'
+            $state.loadedProcessings.Печать.commit = $ambiguous
+            $verdict.kitSource = 'git owner/ext@' + $ambiguous
+            [IO.File]::WriteAllText($stateFile,(ConvertTo-Json $state -Depth 7),$utf8Bom)
             [IO.File]::WriteAllText($file,(ConvertTo-Json $verdict -Depth 5),$utf8Bom)
-            $menu = Invoke-Script -Sandbox $sb -Fake $git.Fake -Com $com -Answers @(
+            $unproven = Invoke-Script @git -Arguments '-GitImport -GitUnattended'
+            $unprovenState = Read-GitStateFile $sb
+            Check ($unproven.ExitCode -eq 0 -and $unprovenState.pendingCommit -eq $pending -and -not $unprovenState.loadedProcessings.Печать.PSObject.Properties['version']) 'неоднозначная ссылка подтвердила версию или остановила импорт'
+
+            $state.loadedProcessings.Печать.commit = $source
+            $verdict.kitSource = 'git owner/ext@' + $source
+            [IO.File]::WriteAllText($stateFile,(ConvertTo-Json $state -Depth 7),$utf8Bom)
+            [IO.File]::WriteAllText($file,(ConvertTo-Json $verdict -Depth 5),$utf8Bom)
+            $menuAnswers = @(
                 @{Kind='one'; Header='Гейт расширений'; Item='^Загрузить из git'},
                 @{Kind='one'; Header='Посмотрел'; Item='Вернуться в меню'},
                 @{Kind='one'; Header='Гейт расширений'; Item='^Выход'})
-            Check-DeployCommon $menu -LocksExpected $false
-            Check ($menu.ExitCode -eq 0 -and $menu.Output -match 'загружать нечего' -and -not (Read-GitStateFile $sb).pendingCommit) 'пункт меню остановился на служебной версии из старого прогона'
+            $pullsFile = Join-Path $gh.FakeDir 'pulls.txt'
+            $pulls = [IO.File]::ReadAllText($pullsFile)
+            foreach ($attempt in 1,2) {
+                $menu = Invoke-Script -Sandbox $sb -Fake $git.Fake -Com $com -Answers $menuAnswers
+                Check-DeployCommon $menu -LocksExpected $false
+                Check ($menu.ExitCode -eq 0 -and $menu.Output -match 'загружать нечего' -and -not (Read-GitStateFile $sb).pendingCommit) ("пункт меню остановился на служебной версии, попытка " + $attempt)
+            }
+            Check ([IO.File]::ReadAllText($pullsFile) -ceq $pulls) 'повторный пункт меню опубликовал PR'
             foreach ($mode in @('-GitImport -GitUnattended','-GitExport','-GitImport -GitUnattended')) {
                 $repeat = Invoke-Script @git -Arguments $mode
                 Check ($repeat.ExitCode -eq 0 -and -not (Read-GitStateFile $sb).pendingCommit) ('версия из прошлого прогона вызывает конфликт при ' + $mode)

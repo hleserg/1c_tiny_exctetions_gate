@@ -4581,6 +4581,19 @@ function Get-GitComparisonBase {
     return $known
 }
 
+function Read-GitRegistrationHistory {
+    # Старый манифест служит источником сведений о регистрации. Запрос по пути не требует всего дерева.
+    param($Gh, [string]$Commit, [string]$Path)
+    $blob = Get-GhFileAtRevision $Gh $Commit $Path
+    if (-not $blob) { return }
+    $json = [Text.Encoding]::UTF8.GetString((Get-GhBlob $Gh $blob)).TrimStart([char]0xfeff).Trim()
+    if ($json.StartsWith('[')) {
+        try { return (ConvertFrom-Json -InputObject $json -ErrorAction Stop) }
+        catch { Write-RunLog ("git: не удалось прочитать {0} в {1}: {2}" -f $Path,$Commit,$_.Exception.Message) }
+    }
+    else { Write-RunLog ("git: в {0} коммита {1} ожидался массив карточек" -f $Path,$Commit) }
+}
+
 function Restore-GitRegistrationVersions {
     # В старом state.json остались commit/ref/SHA, версия записи есть в локальном verdict.json.
     param($Setup, $State, $Snapshot, $HeadFiles, [string]$Head)
@@ -4600,7 +4613,7 @@ function Restore-GitRegistrationVersions {
     }
     if (-not $wanted.Count) { return $false }
     $commits = @{}
-    $commits[$Head] = $main
+    $commits[$Head] = $main.Values
     $restored = $false
     foreach ($dir in @(Get-ChildItem -LiteralPath $Setup.RunsDir -Directory | Where-Object { $_.Name -match '^\d{8}-\d{6}$' } | Sort-Object Name -Descending)) {
         $file = Join-Path $dir.FullName 'verdict.json'
@@ -4619,11 +4632,16 @@ function Restore-GitRegistrationVersions {
             if ((Get-UiField $run 'kitSource' '') -cne ('git ' + $Setup.Repo + '@' + $commit) -or
                 (Get-UiField $proc 'ref' '') -ine $ref -or (Get-UiField $proc 'loadedSha256' '') -ine $record['sha256'] -or -not (Get-UiField $proc 'newVersion' '')) { continue }
             if (-not $commits.ContainsKey($commit)) {
-                $files = Get-GhFiles $Setup.Gh $commit
-                $commits[$commit] = if ($files.ContainsKey($path)) { Read-GitCardRows (Get-GhBlob $Setup.Gh $files[$path]) } else { @{} }
+                $commits[$commit] = @(Read-GitRegistrationHistory $Setup.Gh $commit $path)
             }
-            $original = $commits[$commit][$ref]
-            if ($null -eq $original -or -not $original.PSObject.Properties['version'] -or $original.folder -cne $folder) { continue }
+            # Ссылка и папка должны указывать на одну строку. Чужие незаполненные ссылки в истории допустимы.
+            $candidates = @($commits[$commit] | Where-Object {
+                $ref -ieq (Get-UiField $_ 'ref' '') -or $folder -ieq (Get-UiField $_ 'folder' '')
+            })
+            if ($candidates.Count -ne 1) { continue }
+            $original = $candidates[0]
+            if ($ref -ine (Get-UiField $original 'ref' '') -or $folder -cne (Get-UiField $original 'folder' '') -or
+                (Get-UiField $original 'version' $null) -isnot [string]) { continue }
             $record['version'] = [string]$proc.newVersion
             $record['gitVersion'] = [string]$original.version
             $record['gitCardJson'] = ConvertTo-Json -InputObject $original -Compress -Depth 5
