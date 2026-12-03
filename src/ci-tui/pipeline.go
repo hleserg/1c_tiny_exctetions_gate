@@ -6,6 +6,7 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -470,17 +471,27 @@ func (m model) timeText() string {
 	if m.eta == nil {
 		return text
 	}
-	left := max(0, int(m.eta.seconds-time.Since(m.eta.at).Seconds()+0.5))
-	if left == 0 && m.eta.unknown > 0 {
-		return fmt.Sprintf("%s · шагов без оценки: %d", text, m.eta.unknown)
+	age, unknown := max(0, time.Since(m.eta.at).Seconds()), m.eta.unknown
+	if m.prog != nil && m.eta.activeTitle != "" && m.eta.activeTitle == m.prog.title {
+		budget := m.eta.activeBudget
+		if budget <= 0 {
+			unknown = max(1, unknown)
+		} else if age >= budget {
+			unknown++
+		}
+		age = min(age, max(0, budget))
+	}
+	left := max(0, int(math.Ceil(m.eta.seconds-age)))
+	if left == 0 && unknown > 0 {
+		return fmt.Sprintf("%s · шагов без оценки: %d", text, unknown)
 	}
 	if left < 60 {
 		text += fmt.Sprintf(" · осталось около %d с", left)
 	} else {
 		text += fmt.Sprintf(" · осталось около %d мин", (left+30)/60)
 	}
-	if m.eta.unknown > 0 {
-		text += fmt.Sprintf(" по известным шагам. Без оценки ещё %d", m.eta.unknown)
+	if unknown > 0 {
+		text += fmt.Sprintf(" по известным шагам. Без оценки ещё %d", unknown)
 	}
 	return text
 }

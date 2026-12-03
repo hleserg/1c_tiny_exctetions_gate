@@ -305,6 +305,8 @@
         Check ($batch.Checkpoints[$op.Dir].tail.Count -eq 1) 'замер плана вытесняет сообщения из текстового хвоста'
         Check ($first.phase -eq 'discovery' -and $first.nodes.Count -eq 1 -and $first.nodes[0].id -eq 'target' -and
             $first.nodes[0].status -eq 'active' -and -not $first.nodes[0].Contains('expectedSeconds')) 'потерян первоначальный план или появилась ложная оценка'
+        Check (-not $first.Contains('workSeconds') -and -not $first.Contains('downtimeSeconds') -and
+            -not $first.Contains('downtimeActive') -and -not $first.nodes[0].Contains('overdue')) 'старому плану приписаны неизвестные длительности или предупреждения'
         Send-OperationBatch $gh 'gate-runs' $batch
 
         $plan.phase='execution'; $plan.total=4; $plan.done=2; $plan.elapsedSeconds=20
@@ -388,7 +390,7 @@
         $op = Start-GateOperation $settings $profileFile 'deploy' -LocalOnly
         $plan=@{
             phase='execution';done=1;total=4;elapsedSeconds=29;etaSeconds=18;etaUnknown=1;confidence='low'
-            waitKind='sessions';operatorWaitSeconds=3;sessionWaitSeconds=11
+            waitKind='sessions';operatorWaitSeconds=3;sessionWaitSeconds=11;workSeconds=15;downtimeSeconds=26;downtimeActive=$true
             nodes=@(
                 @{id='target';status='done';elapsedSeconds=3},
                 @{id='apply-check';status='failed';elapsedSeconds=4},
@@ -405,8 +407,81 @@
             $end.etaSeconds -eq 0 -and $end.etaUnknown -eq 0 -and $end.confidence -eq 'unknown') 'у прерванного процесса сохранились ожидание или прогноз'
         Check (($end.nodes.status -join ',') -ceq 'done,failed,notrun,notrun' -and $end.done -eq 1 -and
             $end.nodes[2].elapsedSeconds -eq 5 -and $end.elapsedSeconds -eq 29 -and
-            $end.operatorWaitSeconds -eq 3 -and $end.sessionWaitSeconds -eq 11) 'потеряны результаты или приписана работа после последнего замера'
+            $end.operatorWaitSeconds -eq 3 -and $end.sessionWaitSeconds -eq 11 -and $end.workSeconds -eq 15 -and
+            $end.downtimeSeconds -eq 26 -and $end.downtimeActive) 'потеряны результаты или приписана работа после последнего замера'
         $md=$utf8.GetString(($batch.Changes | Where-Object Path -like '*/status.md').Bytes)
-        Check (-not $md.Contains('Ожидается завершение сеансов') -and $md.Contains('не выполнялся')) 'в итоговом Markdown осталось активное ожидание'
+        Check (-not $md.Contains('Ожидается завершение сеансов') -and $md.Contains('не выполнялся') -and
+            $md.Contains('На последнем замере простой продолжался') -and -not $md.Contains('Простой продолжается.')) 'в итоговом Markdown осталось активное ожидание'
+    }
+}
+
+@{
+    Name = 'telemetry-sender-deploy-timing'
+    Text = 'Предупреждение о длительности и пересекающийся простой публикуются без локальных названий и смены итога'
+    Run = {
+        param($Name)
+        $sb=New-GitSandbox $Name -Extra @{RunProgressToGit=$true;RunFilesRepo='owner/ext'}
+        $profileFile=Join-Path $sb 'config.psd1'
+        $settings=Import-PowerShellDataFile $profileFile
+        $gh=Get-FakeGh $sb
+        . (Join-Path $sb 'publish.ps1') -Config (Join-Path $sb 'unused')
+        . (Join-Path $sb 'operations.ps1')
+        $op=Start-GateOperation $settings $profileFile 'deploy' -LocalOnly
+        $spool=Get-OperationRoot $settings
+        $route=Get-OperationRoute $settings
+        $prefix='operations/' + (Split-Path -Leaf $op.Dir) + '/'
+        $plan=@{
+            phase='execution';done=0;total=1;elapsedSeconds=130;workSeconds=105;operatorWaitSeconds=25;sessionWaitSeconds=0
+            downtimeSeconds=115;downtimeActive=$true;waitKind='operator';etaSeconds=0;etaUnknown=1;confidence='unknown'
+            nodes=@(@{id='load-0123456789abcdef0123';title='ЗакрытоеИмяРасширения';status='active';elapsedSeconds=105;expectedSeconds=30;overdue=$true})
+        }
+        Write-OperationEvent $op 'step' @{status='waitingForOperator';waitId=[guid]::NewGuid().ToString('N');question='Продолжить?'}
+        Write-OperationEvent $op 'warn' @{stage='DeployEstimateOverrun';pipeline=$plan;title='ЗакрытоеИмяРасширения';status='resumed'}
+        $path=(Get-ChildItem -LiteralPath $op.Dir -Filter '*-warn.json').FullName
+        $raw=[IO.File]::ReadAllText($path)
+        Check (-not $raw.Contains('ЗакрытоеИмяРасширения')) 'публичный пакет предупреждения принял локальный заголовок'
+        # И отправитель нормализует уже записанное событие при чтении очереди.
+        $wire=$raw | ConvertFrom-Json
+        $wire | Add-Member NoteProperty message 'ЗакрытоеИмяФайла'
+        $wire | Add-Member NoteProperty status 'resumed' -Force
+        [IO.File]::WriteAllText($path, (ConvertTo-Json $wire -Depth 6 -Compress))
+        $batch=Read-OperationQueue $spool $route @() $false
+        $status=$batch.Checkpoints[$op.Dir]
+        $timing=$status.pipeline
+        Check ($status.status -eq 'waitingForOperator' -and $timing.elapsedSeconds -eq 130 -and $timing.workSeconds -eq 105 -and
+            $timing.downtimeSeconds -eq 115 -and $timing.downtimeActive -is [bool] -and $timing.downtimeActive -and
+            $timing.nodes[0].overdue -is [bool] -and $timing.nodes[0].overdue -and $timing.nodes[0].status -eq 'active') 'предупреждение отменило вопрос, изменило результат этапа или потеряло независимые интервалы'
+        $md=$utf8.GetString(($batch.Changes | Where-Object Path -eq ($prefix+'status.md')).Bytes)
+        Check ($md.Contains('Время работы — 105 с') -and $md.Contains('Простой базы — 115 с') -and $md.Contains('Простой продолжается') -and
+            $md.Contains('Загрузка расширения — выполняется, 105 с при оценке 30 с') -and $md.Contains('значительно дольше оценки по истории') -and
+            $status.tail[-1].Contains('Время этапа значительно превысило оценку по истории')) 'в статусе не видны простой, время работы или внимание к длительности'
+        Send-OperationBatch $gh 'gate-runs' $batch
+        foreach ($bad in @(@{key='workSeconds';value=-1},@{key='downtimeSeconds';value='ЗакрытоеИмяФайла'},@{key='downtimeActive';value='false'})) {
+            $badPlan=$plan.Clone(); $badPlan[$bad.key]=$bad.value
+            Check ($null -eq (ConvertTo-OperationPipeline $badPlan @())) 'план принял некорректный реквизит длительности или строку вместо флага'
+        }
+        $badPlan=$plan.Clone(); $badPlan.nodes=@($plan.nodes[0].Clone()); $badPlan.nodes[0].overdue='true'
+        Check ($null -eq (ConvertTo-OperationPipeline $badPlan @())) 'некорректный тип отметки превышения принят как истина'
+        $exportPlan=$plan.Clone(); $exportPlan.total=2
+        $exportPlan.nodes=@(@{id='export-processings-temp';status='done';elapsedSeconds=38},@{id='export-processings-prod';status='active';elapsedSeconds=15})
+        $export=ConvertTo-OperationPipeline $exportPlan @()
+        Check ($export.nodes[0].title -ceq 'Выгрузка обработок тестовой базы' -and $export.nodes[1].title -ceq 'Выгрузка обработок рабочей базы') 'публичные этапы двух выгрузок неразличимы'
+        $plan.phase='finished'; $plan.done=1; $plan.waitKind=''; $plan.etaUnknown=0; $plan.downtimeActive=$false
+        $plan.nodes[0].status='done'
+        Write-OperationEvent $op 'step' @{pipeline=$plan}
+        Write-OperationEvent $op 'finish' @{status='updated';exitCode=0}
+        Send-OperationBatch $gh 'gate-runs' (Read-OperationQueue $spool $route @() $false)
+        $tree=Get-GhFiles $gh (Get-GhHead $gh 'gate-runs').Sha
+        $final=$utf8.GetString((Get-GhBlob $gh $tree[$prefix+'status.json'])) | ConvertFrom-Json
+        $warnings=@($tree.Keys | Where-Object { $_ -like ($prefix+'*-warn.json') })
+        Check ($warnings.Count -eq 1 -and $final.status -eq 'completed' -and $final.outcome -eq 'updated' -and $final.exitCode -eq 0 -and
+            $final.pipeline.nodes[0].status -eq 'done' -and $final.pipeline.nodes[0].overdue -and
+            $final.pipeline.downtimeActive -is [bool] -and -not $final.pipeline.downtimeActive) 'предупреждение о времени изменило успешный итог или осталось активное ожидание'
+        $warn=$utf8.GetString((Get-GhBlob $gh $tree[$warnings[0]])) | ConvertFrom-Json
+        Check ($warn.level -ceq 'WARN' -and $warn.stage -ceq 'DeployEstimateOverrun' -and $warn.pipeline.nodes[0].overdue -and
+            -not $warn.PSObject.Properties['message'] -and -not $warn.PSObject.Properties['status']) 'в удалённом предупреждении потеряна причина или остались произвольные поля'
+        foreach ($key in $tree.Keys) {
+            Check (-not ($utf8.GetString((Get-GhBlob $gh $tree[$key])) -match 'ЗакрытоеИмя')) 'имя локального объекта попало в публикацию'
+        }
     }
 }

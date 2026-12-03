@@ -193,3 +193,44 @@ func TestDeployUnexpectedExitFreezesLastSnapshot(t *testing.T) {
 		t.Fatalf("оборванная выкладка всё ещё выглядит активной:\n%s", panel)
 	}
 }
+
+// Самопроверка с оценкой 193 с шла 1587 с. Её остаток неизвестен, следующий этап всё ещё оценён.
+func TestDeployOverdueWorkAndDowntime(t *testing.T) {
+	m := deployEvent(t, testModel(120, 38), `{"kind":"deployPlan","phase":"execution","nodes":[{"id":"selfcheck","title":"Самопроверка","status":"active","elapsedSeconds":1587,"expectedSeconds":193,"overdue":true},{"id":"report","title":"Отчёт","status":"pending","expectedSeconds":120}],"done":0,"total":2,"elapsedSeconds":1800,"workSeconds":1620,"downtimeSeconds":1450,"downtimeActive":true,"etaSeconds":120,"etaUnknown":1,"waitKind":"","operatorWaitSeconds":150,"sessionWaitSeconds":30}`)
+	m.running = true
+	panel := m.viewPipe(96, 25)
+	checkDeployText(t, panel, "Прошло 30:00", "работа 27:00", "Простой 24:10", "идёт", "Самопроверка · дольше оценки", "26:27", "3:13", "По известным этапам ~2:00", "без оценки 1")
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 81, Height: 22})
+	m = next.(model)
+	checkDeployText(t, m.View(), "Самопроверка · дольше оценки", "Простой 24:10", "По известным этапам ~2:00")
+	m.deploy.received = time.Now().Add(-10 * time.Second)
+	m = deployEvent(t, m, `{"kind":"progress","title":"Формы","elapsed":1587,"expected":193,"remaining":0,"remainingUnknown":0}`)
+	checkDeployText(t, m.viewPipe(96, 25), "работа 27:10", "Простой 24:20", "По известным этапам ~2:00", "без оценки 1")
+
+	m = deployEvent(t, m, `{"kind":"deployPlan","phase":"execution","nodes":[{"id":"selfcheck","title":"Самопроверка","status":"active","elapsedSeconds":190,"expectedSeconds":193}],"done":0,"total":1,"elapsedSeconds":190,"workSeconds":190,"downtimeSeconds":0,"downtimeActive":false,"etaSeconds":3,"etaUnknown":0,"confidence":"medium"}`)
+	m.deploy.received = time.Now().Add(-4 * time.Second)
+	panel = m.viewPipe(96, 25)
+	checkDeployText(t, panel, "без оценки 1")
+	if strings.Contains(panel, "0:00") || strings.Contains(panel, "дольше оценки") || strings.Contains(panel, "Простой") {
+		t.Fatalf("после исчерпания оценки, до порога сигнала:\n%s", panel)
+	}
+	m.deploy.received = time.Now().Add(-63 * time.Second)
+	checkDeployText(t, m.viewPipe(96, 25), "Самопроверка · дольше оценки", "без оценки 1")
+	m = deployEvent(t, m, `{"kind":"deployPlan","phase":"execution","nodes":[{"id":"selfcheck","title":"Самопроверка","status":"active","elapsedSeconds":1587,"expectedSeconds":193,"overdue":true}],"total":1,"elapsedSeconds":1700,"workSeconds":1600,"downtimeSeconds":1400,"downtimeActive":true,"etaSeconds":0,"waitKind":"operator","operatorWaitSeconds":100}`)
+	m.deploy.received = time.Now().Add(-10 * time.Second)
+	panel = m.viewPipe(96, 25)
+	checkDeployText(t, panel, "работа 26:40", "Простой 23:30", "Оператор 1:50", "Самопроверка · дольше оценки", "без оценки 1")
+	if strings.Contains(panel, "Остаток работы по плану 0:00") {
+		t.Fatal("превышение со старым счётчиком неизвестных этапов стало нулевым остатком")
+	}
+}
+
+func TestDeployOverdueThreshold(t *testing.T) {
+	for _, tc := range []struct{ expected, below, at float64 }{{193, 252, 253}, {1000, 1199, 1200}} {
+		n := deployNode{Title: "Сверка", Status: "active", ExpectedSeconds: &tc.expected}
+		if strings.Contains(n.render(80, tc.below, "", false), "дольше оценки") {
+			t.Fatalf("ранний сигнал для оценки %.0f и факта %.0f", tc.expected, tc.below)
+		}
+		checkDeployText(t, n.render(80, tc.at, "", false), "дольше оценки")
+	}
+}

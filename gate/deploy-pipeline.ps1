@@ -5,7 +5,9 @@ $script:DeployPipelineState = $null
 
 function Initialize-DeployPipeline {
     $script:DeployPipelineState = @{
-        clock = [Diagnostics.Stopwatch]::StartNew(); phase = 'discovery'; nodes = [ordered]@{}
+        beganUtc = [datetime]::UtcNow; clock = [Diagnostics.Stopwatch]::StartNew()
+        phase = 'discovery'; nodes = [ordered]@{}
+        downtimeActive = $false; downtimeStart = 0.0; downtimeSeconds = 0.0
         waits = @{operator = 0; sessions = 0}; seconds = @{operator = 0.0; sessions = 0.0}
         waitKind = ''; waitSince = 0.0; lastPublished = -30.0
         historyFile = ''; history = @{}
@@ -51,7 +53,9 @@ function Get-DeployPipelineTimes {
     $sessions = $state.seconds.sessions
     if ($state.waitKind -eq 'operator') { $operator += $wall - $state.waitSince }
     if ($state.waitKind -eq 'sessions') { $sessions += $wall - $state.waitSince }
-    return @{wall = $wall; work = $wall - $operator - $sessions; operator = $operator; sessions = $sessions}
+    $downtime = $state.downtimeSeconds
+    if ($state.downtimeActive) { $downtime += $wall - $state.downtimeStart }
+    return @{wall=$wall; work=($wall - $operator - $sessions); operator=$operator; sessions=$sessions; downtime=$downtime}
 }
 
 function Publish-DeployPipeline {
@@ -63,12 +67,23 @@ function Publish-DeployPipeline {
     $state.lastPublished = $times.wall
     $eta = 0; $unknown = 0; $done = 0; $rating = 3
     $levels = @('unknown','low','medium','high')
+    $newOverruns = New-Object 'Collections.Generic.List[string]'
     $nodes = @(foreach ($node in $state.nodes.Values) {
         if (-not $node.estimate -and -not $node.operatorOnly) { $node.estimate = Get-DeployPipelineEstimate $node.id $node.historyTitle }
         $elapsed = $node.elapsed
         if ($node.status -eq 'active') { $elapsed = [Math]::Max(0.0, $times.work - $node.started) }
         $public = @{id=$node.id; title=$node.title; status=$node.status; elapsedSeconds=[int][Math]::Floor($elapsed)}
-        if ($node.estimate) { $public.expectedSeconds = $node.estimate.seconds }
+        if ($node.estimate) {
+            $public.expectedSeconds = $node.estimate.seconds
+            # Оценка исчерпана сразу по достижении плана. Сигнал даём один раз при
+            # значимом превышении, в том числе если между началом и итогом не было heartbeat.
+            $excess = $elapsed - $node.estimate.seconds
+            if (-not $node.overdue -and $excess -ge 60 -and $excess -ge (0.2 * $node.estimate.seconds)) {
+                $node.overdue = $true
+                $newOverruns.Add($node.id)
+            }
+            if ($node.overdue) { $public.overdue = $true }
+        }
         if ($node.status -in @('done','skipped')) { $done++ }
         if ($node.status -in @('active','pending') -and -not $node.operatorOnly) {
             if ($node.estimate -and $node.estimate.seconds -gt $elapsed) {
@@ -81,6 +96,7 @@ function Publish-DeployPipeline {
     if ($unknown -or $state.phase -eq 'finished') { $rating = 0 }
     $snapshot = @{phase=$state.phase; nodes=$nodes; total=$nodes.Count; done=$done
         etaSeconds=$eta; etaUnknown=$unknown; confidence=$levels[$rating]; elapsedSeconds=[int][Math]::Floor($times.wall)
+        workSeconds=[int][Math]::Floor([Math]::Max(0.0, $times.work)); downtimeSeconds=[int][Math]::Floor($times.downtime); downtimeActive=$state.downtimeActive
         operatorWaitSeconds=[int][Math]::Floor($times.operator); sessionWaitSeconds=[int][Math]::Floor($times.sessions); waitKind=$state.waitKind}
     if ($script:UiChannelDir) { Send-UiEvent (@{kind='deployPlan'} + $snapshot) }
     elseif (-not $Heartbeat) {
@@ -99,7 +115,18 @@ function Publish-DeployPipeline {
         }
         Write-Host ("План выпуска: {0}/{1}, осталось работы {2}{3}" -f $done, $nodes.Count, $remaining, $wait)
     }
-    if ($script:UiOperation) { Write-OperationEvent $script:UiOperation 'step' @{pipeline=$snapshot} }
+    if ($newOverruns.Count -and -not $script:UiChannelDir) {
+        foreach ($item in $nodes) {
+            if ($newOverruns.Contains($item.id)) {
+                Write-Host ('Дольше прогноза: {0}, факт {1}, оценка {2}' -f $item.title,
+                    (Format-UiDuration $item.elapsedSeconds), (Format-UiDuration $item.expectedSeconds)) -ForegroundColor Yellow
+            }
+        }
+    }
+    if ($script:UiOperation) {
+        if ($newOverruns.Count) { Write-OperationEvent $script:UiOperation 'warn' @{stage='DeployEstimateOverrun';pipeline=$snapshot} }
+        else { Write-OperationEvent $script:UiOperation 'step' @{pipeline=$snapshot} }
+    }
 }
 
 function Set-DeployPipelinePlan {
@@ -123,7 +150,7 @@ function Set-DeployPipelinePlan {
         elseif ($step.PSObject.Properties['historyTitle']) { $historyTitle = [string]$step.historyTitle }
         if (-not $historyTitle) { $historyTitle = [string]$step.title }
         $next[$id] = @{id=$id;title=[string]$step.title;historyTitle=$historyTitle;status='pending'
-            started=0.0;elapsed=0.0;estimate=$null;operatorOnly=$operatorOnly}
+            started=0.0;elapsed=0.0;estimate=$null;overdue=$false;operatorOnly=$operatorOnly}
     }
     $state.nodes = $next
     $state.phase = $Phase
@@ -136,7 +163,7 @@ function Start-DeployPipelineStep {
     if (-not $state -or $Id -cnotmatch '^[a-z][a-z0-9_-]{0,95}$') { return }
     if (-not $state.nodes.Contains($Id)) {
         if (-not $Title) { return }
-        $state.nodes[$Id] = @{id=$Id;title=$Title;historyTitle=$Title;status='pending';started=0.0;elapsed=0.0;estimate=$null;operatorOnly=$false}
+        $state.nodes[$Id] = @{id=$Id;title=$Title;historyTitle=$Title;status='pending';started=0.0;elapsed=0.0;estimate=$null;overdue=$false;operatorOnly=$false}
     }
     $node = $state.nodes[$Id]
     if ($node.status -ne 'pending') { return }
@@ -157,6 +184,20 @@ function Complete-DeployPipelineStep {
         }
     } elseif ($node.status -ne 'pending' -or $Status -ne 'skipped') { return }
     $node.status = $Status
+    Publish-DeployPipeline
+}
+
+# Отсчёт по границам своей блокировки входа из отчёта deploy.ps1. База может
+# быть закрыта как во время работы, так и при ожидании. Простой не вычитается из рабочего ETA.
+function Set-DeployPipelineDowntime {
+    param([bool]$Active, [datetime]$At = (Get-Date))
+    $state = $script:DeployPipelineState
+    if (-not $state -or $state.downtimeActive -eq $Active) { return }
+    $seconds = ($At.ToUniversalTime() - $state.beganUtc).TotalSeconds
+    $boundary = [Math]::Max(0.0, [Math]::Min($state.clock.Elapsed.TotalSeconds, $seconds))
+    if ($Active) { $state.downtimeStart = $boundary }
+    else { $state.downtimeSeconds += [Math]::Max(0.0, $boundary - $state.downtimeStart) }
+    $state.downtimeActive = $Active
     Publish-DeployPipeline
 }
 

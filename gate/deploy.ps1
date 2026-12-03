@@ -778,6 +778,7 @@ function Wait-ProdWarnLock {
             $script:ProdClosedAt = Get-Date
         }
         else { $script:ProdClosedAt = $lockAt }
+        Set-DeployPipelineDowntime -Active $true -At $script:ProdClosedAt
     }
     Stop-ProdSessionsForDeploy $script:WarnLink
 }
@@ -853,6 +854,7 @@ function Clear-ProdLocks {
             # ** Хлебников С.Ю. 20261120 Простой (#24): считается, только если базу закрывал этот запуск и он же открыл.
             if ($released -and ([string]$released).Contains('начала сеансов') -and $null -ne $script:ProdClosedAt -and $null -eq $script:ProdOpenedAt) {
                 $script:ProdOpenedAt = Get-Date
+                Set-DeployPipelineDowntime -Active $false -At $script:ProdOpenedAt
                 $downtime = Get-ProdDowntimeText
                 Write-Line ('  ' + $downtime)
                 Write-RunLog $downtime
@@ -1138,6 +1140,8 @@ if (-not $SnapshotTemp) {
                     elseif (-not $CancelPrepared) {
                         @{ id='verdict'; title='Проверенный прогон гейта' }
                         @{ id='compare-extensions'; title='Сравнение расширений' }
+                        @{ id='export-processings-temp'; title='Выгрузка обработок тестовой базы'; historyTitle=("Выгрузить обработки {0}" -f $cfg['Base']) }
+                        @{ id='export-processings-prod'; title='Выгрузка обработок рабочей базы'; historyTitle=("Выгрузить обработки {0}" -f $cfg['ProdBase']) }
                         @{ id='compare-processings'; title='Сравнение внешних обработок' }
                         @{ id='selection'; title='Выбор состава обновления' }
                     }
@@ -7739,7 +7743,6 @@ else {
     }
 
     Complete-DeployPipelineStep -Id compare-extensions
-    Start-DeployPipelineStep -Id compare-processings
     # Внешние обработки и отчёты: файлы из справочника обеих баз, сравнение по хешу файла. Только чтение.
     Write-UiSection ("ВНЕШНИЕ ОБРАБОТКИ: {0} ПРОТИВ {1}" -f $script:TempBase, $script:ProdBase)
     if (-not $script:UiChannelDir) {
@@ -7747,8 +7750,13 @@ else {
     }
     $processingsPending = @()
     $skippedProcessings = New-Object System.Collections.Generic.List[string]
+    Start-DeployPipelineStep -Id export-processings-temp
     $tempProcExport = Export-Processings -WithDates -BaseName $script:TempBase -User $script:TempUser -Password $script:TempPassword -Dir (Join-Path $script:RunDir 'processings\temp')
+    Complete-DeployPipelineStep -Id export-processings-temp -Status $(if ($tempProcExport.Ok) { 'done' } else { 'failed' })
+    Start-DeployPipelineStep -Id export-processings-prod
     $prodProcExport = Export-Processings -WithDates -BaseName $script:ProdBase -User $script:ProdUser -Password $script:ProdPassword -Dir (Join-Path $script:RunDir 'processings\prod')
+    Complete-DeployPipelineStep -Id export-processings-prod -Status $(if ($prodProcExport.Ok) { 'done' } else { 'failed' })
+    if ($tempProcExport.Ok -and $prodProcExport.Ok) { Start-DeployPipelineStep -Id compare-processings }
     if (-not $tempProcExport.Ok) { Write-Line ("  {0}: не выгрузил - {1}" -f $script:TempBase, $tempProcExport.Error) 'Yellow' }
     if (-not $prodProcExport.Ok) { Write-Line ("  {0}: не выгрузил - {1}" -f $script:ProdBase, $prodProcExport.Error) 'Yellow' }
     if ($Resume -and -not $resumeBeforeWrite) { Assert-ResumeInstalled $prodStates $prodProcExport }
@@ -7804,7 +7812,7 @@ else {
         $advice.Add([pscustomobject]@{ Kind = 'note'; Text = 'внешние обработки сравнить не удалось: в этот раз они не обновляются' })
     }
 
-    Complete-DeployPipelineStep -Id compare-processings
+    Complete-DeployPipelineStep -Id compare-processings -Status $(if ($tempProcExport.Ok -and $prodProcExport.Ok) { 'done' } else { 'skipped' })
     Start-DeployPipelineStep -Id selection
     Write-UiSection 'ЧТО ДАЛЬШЕ'
     foreach ($item in $advice) {
@@ -8595,6 +8603,7 @@ if ($needExclusive) {
         finally { Save-ProdLockFile }
         if (-not $Warn) {
             $script:ProdClosedAt = Get-Date
+            Set-DeployPipelineDowntime -Active $true -At $script:ProdClosedAt
             Write-Line ("  поставил блокировку начала сеансов до {0}; сниму в конце" -f $until.ToString('HH:mm')) 'Green'
             return
         }

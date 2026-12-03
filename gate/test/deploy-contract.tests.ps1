@@ -99,6 +99,81 @@ function New-ActionsKit {
 
 @(
     @{
+        Name = 'deploy-pipeline-overrun-and-downtime'
+        Text = 'Ночной выпуск: исчерпанный прогноз, сигнал внимания и простой базы'
+        Run = {
+            . (Join-Path $ciRoot 'stats.ps1')
+            . (Join-Path $ciRoot 'ui.ps1')
+            . (Join-Path $ciRoot 'deploy-pipeline.ps1')
+            $script:UiChannelDir = 'fixture'
+            $script:UiOperation = [pscustomobject]@{}
+            function Send-UiEvent { param($Data) $script:lastPipelineEvent = $Data }
+            function Write-OperationEvent {
+                param($Operation,$Event,$Fields)
+                if ($Event -eq 'warn') { $script:overrunEvents.Add($Fields) }
+            }
+            $script:overrunEvents = New-Object 'Collections.Generic.List[object]'
+            $dir = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
+            try {
+                Initialize-Stats -Dir $dir -Source deploy -Base fixture -Run old
+                foreach ($step in @(@('export-processings-prod',467),@('dump-temp',26),@('apply',193),@('report',20))) {
+                    Add-StatFact -Title ('deploy-stage/' + $step[0]) -Seconds $step[1] -PipelineStage
+                }
+                Set-StatRun current
+                Initialize-DeployPipeline
+                $clock = [pscustomobject]@{Elapsed=[TimeSpan]::Zero}
+                $clock | Add-Member ScriptMethod Stop {}
+                $script:DeployPipelineState.clock = $clock
+                $epoch = $script:DeployPipelineState.beganUtc
+                Set-DeployPipelinePlan discovery @(@{id='export-processings-prod';title='Выгрузка обработок'})
+                Start-DeployPipelineStep export-processings-prod
+                $clock.Elapsed = [TimeSpan]::FromSeconds(467)
+                Publish-DeployPipeline
+                Check ($script:lastPipelineEvent.etaUnknown -eq 1 -and $script:overrunEvents.Count -eq 0) 'В 7:47 остаток исчерпан, существенного превышения ещё нет'
+                $clock.Elapsed = [TimeSpan]::FromSeconds(575)
+                Complete-DeployPipelineStep export-processings-prod
+                Check ($script:overrunEvents.Count -eq 1 -and $script:lastPipelineEvent.nodes[0].overdue) 'При 9:35 вместо 7:47 нужен один сигнал даже без промежуточного замера'
+                Set-DeployPipelinePlan execution @(@{id='dump-temp';title='Выгрузка расширения'},@{id='apply';title='Обновление конфигурации'},@{id='report';title='Итог'})
+                Start-DeployPipelineStep dump-temp
+                $clock.Elapsed = [TimeSpan]::FromSeconds(770)
+                Publish-DeployPipeline
+                Check ($script:lastPipelineEvent.etaUnknown -eq 1 -and $script:lastPipelineEvent.etaSeconds -eq 213 -and $script:overrunEvents.Count -eq 2) 'При 3:15 вместо 0:26 известен остаток только следующих этапов'
+                Complete-DeployPipelineStep dump-temp
+                # Дополнительные ожидания задаём в фикстуре отдельно от длительностей наблюдавшегося выпуска.
+                Set-DeployPipelineWait operator $true
+                $clock.Elapsed = [TimeSpan]::FromSeconds(830)
+                Set-DeployPipelineWait operator $false
+                Set-DeployPipelineWait sessions $true
+                $clock.Elapsed = [TimeSpan]::FromSeconds(860)
+                Set-DeployPipelineWait sessions $false
+                $clock.Elapsed = [TimeSpan]::FromSeconds(1005)
+                Set-DeployPipelineDowntime $true -At $epoch.AddSeconds(1000)
+                Start-DeployPipelineStep apply
+                $clock.Elapsed = [TimeSpan]::FromSeconds(1198)
+                Publish-DeployPipeline
+                Check ($script:lastPipelineEvent.etaSeconds -eq 20 -and $script:lastPipelineEvent.etaUnknown -eq 1) 'При 3:13 остаток активной загрузки неизвестен'
+                $clock.Elapsed = [TimeSpan]::FromSeconds(2592)
+                Publish-DeployPipeline
+                $actual = $script:lastPipelineEvent.nodes[2]
+                Check ($actual.expectedSeconds -eq 193 -and $actual.elapsedSeconds -eq 1587 -and $actual.overdue -and
+                    $script:lastPipelineEvent.etaUnknown -eq 1 -and $script:lastPipelineEvent.etaSeconds -eq 20) 'Снимок отличает превышение 26:27 от известных следующих этапов'
+                Complete-DeployPipelineStep apply
+                $clock.Elapsed = [TimeSpan]::FromSeconds(3984)
+                Set-DeployPipelineDowntime $false -At $epoch.AddSeconds(3983)
+                Start-DeployPipelineStep report
+                $clock.Elapsed = [TimeSpan]::FromSeconds(4004)
+                Complete-DeployPipelineStep report
+                $clock.Elapsed = [TimeSpan]::FromSeconds(5245)
+                Close-DeployPipeline completed
+                $end = $script:lastPipelineEvent
+                Check ($end.elapsedSeconds -eq 5245 -and $end.downtimeSeconds -eq 2983 -and -not $end.downtimeActive -and
+                    $end.operatorWaitSeconds -eq 60 -and $end.sessionWaitSeconds -eq 30 -and $end.workSeconds -eq 5155) 'Простой 49:43 пересекается с работой и не вычитается второй раз'
+                Check ($script:overrunEvents.Count -eq 3 -and @($script:overrunEvents | Where-Object stage -ne 'DeployEstimateOverrun').Count -eq 0 -and
+                    $end.done -eq 4 -and $end.phase -eq 'finished') 'Сигналы о времени не повторяются и не превращают успешные этапы в ошибку'
+            } finally { if (Test-Path $dir) { Remove-Item -LiteralPath $dir -Recurse -Force } }
+        }
+    }
+    @{
         Name = 'deploy-pipeline-clock-history'
         Text = 'Две фазы, история, календарное время и вложенные ожидания выпуска'
         Run = {

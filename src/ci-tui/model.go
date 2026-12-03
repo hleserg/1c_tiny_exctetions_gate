@@ -38,9 +38,11 @@ type progressState struct {
 
 // runEta - оценка, сколько осталось всего прогона: секунды на момент at и шаги без статистики.
 type runEta struct {
-	seconds float64
-	unknown int
-	at      time.Time
+	seconds      float64
+	unknown      int
+	at           time.Time
+	activeTitle  string
+	activeBudget float64 // остаток оценки активного шага на момент at
 }
 
 type tickMsg time.Time
@@ -483,6 +485,9 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.eta = nil
 				if *ev.Remaining >= 0 {
 					m.eta = &runEta{seconds: *ev.Remaining, unknown: ev.RemainingUnknown, at: time.Now()}
+					if ev.Expected > 0 {
+						m.eta.activeTitle, m.eta.activeBudget = ev.Title, ev.Expected-ev.Elapsed
+					}
 				}
 			}
 			var cmds []tea.Cmd

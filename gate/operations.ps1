@@ -100,9 +100,14 @@ function ConvertTo-OperationPipeline {
         $fields['waitKind'] -isnot [string] -or $fields['waitKind'] -cnotin @('','operator','sessions') -or $fields['nodes'] -isnot [Collections.IList]) { return }
 
     $plan = [ordered]@{phase=$fields['phase']; confidence=$fields['confidence']; waitKind=$fields['waitKind']}
-    foreach ($key in 'done','total','elapsedSeconds','etaSeconds','etaUnknown','operatorWaitSeconds','sessionWaitSeconds') {
+    foreach ($key in 'done','total','elapsedSeconds','etaSeconds','etaUnknown','operatorWaitSeconds','sessionWaitSeconds','workSeconds','downtimeSeconds') {
+        if ($key -in @('workSeconds','downtimeSeconds') -and -not $fields.Contains($key)) { continue }
         if ([string]$fields[$key] -cnotmatch '^[0-9]{1,15}$') { return }
         $plan[$key] = [long][string]$fields[$key]
+    }
+    if ($fields.Contains('downtimeActive')) {
+        if ($fields['downtimeActive'] -isnot [bool]) { return }
+        $plan.downtimeActive = $fields['downtimeActive']
     }
     if ($plan.total -ne $fields['nodes'].Count -or $plan.done -gt $plan.total -or $plan.etaUnknown -gt $plan.total) { return }
 
@@ -111,6 +116,7 @@ function ConvertTo-OperationPipeline {
     $labels = @{
         profile='Настройки и окружение'; target='Проверка цели и предыдущих обновлений'; verdict='Проверенный прогон гейта'
         'release-history'='История выпусков'; 'compare-extensions'='Сверка расширений'; 'compare-processings'='Сверка обработок'
+        'export-processings-temp'='Выгрузка обработок тестовой базы'; 'export-processings-prod'='Выгрузка обработок рабочей базы'
         selection='Выбор состава выпуска'; preflight='Проверка состава и окна обновления'; sessions='Подготовка базы и проверка сеансов'
         'undo-prepared'='Отмена подготовки'; 'confirm-base'='Подтверждение базы'; 'seal-prepared'='Фиксация комплекта'
         'confirm-cancel'='Подтверждение отмены подготовки'; 'prepared-copies'='Резервные копии из подготовки'
@@ -149,6 +155,10 @@ function ConvertTo-OperationPipeline {
             if ([string]$node['expectedSeconds'] -cnotmatch '^[0-9]{1,15}$') { return }
             $public.expectedSeconds = [long][string]$node['expectedSeconds']
         }
+        if ($node.Contains('overdue')) {
+            if ($node['overdue'] -isnot [bool]) { return }
+            $public.overdue = $node['overdue']
+        }
         $nodes.Add($public)
     }
     $plan.nodes = $nodes.ToArray()
@@ -158,7 +168,11 @@ function ConvertTo-OperationPipeline {
 function Get-OperationPublicFields {
     # Тексты интерфейса передаются как безопасные метки в точке выбора. Свободные
     # ответы, диагностические сообщения, имена пользователей, баз и серверов не копируем.
-    param([hashtable]$Fields, $Secrets)
+    param([hashtable]$Fields, $Secrets, [string]$Event)
+    if ($Event -ceq 'warn' -and $Fields['stage'] -ceq 'DeployEstimateOverrun') {
+        # В этом событии передаётся только время. Имена объектов и результат операции сюда не входят.
+        $Fields = @{stage='DeployEstimateOverrun'; level='WARN'; pipeline=$Fields['pipeline']}
+    }
     $safe = @{}
     foreach ($key in $Fields.Keys) {
         $value = $Fields[$key]
@@ -212,7 +226,7 @@ function Write-OperationEvent {
         $data = [ordered]@{ schemaVersion = 1; operationId = $id; seq = $Operation.Next; operation = $Operation.Name; event = $Event; time = [DateTimeOffset]::UtcNow.ToString('o') }
         $secrets = @()
         if ($Operation.PSObject.Properties['Secrets']) { $secrets = $Operation.Secrets }
-        $safe = Get-OperationPublicFields $Fields $secrets
+        $safe = Get-OperationPublicFields $Fields $secrets $Event
         foreach ($key in $safe.Keys) { $data[$key] = $safe[$key] }
         if ($Event -in @('warn','fail','crash')) { $data.level = $Event.ToUpperInvariant() }
         $leaf = '{0:D5}-{1}.json' -f $Operation.Next, $Event
@@ -428,6 +442,9 @@ function Update-OperationSnapshot {
         if ($Record.Contains('exitCode')) { $State.exitCode = $Record.exitCode }
     }
     $details = @($Record['status'], $Record['title'], $Record['message'], $Record['question'], $Record['answer'] | Where-Object { $_ })
+    if ($Record.event -ceq 'warn' -and $Record['stage'] -ceq 'DeployEstimateOverrun') {
+        $details += 'Время этапа значительно превысило оценку по истории.'
+    }
     # Частые замеры плана отражены в таблице. В хвосте оставляем сообщения и результаты.
     if ($Record.event -eq 'step' -and $Record.Contains('pipeline') -and -not $details.Count) { return }
     $label = (@($Record.time, $Record.event) + $details) -join '  '
@@ -452,12 +469,19 @@ function Format-OperationPipeline {
         "Достоверность оценки — $($levels[$Plan.confidence])."
     }
     "Время плана — $($Plan.elapsedSeconds) с. Ожидание оператора — $($Plan.operatorWaitSeconds) с, сеансов — $($Plan.sessionWaitSeconds) с."
+    if ($Plan.Contains('workSeconds')) { "Время работы — $($Plan.workSeconds) с." }
+    if ($Plan.Contains('downtimeSeconds')) { "Простой базы — $($Plan.downtimeSeconds) с. Он может совпадать с работой и ожиданием." }
+    if ($Plan['downtimeActive']) {
+        if ($Terminal -or $Plan.phase -eq 'finished') { 'На последнем замере простой продолжался.' }
+        else { 'Простой продолжается.' }
+    }
     ''
     $position = 0
     foreach ($node in $Plan.nodes) {
         $position++
         $timing = "$($node.elapsedSeconds) с"
         if ($node.Contains('expectedSeconds')) { $timing += " при оценке $($node.expectedSeconds) с" }
+        if ($node['overdue']) { $timing += ', значительно дольше оценки по истории' }
         "$position. $($node.title) — $($statuses[$node.status]), $timing"
     }
 }
@@ -519,7 +543,7 @@ function Get-OperationWireRecord {
     if (-not $fields['schemaVersion']) {
         foreach ($key in 'title','question','options','message','steps','pipeline') { $fields.Remove($key) }
     }
-    $safe = Get-OperationPublicFields $fields $Secrets
+    $safe = Get-OperationPublicFields $fields $Secrets $kind
     foreach ($key in $safe.Keys) { $record[$key] = $safe[$key] }
     if ($Directory.Name.StartsWith('history-')) {
         # В выпусках прежних версий поля были шире: восстанавливаем только типизированные результаты.
