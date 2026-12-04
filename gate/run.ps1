@@ -607,7 +607,8 @@ function Add-StepResult {
         [string]$Log = '',
         [int]$Seconds = 0,
         # Шаг взят готовым из прежнего прогона (продолжение с упавшего шага): имя прогона, где он выполнялся.
-        [string]$From = ''
+        [string]$From = '',
+        [hashtable]$UnitTests
     )
     Test-UiStop
     # phase - этап прогона, к которому относится шаг: по этапам продолжение берёт шаги готовыми.
@@ -622,7 +623,7 @@ function Add-StepResult {
         from    = $From
     }
     $script:Steps.Add($step)
-    Write-UiTelemetryResult -Title $Name -Status $Status -Seconds $Seconds
+    Write-UiTelemetryResult -Title $Name -Status $Status -Seconds $Seconds -UnitTests $UnitTests
     if ($script:StepsLogPath) {
         try { [System.IO.File]::AppendAllText($script:StepsLogPath, ((ConvertTo-Json -InputObject $step -Compress -Depth 3) + "`r`n"), $Utf8Bom) } catch { }
     }
@@ -4536,7 +4537,7 @@ function Invoke-UtStep {
     $catalogs = Get-UtCatalogs
     if ($catalogs.Count -eq 0) {
         # Выгрузки тестовых расширений нет: в базе их нет (и файлов тоже) или выгрузка не удалась (об этом - свой шаг выше).
-        Add-StepResult -Name $StepName -Status 'WARN' -Detail ("в {0} нет тестовых расширений {1} (или они не выгрузились): тесты не прогнаны. Файлы тестов - {2}\<имя>" -f $baseKey, ($unitTestExtensions -join ', '), $unitTestsDir)
+        Add-StepResult -Name $StepName -Status 'WARN' -Detail ("в {0} нет тестовых расширений {1} (или они не выгрузились): тесты не прогнаны. Файлы тестов - {2}\<имя>" -f $baseKey, ($unitTestExtensions -join ', '), $unitTestsDir) -UnitTests (New-UtTelemetry -Code catalog_missing)
         return
     }
     $known = New-Object System.Collections.Generic.List[object]
@@ -4550,7 +4551,7 @@ function Invoke-UtStep {
     if ($Filter) { $whitelist = @($Filter) }
     elseif ($disabled.Count -gt 0) { $whitelist = @($known | Where-Object { -not $_.Disabled -and $_.Registered } | ForEach-Object { $_.Key }) }
     if (($Filter -or $disabled.Count -gt 0) -and $whitelist.Count -eq 0) {
-        Add-StepResult -Name $StepName -Status 'OK' -Detail ("запускать нечего: все тесты выключены (@Выключен), выключено {0}" -f $disabled.Count)
+        Add-StepResult -Name $StepName -Status 'OK' -Detail ("запускать нечего: все тесты выключены (@Выключен), выключено {0}" -f $disabled.Count) -UnitTests (New-UtTelemetry -Code all_disabled -Counts @{disabled=$disabled.Count})
         return
     }
     $session = Invoke-UtSession -OutDir $outDir -Tests $whitelist -Title $StepName
@@ -4560,7 +4561,7 @@ function Invoke-UtStep {
         switch ($session.State) {
             'nostart' {
                 if (Test-UtEngineMissing) {
-                    Add-StepResult -Name $StepName -Status 'WARN' -Detail ("в {0} нет расширения {1} (движок YAxUnit ставится руками, см. readme.txt): тесты не прогнаны" -f $baseKey, $unitTestEngine) -Seconds $session.Seconds
+                    Add-StepResult -Name $StepName -Status 'WARN' -Detail ("в {0} нет расширения {1} (движок YAxUnit ставится руками, см. readme.txt): тесты не прогнаны" -f $baseKey, $unitTestEngine) -Seconds $session.Seconds -UnitTests (New-UtTelemetry -Code engine_missing)
                     return
                 }
                 $text = 'За {0} с YAxUnit не создал yaxunit.log. Проверь вход тонким клиентом в {2}, подключение расширения {1} и путь к unittests\yaxunit.json в run.log{3}.' -f $session.Seconds, $unitTestEngine, $baseKey, $windowsText
@@ -4568,17 +4569,20 @@ function Invoke-UtStep {
             'exited' { $text = 'Клиент закрылся без итога YAxUnit (код {0}). Сверь последние события в unittests\yaxunit.log и журнале регистрации 1С, затем повтори модульные тесты.' -f $session.ExitCode }
             default { $text = 'За {0} с YAxUnit не завершил тесты (UnitTestTimeoutMin){1}. Посмотри последнее задание в unittests\yaxunit.log и проверь, дошло ли оно до конца в журнале регистрации 1С.' -f $session.Seconds, $windowsText }
         }
-        Add-StepResult -Name $StepName -Status 'FAIL' -Detail $text -Log $session.Log -Seconds $session.Seconds
+        $code = switch ($session.State) { 'nostart' { 'client_no_start' }; 'exited' { 'client_exited' }; default { 'timeout' } }
+        $counts = @{}
+        if ($session.State -eq 'exited' -and $null -ne $session.ExitCode) { $counts.exitCode = $session.ExitCode }
+        Add-StepResult -Name $StepName -Status 'FAIL' -Detail $text -Log $session.Log -Seconds $session.Seconds -UnitTests (New-UtTelemetry -Code $code -Counts $counts)
         return
     }
     if (-not (Test-Path -LiteralPath $session.Junit)) {
-        Add-StepResult -Name $StepName -Status 'FAIL' -Detail ("YAxUnit записал код {0}, но отчёта jUnit нет: {1}. Проверь запись файла по журналу unittests\yaxunit.log и повтори модульные тесты." -f $session.Code, $session.Junit) -Log $session.Log -Seconds $session.Seconds
+        Add-StepResult -Name $StepName -Status 'FAIL' -Detail ("YAxUnit записал код {0}, но отчёта jUnit нет: {1}. Проверь запись файла по журналу unittests\yaxunit.log и повтори модульные тесты." -f $session.Code, $session.Junit) -Log $session.Log -Seconds $session.Seconds -UnitTests (New-UtTelemetry -Code report_missing -Counts @{exitCode=$session.Code})
         return
     }
     $results = @()
     try { $results = Read-UtJUnit $session.Junit }
     catch {
-        Add-StepResult -Name $StepName -Status 'FAIL' -Detail ("Не удалось прочитать отчёт jUnit. Проверь завершение записи в unittests\yaxunit.log и повтори модульные тесты. Ошибка чтения: {0}" -f $_.Exception.Message) -Log $session.Junit -Seconds $session.Seconds
+        Add-StepResult -Name $StepName -Status 'FAIL' -Detail ("Не удалось прочитать отчёт jUnit. Проверь завершение записи в unittests\yaxunit.log и повтори модульные тесты. Ошибка чтения: {0}" -f $_.Exception.Message) -Log $session.Junit -Seconds $session.Seconds -UnitTests (New-UtTelemetry -Code report_invalid)
         return
     }
     # Для карты покрытия: что выполнилось и с каким итогом (одиночный тест кнопкой карту не строит).
@@ -4592,6 +4596,8 @@ function Invoke-UtStep {
     $missing = @($expectedTests | Where-Object { -not $reported.ContainsKey($_) })
     $failed = @($results | Where-Object { Test-UtFailed $_.Status })
     $issue = ''
+    $counts = @{expected=$expectedTests.Count; reported=$results.Count; failed=$failed.Count; missing=$missing.Count; passed=@($results | Where-Object { $_.Status -eq 'OK' }).Count; skipped=@($results | Where-Object { $_.Status -eq 'SKIP' }).Count; assertionFailed=@($results | Where-Object { $_.Status -eq 'FAIL' }).Count; runtimeErrors=@($results | Where-Object { $_.Status -eq 'ERROR' }).Count; catalogProblems=$problems; disabled=$disabled.Count}
+    if ($session.State -eq 'done') { $counts.exitCode = $session.Code }
     if ($results.Count -eq 0) { $issue = 'в отчёте jUnit нет результатов тестов' }
     elseif ($missing.Count -gt 0) {
         $issue = 'в отчёте jUnit нет результатов запланированных тестов ({0}): {1}' -f $missing.Count, (($missing | Select-Object -First 5) -join ', ')
@@ -4603,7 +4609,8 @@ function Invoke-UtStep {
     if ($issue) {
         # Отчёт остаётся в папке прогона. unittests.txt доступен для принятия вручную только после этой проверки.
         $issue += '. Сверь unittests\exitcode.txt, junit.xml и последние записи yaxunit.log. После устранения расхождения повтори модульные тесты.'
-        Add-StepResult -Name $StepName -Status 'FAIL' -Detail $issue -Log $session.Junit -Seconds $session.Seconds
+        $code = if ($results.Count -eq 0) { 'report_empty' } elseif ($missing.Count -gt 0) { 'report_incomplete' } else { 'exit_mismatch' }
+        Add-StepResult -Name $StepName -Status 'FAIL' -Detail $issue -Log $session.Junit -Seconds $session.Seconds -UnitTests (New-UtTelemetry -Code $code -Counts $counts -Catalog $known -Results $failed -Missing $missing)
         return
     }
     $resultFile = Join-Path $RunDir 'unittests.txt'
@@ -4658,7 +4665,12 @@ function Invoke-UtStep {
         [System.IO.File]::WriteAllLines($unitBaselineFile, [string[]]$mergedLines, $Utf8Bom)
     }
     # ** Хлебников С.Ю. 20261120 конец
-    Add-StepResult -Name $StepName -Status $status -Detail $detail -Log $session.Junit -Seconds $session.Seconds
+    $counts.newFailed = @($comparison.NewFailed).Count
+    $counts.knownFailed = @($comparison.KnownFailed).Count
+    $counts.gone = $goneCount
+    $counts.changed = $changedCount
+    $code = if ($status -eq 'FAIL') { 'new_failure' } elseif ($status -eq 'WARN') { 'baseline_difference' } elseif ($failed.Count -gt 0) { 'known_failure' } else { 'passed' }
+    Add-StepResult -Name $StepName -Status $status -Detail $detail -Log $session.Junit -Seconds $session.Seconds -UnitTests (New-UtTelemetry -Code $code -Counts $counts -Catalog $known -Results $failed)
 }
 
 function Get-UtCheckIgnorePattern {

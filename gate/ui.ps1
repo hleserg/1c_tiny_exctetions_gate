@@ -182,13 +182,14 @@ function Get-UiTelemetryStep {
 }
 
 function Write-UiTelemetryResult {
-    param([string]$Title, [string]$Status, [double]$Seconds)
+    param([string]$Title, [string]$Status, [double]$Seconds, [hashtable]$UnitTests)
     if (-not $script:UiOperation -or $Status -notin @('OK','WARN','FAIL','SKIP')) { return }
     $fields = Get-UiTelemetryStep $Title
     $fields.elapsedSeconds = [int][Math]::Floor($Seconds)
     # Сохраняем seconds для читателей старого события о завершении шага.
     $fields.seconds = $fields.elapsedSeconds
     $fields.status = $Status.ToUpperInvariant()
+    if ($UnitTests) { $fields.unitTests = $UnitTests }
     Write-OperationEvent $script:UiOperation 'step' $fields
     if ($Status -in @('WARN','FAIL')) { Write-OperationEvent $script:UiOperation $Status.ToLowerInvariant() $fields }
 }

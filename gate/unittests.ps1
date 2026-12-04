@@ -452,6 +452,27 @@ function Test-UtFailed {
     return ($Status -eq 'FAIL' -or $Status -eq 'ERROR')
 }
 
+
+# ** Хлебников С.Ю. 20261204 Телеметрия тестов: только код результата, счётчики и технические ключи из каталога.
+# Не переносим Note/Name/Message/Context, тексты исключений, параметры и стек из jUnit.
+function New-UtTelemetry {
+    param([string]$Code, [hashtable]$Counts = @{}, $Catalog = @(), $Results = @(), $Missing = @())
+    $data = @{ code = $Code }
+    foreach ($key in $Counts.Keys) { $data[$key] = $Counts[$key] }
+    $allowed = @{}
+    foreach ($test in $Catalog) { if ($test.Key) { $allowed[[string]$test.Key] = [string]$test.Key } }
+    $ids = New-Object System.Collections.Generic.List[string]
+    foreach ($key in @($Missing) + @($Results | ForEach-Object { $_.Key -replace '\s*\[.*$', '' })) {
+        if ($key -and $allowed.ContainsKey([string]$key) -and $ids.Count -lt 20) {
+            $id = $allowed[[string]$key]
+            if (-not $ids.Contains($id)) { $ids.Add($id) }
+        }
+    }
+    if ($ids.Count) { $data.testIds = $ids.ToArray() }
+    return $data
+}
+# ** Хлебников С.Ю. 20261204 конец
+
 # Для оператора используем описание из проверенной версии тестов. Технический ключ сохраняется в эталоне и jUnit.
 function Get-UtDisplayTitle {
     param([string]$Key, [string]$Name, [hashtable]$Presentations)
