@@ -478,7 +478,8 @@ function Publish-RunFiles {
     $list = Get-RunFileList -Dir $Dir -Id $id -Secrets $secrets
     $readme = [pscustomobject]@{ Path = ('runs/{0}/README.md' -f $id); Bytes = (New-RunFilesReadme -Dir $Dir -Id $id -Kind $Kind -List $list -Secrets $secrets) }
     $result = [pscustomobject]@{ Url = (Get-RunFilesUrl -Repo $Repo -Branch $Branch -Id $id); Changed = 0; Skipped = $list.Skipped.Count; Secrets = $list.Secrets }
-    for ($try = 1; $try -le 2; $try++) {
+    $blobCache = @{}
+    for ($try = 1; $try -le 6; $try++) {
         $head = Get-GhHead -Gh $gh -Branch $Branch
         if ($head.Empty) { throw ('В репозитории {0} ещё нет ни одного коммита. Создайте начальный коммит в основной ветке и повторите отправку файлов.' -f $Repo) }
         $existing = @{}
@@ -504,7 +505,7 @@ function Publish-RunFiles {
             if ($known -ne (Get-GitBlobSha $latestBytes)) { $changes.Add([pscustomobject]@{ Path = 'runs/latest.txt'; Bytes = $latestBytes }) }
         }
         if ($changes.Count -eq 0) { return $result }
-        $commit = New-GhCommit -Gh $gh -Parent $head.Sha -Changes $changes.ToArray() -Message ('Прогон {0}: файлы прогона ({1})' -f $id, $Kind)
+        $commit = New-GhCommit -Gh $gh -Parent $head.Sha -Changes $changes.ToArray() -Message ('Прогон {0}: файлы прогона ({1})' -f $id, $Kind) -BlobCache $blobCache
         try {
             if ($head.Sha) { Set-GhBranch -Gh $gh -Branch $Branch -Sha $commit }
             else { Set-GhBranch -Gh $gh -Branch $Branch -Sha $commit -Create }
@@ -512,7 +513,10 @@ function Publish-RunFiles {
             return $result
         }
         catch {
-            if ($try -ge 2) { throw }
+            $errText = $_.Exception.Message
+            $isRace = ($errText -match '422|fast.?forward|не перематывается вперёд|Reference cannot be updated|already exists')
+            if (-not $isRace -or $try -ge 6) { throw }
+            if (-not $gh.FakeDir) { Start-Sleep -Milliseconds (300 * $try) }
         }
     }
     return $result

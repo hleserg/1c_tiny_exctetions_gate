@@ -4526,6 +4526,46 @@ function Invoke-UtSession {
         Windows = $windows; ExitCode = $exitCode }
 }
 
+function Get-UtLogDiagnostic {
+    param([string]$LogPath)
+    if (-not $LogPath -or -not (Test-Path -LiteralPath $LogPath -PathType Leaf)) { return 'yaxunit.log не создан' }
+    try {
+        $lines = @([System.IO.File]::ReadAllLines($LogPath, [System.Text.Encoding]::UTF8) |
+            ForEach-Object { $_.Trim().TrimStart([char]0xFEFF) } |
+            Where-Object { $_ })
+    } catch { return ('не удалось прочитать yaxunit.log: ' + $_.Exception.Message) }
+    if ($lines.Count -eq 0) { return 'yaxunit.log пуст' }
+    $lastErrIdx = -1
+    $lastStartIdx = -1
+    $lastFinishIdx = -1
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        $line = $lines[$i]
+        if ($line -match '\[ERR\]') { $lastErrIdx = $i }
+        if ($line -match 'Запуск теста\b') { $lastStartIdx = $i }
+        if ($line -match 'Завершен тест\b') { $lastFinishIdx = $i }
+    }
+    $parts = New-Object System.Collections.Generic.List[string]
+    if ($lastStartIdx -ge 0 -and $lastStartIdx -gt $lastFinishIdx) {
+        $parts.Add('оборвался на: ' + $lines[$lastStartIdx])
+    }
+    elseif ($lastStartIdx -ge 0) {
+        $parts.Add('последний старт: ' + $lines[$lastStartIdx])
+    }
+    if ($lastErrIdx -ge 0) {
+        $errText = $lines[$lastErrIdx]
+        if ($lastErrIdx + 1 -lt $lines.Count -and $lines[$lastErrIdx + 1] -notmatch '^\d{2}:\d{2}:\d{2}\.\d{3}\s+\[') {
+            $errText += ' ' + $lines[$lastErrIdx + 1]
+        }
+        $parts.Add('ошибка: ' + $errText)
+    }
+    if ($parts.Count -eq 0) {
+        $parts.Add('последняя строка: ' + $lines[$lines.Count - 1])
+    }
+    $joined = ($parts -join '; ') -replace '\s+', ' '
+    if ($joined.Length -gt 280) { $joined = $joined.Substring(0, 277) + '...' }
+    return $joined
+}
+
 function Invoke-UtStep {
     # Шаг «Модульные тесты»: каталог тестов (замечания к описаниям), прогон YAxUnit, сравнение с эталоном.
     # Новое падение - красный; замечания к описаниям - жёлтый; известные падения (есть в эталоне) - не новое.
@@ -4554,9 +4594,38 @@ function Invoke-UtStep {
         return
     }
     $session = Invoke-UtSession -OutDir $outDir -Tests $whitelist -Title $StepName
+    if ($session.State -eq 'exited' -and -not $script:StopRun) {
+        $firstSec = $session.Seconds
+        $firstExit = $session.ExitCode
+        $firstDiag = Get-UtLogDiagnostic $session.Log
+        $try1Log = Join-Path $outDir 'yaxunit.try1.log'
+        if (Test-Path -LiteralPath $session.Log -PathType Leaf) {
+            Copy-Item -LiteralPath $session.Log -Destination $try1Log -Force
+            Remove-Item -LiteralPath $session.Log -Force
+        }
+        Write-RunLog ("  YAxUnit: попытка 1 закрылась без итога (код {0}, {1} с; {2}) - повторяю один раз" -f $firstExit, $firstSec, $firstDiag)
+        Wait-UiDelay -Seconds 2
+        $retry = Invoke-UtSession -OutDir $outDir -Tests $whitelist -Title ($StepName + ' (повтор)')
+        $firstLogRel = ''
+        if (Test-Path -LiteralPath $try1Log -PathType Leaf) { $firstLogRel = 'unittests\yaxunit.try1.log' }
+        $session = [pscustomobject]@{
+            State = $retry.State
+            Seconds = ($firstSec + $retry.Seconds)
+            Code = $retry.Code
+            Junit = $retry.Junit
+            Log = $retry.Log
+            Windows = $retry.Windows
+            ExitCode = $retry.ExitCode
+            RetryNote = (' (со второй попытки: первая закрылась с кодом {0} через {1} с; {2})' -f $firstExit, $firstSec, $firstDiag)
+            FirstLog = $firstLogRel
+        }
+    }
     if ($session.State -ne 'done' -and $session.State -ne 'junit') {
         $windowsText = ''
         if (@($session.Windows).Count -gt 0) { $windowsText = '. Окна клиента: ' + (@($session.Windows) -join '; ') }
+        $diag = Get-UtLogDiagnostic $session.Log
+        $firstLogNote = ''
+        if ($session.PSObject.Properties['FirstLog'] -and $session.FirstLog) { $firstLogNote = (', первая попытка: ' + $session.FirstLog) }
         switch ($session.State) {
             'nostart' {
                 if (Test-UtEngineMissing) {
@@ -4565,8 +4634,8 @@ function Invoke-UtStep {
                 }
                 $text = 'За {0} с YAxUnit не создал yaxunit.log. Проверь вход тонким клиентом в {2}, подключение расширения {1} и путь к unittests\yaxunit.json в run.log{3}.' -f $session.Seconds, $unitTestEngine, $baseKey, $windowsText
             }
-            'exited' { $text = 'Клиент закрылся без итога YAxUnit (код {0}). Сверь последние события в unittests\yaxunit.log и журнале регистрации 1С, затем повтори модульные тесты.' -f $session.ExitCode }
-            default { $text = 'За {0} с YAxUnit не завершил тесты (UnitTestTimeoutMin){1}. Посмотри последнее задание в unittests\yaxunit.log и проверь, дошло ли оно до конца в журнале регистрации 1С.' -f $session.Seconds, $windowsText }
+            'exited' { $text = 'Клиент закрылся без итога YAxUnit (код {0}). Последнее в yaxunit.log: {1}{2}. Сверь unittests\yaxunit.log и журнал регистрации 1С, затем повтори модульные тесты.' -f $session.ExitCode, $diag, $firstLogNote }
+            default { $text = 'За {0} с YAxUnit не завершил тесты (UnitTestTimeoutMin){1}. Последнее в yaxunit.log: {2}. Проверь выполнение в журнале регистрации 1С.' -f $session.Seconds, $windowsText, $diag }
         }
         Add-StepResult -Name $StepName -Status 'FAIL' -Detail $text -Log $session.Log -Seconds $session.Seconds
         return
@@ -4629,6 +4698,7 @@ function Invoke-UtStep {
     if ($problems -gt 0) { $detail += (' Замечаний к описаниям тестов: {0} (unittests-*.catalog.txt).' -f $problems) }
     if ($session.State -eq 'junit') { $detail += ' Кода возврата YAxUnit нет. Результаты взяты из junit.xml.' }
     $detail += (' Время {0} с.' -f $session.Seconds)
+    if ($session.PSObject.Properties['RetryNote'] -and $session.RetryNote) { $detail += $session.RetryNote }
     $status = 'OK'
     if (@($comparison.NewFailed).Count -gt 0) {
         $status = 'FAIL'

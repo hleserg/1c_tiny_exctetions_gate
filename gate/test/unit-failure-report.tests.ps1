@@ -1,4 +1,5 @@
 ﻿#requires -Version 5.1
+@(
 @{
     Name = 'unit-failure-report'
     Text = 'разбор падений по каталогу, jUnit и сохранённой разнице, в том числе без дополнительных файлов'
@@ -58,3 +59,34 @@
         Check ($text.Contains('известное падение') -and $text.Contains('Цена равна нулю') -and -not $text.Contains('новое падение')) 'в зелёном прогоне пропало известное падение'
     }
 }
+@{
+    Name = 'unit-failure-report-nested-yaxunit-log'
+    Text = 'разбор находит лог шага в подпапке прогона (unittests\yaxunit.log) и показывает последние строки при сбое'
+    Run = {
+        param($Name)
+        $sb = New-Sandbox $Name
+        $dir = Join-Path $sb 'runs\20260102-020202'
+        $unitDir = (New-Item -ItemType Directory -Path (Join-Path $dir 'unittests') -Force).FullName
+        $verdictFile = Join-Path $dir 'verdict.json'
+        $verdict = @{
+            verdict = 'RED'
+            steps = @(
+                @{
+                    name = 'Модульные тесты'
+                    status = 'FAIL'
+                    detail = 'Клиент закрылся без итога YAxUnit (код 0).'
+                    log = 'C:\other-host\runs\20260102-020202\unittests\yaxunit.log'
+                }
+            )
+        }
+        [IO.File]::WriteAllText($verdictFile, ($verdict | ConvertTo-Json -Depth 5), $utf8Bom)
+        [IO.File]::WriteAllLines((Join-Path $unitDir 'yaxunit.log'), @(
+            '14:40:00.100 [Клиент][INF]: Старт тестов',
+            '14:44:20.000 [Сервер][INF]: Запуск теста `ТестПередВылетом`'
+        ), $utf8Bom)
+        & (Join-Path $sb 'report.ps1') -RunDir $dir -Quiet
+        $text = [IO.File]::ReadAllText((Join-Path $dir 'report.txt'), $utf8)
+        Check ($text.Contains('Последние строки журнала:') -and $text.Contains('ТестПередВылетом')) 'в report.txt не попал хвост вложенного unittests\yaxunit.log'
+    }
+}
+)

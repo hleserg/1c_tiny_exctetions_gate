@@ -7695,8 +7695,86 @@ $card.use = 'Отключена'
             Check-Verdict $r101 'RED' 1
             Check-Step $r101 'Проверка конфигурации (РасшЧистое)' 'FAIL'
         }
-    }
+    },
     # ** Хлебников С.Ю. 20261202 конец
+    @{
+        Name = 'gate-publish-run-files-concurrent-422'
+        Text = 'Publish-RunFiles переживает конкурентные сдвиги ветки gate-runs (422 fast-forward) и не затирает чужие коммиты'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name -Config @{ RunFilesRepo = 'owner/ext'; RunFilesBranch = 'gate-runs' }
+            . (Join-Path $sb 'publish.ps1') -Config (Join-Path $sb 'config.psd1')
+            $null = New-Item -ItemType Directory -Path (Join-Path $sb 'fake-github') -Force
+            $env:CI_FAKE_GITHUB = Join-Path $sb 'fake-github'
+            try {
+                $gh = New-GhContext -Repo 'owner/ext' -Token ''
+                $seedSha = New-GhCommit -Gh $gh -Parent '' -Changes @([pscustomobject]@{ Path = 'README.md'; Bytes = $utf8.GetBytes('main') }) -Message 'seed'
+                Set-GhBranch -Gh $gh -Branch 'main' -Sha $seedSha -Create
+                $op0 = New-GhCommit -Gh $gh -Parent '' -Changes @([pscustomobject]@{ Path = 'operations/op-0.json'; Bytes = $utf8.GetBytes('{}') }) -Message 'op-0'
+                Set-GhBranch -Gh $gh -Branch 'gate-runs' -Sha $op0 -Create
+
+                $runDir = Join-Path $sb 'runs\20261204-163522'
+                New-Item -ItemType Directory -Path (Join-Path $runDir 'unittests') -Force | Out-Null
+                [IO.File]::WriteAllText((Join-Path $runDir 'summary.txt'), 'Итог прогона', $utf8Bom)
+                [IO.File]::WriteAllText((Join-Path $runDir 'unittests\yaxunit.log'), '14:44:20 [INF]: Тест', $utf8Bom)
+
+                $script:RealSetGhBranch = (Get-Command Set-GhBranch -CommandType Function).ScriptBlock
+                $script:RaceCount = 0
+                function Set-GhBranch {
+                    param($Gh, [string]$Branch, [string]$Sha, [switch]$Create, [switch]$Force)
+                    if ($Branch -eq 'gate-runs' -and -not $Create -and $script:RaceCount -lt 3) {
+                        $script:RaceCount++
+                        $cur = (Get-GhHead -Gh $Gh -Branch 'gate-runs').Sha
+                        $raceCommit = New-GhCommit -Gh $Gh -Parent $cur -Changes @([pscustomobject]@{ Path = ('operations/op-{0}.json' -f $script:RaceCount); Bytes = $utf8.GetBytes('{}') }) -Message 'Журнал заводских операций'
+                        & $script:RealSetGhBranch -Gh $Gh -Branch 'gate-runs' -Sha $raceCommit
+                        throw 'GitHub ответил 422 на PATCH /repos/owner/ext/git/refs/heads/gate-runs (Update is not a fast forward)'
+                    }
+                    & $script:RealSetGhBranch -Gh $Gh -Branch $Branch -Sha $Sha -Create:$Create -Force:$Force
+                }
+                $res = Publish-RunFiles -Dir $runDir -Kind 'verdict' -Repo 'owner/ext' -Branch 'gate-runs' -Token '' -Settings @{}
+                Check ($script:RaceCount -eq 3 -and $res.Changed -ge 3) ("ожидались 3 гонки и загрузка файлов, было гонок={0}, changed={1}" -f $script:RaceCount, $res.Changed)
+                $head = (Get-GhHead -Gh $gh -Branch 'gate-runs').Sha
+                $files = (Read-GhFakeCommit $gh $head).Files
+                Check ($files.ContainsKey('runs/20261204-163522/unittests/yaxunit.log')) 'в ветке gate-runs нет unittests/yaxunit.log'
+                Check ($files.ContainsKey('operations/op-3.json')) 'конкурентный коммит op-3 затёрт'
+            } finally { Remove-Item -Path 'env:CI_FAKE_GITHUB' -ErrorAction SilentlyContinue }
+        }
+    },
+    @{
+        Name = 'gate-unittests-exited-retry'
+        Text = 'при неожиданном выходе клиента YAxUnit (exited) шаг повторяет запуск один раз; при повторном обрыве сохраняет диагностику yaxunit.log'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name -Config $unitConfig
+            $null = Add-UnitTestSource -Dir (Join-Path $sb 'tests')
+            # 1) Первая попытка exited, вторая OK -> прогон GREEN, есть yaxunit.try1.log и два вызова RunUnitTests.
+            $rOk = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep' -Fake @{
+                absent = @('Тесты')
+                unittests = @(@{ exited = $true }, $unitAllOk)
+            }
+            Check-Common $rOk
+            Check-Verdict $rOk 'GREEN' 0
+            Check-Step $rOk 'Модульные тесты' 'OK'
+            Check ((Get-Calls $rOk @('RunUnitTests=')).Count -eq 2) 'YAxUnit должен быть перезапущен после exited'
+            Check (Test-Path -LiteralPath (Join-Path $rOk.RunDir 'unittests\yaxunit.try1.log')) 'не сохранён лог первой попытки yaxunit.try1.log'
+            $okStep = Get-Step $rOk 'Модульные тесты'
+            Check ($null -ne $okStep -and [string]$okStep.detail -match 'со второй попытки') ("нет пометки о повторе в шаге: {0}" -f $okStep.detail)
+
+            # 2) Обе попытки exited -> FAIL, но report.txt содержит хвост yaxunit.log и диагностику.
+            Reset-FakeState $sb
+            $rFail = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep' -Fake @{
+                unittests = @(@{ exited = $true }, @{ exited = $true })
+            }
+            Check-Common $rFail
+            Check-Verdict $rFail 'RED' 1
+            Check-Step $rFail 'Модульные тесты' 'FAIL'
+            Check ((Get-Calls $rFail @('RunUnitTests=')).Count -eq 2) 'при повторном exited ожидались 2 попытки'
+            $failStep = Get-Step $rFail 'Модульные тесты'
+            $reportText = [IO.File]::ReadAllText((Join-Path $rFail.RunDir 'report.txt'), $utf8)
+            Check ([string]$failStep.detail -match 'yaxunit\.log') ("в детализации шага нет диагностики yaxunit.log: {0}" -f $failStep.detail)
+            Check ($reportText.Contains('Последние строки журнала:') -and $reportText.Contains('Инициализация')) 'в report.txt не попал хвост yaxunit.log'
+        }
+    }
 )
 
 #endregion
