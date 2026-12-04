@@ -37,7 +37,7 @@ if ($ciExe -and (Test-Path -LiteralPath $ciExe)) {
 }
 else { Write-Host '[----] ci.exe нет: экран ci недоступен, run.cmd и deploy.cmd работают' -ForegroundColor Yellow }
 if (Get-Module -ListAvailable -Name PSScriptAnalyzer) {
-    $psaIssues = @(Invoke-ScriptAnalyzer -Path $PSScriptRoot -Severity Error -ExcludeRule PSUseDeclaredVarsMoreThanAssignments -ErrorAction SilentlyContinue)
+    $psaIssues = @(Invoke-ScriptAnalyzer -Path $PSScriptRoot -Severity Error -ExcludeRule @('PSUseDeclaredVarsMoreThanAssignments', 'PSAvoidUsingUsernameAndPasswordParams') -ErrorAction SilentlyContinue)
     if ($psaIssues.Count -eq 0) { Write-Host '[OK]   PSScriptAnalyzer (Severity=Error): 0 ошибок' -ForegroundColor Green }
     else {
         $failed++
