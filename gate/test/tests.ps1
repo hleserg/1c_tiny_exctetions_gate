@@ -12,7 +12,8 @@
          ... -Keep          не удалять песочницы (для разбора)
          ... -Extra <файл>  добавить тесты площадки (приватный репозиторий)
          ... -ShardIndex 1 -ShardCount 8  запустить один шард (для параллельного CI)
-         ... -ListOnly      только вывести имена выбранных тестов
+         ... -Workers 3                   запустить тесты параллельно в 3 независимых процессах
+         ... -ListOnly                    только вывести имена выбранных тестов
 Итог - в консоли и в test\last-run.txt: его и присылать.
 #>
 param(
@@ -23,12 +24,16 @@ param(
     [string]$Extra = '',
     [int]$ShardIndex = 0,
     [int]$ShardCount = 1,
+    [int]$Workers = 1,
+    [string]$ReportPath = '',
+    [string]$NamesFile = '',
     [switch]$ListOnly
 )
 
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
+if ($Workers -lt 1) { throw ("Workers должен быть не меньше 1 (получено {0})." -f $Workers) }
 if ($ShardCount -lt 1) { throw ("ShardCount должен быть не меньше 1 (получено {0})." -f $ShardCount) }
 if ($ShardCount -gt 1) {
     if ($ShardIndex -lt 1 -or $ShardIndex -gt $ShardCount) {
@@ -87,15 +92,16 @@ function New-Sandbox {
     foreach ($sub in @('bin', 'tools', 'inbox', 'fake')) { New-Item -ItemType Directory -Path (Join-Path $dir $sub) -Force | Out-Null }
     # ** Хлебников С.Ю. 20261123 Песочница содержит полный комплект удалённой приёмки.
     foreach ($script in @('common.ps1', 'run.ps1', 'ui.ps1', 'deploy-pipeline.ps1', 'stats.ps1', 'report.ps1', 'deploy.ps1', 'settings.ps1', 'nightly.ps1', 'unittests.ps1', 'unittests-cli.ps1', 'update.ps1', 'publish.ps1', 'operation-report.ps1', 'github.ps1', 'operations.ps1', 'delivery.ps1', 'delivery-parcel.ps1', 'delivery-designer.ps1', 'delivery-git.ps1', 'delivery-worker.ps1', 'cluster-target.ps1', 'canary-users.ps1', 'locks.ps1', 'post-update.ps1', 'timeline.ps1', 'selfcheck-compare.ps1')) {
-        Copy-Item -LiteralPath (Join-Path $ciRoot $script) -Destination $dir
+        [System.IO.File]::Copy((Join-Path $ciRoot $script), (Join-Path $dir $script), $true)
     }
     # Объединение поставок (раздел 5.26): merge1c.exe рядом с fake1c.exe (собирает CI).
     foreach ($mergeExe in @((Join-Path $here 'merge1c.exe'), (Join-Path $ciRoot 'merge1c.exe'))) {
         if (Test-Path -LiteralPath $mergeExe) { Copy-ReadOnlyBinary -Source $mergeExe -Destination (Join-Path $dir 'merge1c.exe'); break }
     }
     # Подставной COM для deploy.ps1: скрипт берёт его из test\ рядом с собой, когда задан CI_FAKE_COM.
-    New-Item -ItemType Directory -Path (Join-Path $dir 'test') -Force | Out-Null
-    Copy-Item -LiteralPath (Join-Path $here 'fakecom.ps1') -Destination (Join-Path $dir 'test')
+    $testSubDir = Join-Path $dir 'test'
+    [void][System.IO.Directory]::CreateDirectory($testSubDir)
+    [System.IO.File]::Copy((Join-Path $here 'fakecom.ps1'), (Join-Path $testSubDir 'fakecom.ps1'), $true)
     Copy-ReadOnlyBinary -Source $fakeExe -Destination (Join-Path $dir 'bin\1cv8.exe')
     Copy-ReadOnlyBinary -Source $fakeExe -Destination (Join-Path $dir 'bin\1cv8c.exe')
     # Гейт проверяет только, что файлы обработок есть: открывает их подставная 1С, ей всё равно.
@@ -7798,16 +7804,79 @@ foreach ($suite in 'telemetry-legacy','telemetry-sender','telemetry-ui','telemet
 }
 if ($Extra) { $tests = @($tests) + @(. $Extra) }
 
-$selected = @($tests | Where-Object { -not $Only -or $_.Name -like "*$Only*" })
-$totalSelected = $selected.Count
-if ($ShardCount -gt 1) {
-    $sharded = New-Object System.Collections.Generic.List[object]
-    for ($shardPos = 0; $shardPos -lt $selected.Count; $shardPos++) {
-        if (($shardPos % $ShardCount) -eq ($ShardIndex - 1)) {
-            $sharded.Add($selected[$shardPos])
-        }
+function Split-TestsBalanced {
+    param([object[]]$Items, [int]$BucketCount)
+    # Примерные веса самых долгих тестов (сек из профиля CI) для LPT-балансировки шардов и воркеров.
+    # Неизвестные тесты получают вес 10; распределение детерминировано и сохраняет 100% покрытие.
+    $weights = @{
+        'deploy-actions' = 97
+        'git-import-retired-processing' = 80
+        'gate-partial-ext-load-listfile' = 77
+        'gate-actions-history-only' = 71
+        'deploy-target-absence' = 71
+        'git-drift-xml-and-intermediate' = 64
+        'gate-parallel-checkconfig-queue-and-remind' = 63
+        'gate-dumps-skip-xml-and-unchanged-hash' = 61
+        'gate-selfcheck-ignoreext-fingerprint' = 58
+        'git-drift-rights-order' = 57
+        'deploy-contract-actions-with-sessions' = 54
+        'git-loaded-extension-hash' = 53
+        'git-import-menu-once' = 52
+        'gate-unittests-incomplete-report' = 52
+        'gate-before-reason' = 52
+        'gate-unittests-gone-empty' = 51
+        'gate-fast-epf-empty-ib-and-actions-cache' = 51
+        'deploy-optional-file-core' = 50
+        'deploy-optional-file-modes' = 50
+        'git-pending-snapshot' = 50
+        'git-import-xml-roundtrip' = 50
+        'git-import-registered-version-history' = 49
+        'gate-selfcheck-known-tiles' = 49
+        'deploy-action-file-preflight' = 48
+        'delivery-remote' = 48
+        'delivery-drift-during-ci' = 46
     }
-    $selected = $sharded.ToArray()
+    $buckets = @()
+    $loads = @()
+    for ($b = 0; $b -lt $BucketCount; $b++) {
+        $buckets += , (New-Object System.Collections.Generic.List[object])
+        $loads += 0
+    }
+    $indexed = for ($idx = 0; $idx -lt $Items.Count; $idx++) {
+        $w = 10
+        if ($weights.ContainsKey($Items[$idx].Name)) { $w = $weights[$Items[$idx].Name] }
+        [pscustomobject]@{ Index = $idx; Weight = $w; Item = $Items[$idx] }
+    }
+    $ordered = @($indexed | Sort-Object @{ Expression = 'Weight'; Descending = $true }, @{ Expression = 'Index'; Descending = $false })
+    foreach ($entry in $ordered) {
+        $best = 0
+        for ($b = 1; $b -lt $BucketCount; $b++) {
+            if ($loads[$b] -lt $loads[$best]) { $best = $b }
+        }
+        $buckets[$best].Add($entry.Item)
+        $loads[$best] += $entry.Weight
+    }
+    return , $buckets
+}
+
+$reportFile = if ($ReportPath) { $ReportPath } else { Join-Path $here 'last-run.txt' }
+
+if ($NamesFile) {
+    $wantedNames = New-Object System.Collections.Generic.HashSet[string] ([System.StringComparer]::Ordinal)
+    foreach ($rawLine in [System.IO.File]::ReadAllLines($NamesFile, $utf8)) {
+        $trimmed = $rawLine.Trim()
+        if ($trimmed) { [void]$wantedNames.Add($trimmed) }
+    }
+    $selected = @($tests | Where-Object { $wantedNames.Contains([string]$_.Name) })
+    $totalSelected = $selected.Count
+}
+else {
+    $selected = @($tests | Where-Object { -not $Only -or $_.Name -like "*$Only*" })
+    $totalSelected = $selected.Count
+    if ($ShardCount -gt 1) {
+        $buckets = Split-TestsBalanced -Items $selected -BucketCount $ShardCount
+        $selected = $buckets[$ShardIndex - 1].ToArray()
+    }
 }
 if ($ListOnly) {
     foreach ($item in $selected) { Write-Output $item.Name }
@@ -7815,6 +7884,112 @@ if ($ListOnly) {
 }
 $shardNote = ''
 if ($ShardCount -gt 1) { $shardNote = (', шард {0}/{1} из {2}' -f $ShardIndex, $ShardCount, $totalSelected) }
+if ($Workers -gt 1 -and $selected.Count -gt 1) {
+    $workerCount = [Math]::Min($Workers, $selected.Count)
+    $workerBuckets = Split-TestsBalanced -Items $selected -BucketCount $workerCount
+    $workerDir = Join-Path $workRoot 'workers'
+    [void][System.IO.Directory]::CreateDirectory($workerDir)
+    $scriptFile = Join-Path $here 'tests.ps1'
+    $workerNote = ('{0}, потоков {1}' -f $shardNote, $workerCount)
+    $report.Add(('Тесты гейта без 1С, {0}, тестов {1}{2}' -f (Get-Date -Format 'dd.MM.yyyy HH:mm'), $selected.Count, $workerNote))
+    $report.Add(('Песочницы: {0}' -f $workRoot))
+    $report.Add('')
+    Write-Host ('Параллельный запуск: тестов {0}{1}' -f $selected.Count, $workerNote) -ForegroundColor Cyan
+
+    $procs = @()
+    $overallWatch = [System.Diagnostics.Stopwatch]::StartNew()
+    for ($w = 0; $w -lt $workerCount; $w++) {
+        $wItems = $workerBuckets[$w].ToArray()
+        if ($wItems.Count -eq 0) { continue }
+        $wNum = $w + 1
+        $wNamesFile = Join-Path $workerDir ('w{0}-names.txt' -f $wNum)
+        $wReportFile = Join-Path $workerDir ('w{0}-report.txt' -f $wNum)
+        [System.IO.File]::WriteAllLines($wNamesFile, [string[]]@($wItems | ForEach-Object { $_.Name }), $utf8)
+
+        $argList = @(
+            '-NoProfile', '-ExecutionPolicy', 'Bypass',
+            '-File', ('"{0}"' -f $scriptFile),
+            '-Workers', '1',
+            '-TimeoutSec', [string]$TimeoutSec,
+            '-NamesFile', ('"{0}"' -f $wNamesFile),
+            '-ReportPath', ('"{0}"' -f $wReportFile)
+        )
+        if ($Keep) { $argList += '-Keep' }
+        if ($Extra) { $argList += @('-Extra', ('"{0}"' -f $Extra)) }
+
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = 'powershell.exe'
+        $psi.Arguments = ($argList -join ' ')
+        $psi.WorkingDirectory = $ciRoot
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.StandardOutputEncoding = $utf8
+        $psi.StandardErrorEncoding = $utf8
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        $procs += [pscustomobject]@{
+            Num = $wNum
+            Expected = $wItems.Count
+            Process = $proc
+            OutTask = $proc.StandardOutput.ReadToEndAsync()
+            ErrTask = $proc.StandardError.ReadToEndAsync()
+            ReportFile = $wReportFile
+            Done = $false
+        }
+    }
+
+    $passed = 0
+    $failed = 0
+    $workerErrors = 0
+    while (@($procs | Where-Object { -not $_.Done }).Count -gt 0) {
+        foreach ($entry in $procs) {
+            if ($entry.Done) { continue }
+            if (-not $entry.Process.WaitForExit(150)) { continue }
+            $entry.Process.WaitForExit()
+            $entry.Done = $true
+            $stdout = if ($entry.OutTask.Wait(15000)) { $entry.OutTask.Result } else { '' }
+            $stderr = if ($entry.ErrTask.Wait(15000)) { $entry.ErrTask.Result } else { '' }
+            $rc = $entry.Process.ExitCode
+            $entry.Process.Dispose()
+
+            Write-Host ('--- поток {0}/{1} завершён (код={2}, тестов={3}) ---' -f $entry.Num, $procs.Count, $rc, $entry.Expected) -ForegroundColor $(if ($rc -eq 0) { 'Green' } else { 'Red' })
+            if (Test-Path -LiteralPath $entry.ReportFile) {
+                $wLines = [System.IO.File]::ReadAllLines($entry.ReportFile, $utf8)
+                $inBody = $false
+                foreach ($line in $wLines) {
+                    if ($line.StartsWith('[OK  ] ')) { $inBody = $true; $passed++; Write-Host ('  ' + $line) -ForegroundColor Green; $report.Add($line); continue }
+                    if ($line.StartsWith('[FAIL] ')) { $inBody = $true; $failed++; Write-Host ('  ' + $line) -ForegroundColor Red; $report.Add($line); continue }
+                    if ($line.StartsWith('Итог: ')) { $inBody = $false; continue }
+                    if ($inBody -and $line.StartsWith('       ')) { Write-Host ('  ' + $line) -ForegroundColor Red; $report.Add($line) }
+                }
+            }
+            else {
+                $workerErrors++
+                $msg = ('[FAIL] worker-{0}: процесс не создал отчёт (код={1})' -f $entry.Num, $rc)
+                Write-Host $msg -ForegroundColor Red
+                $report.Add($msg)
+                if ($stderr) { Write-Host $stderr -ForegroundColor Red; $report.Add('       stderr: ' + $stderr.Trim()) }
+                if ($stdout) { Write-Host $stdout -ForegroundColor Yellow }
+            }
+            if ($rc -ne 0) {
+                $workerErrors++
+                if ($stderr) { Write-Host ('  stderr: ' + $stderr.Trim()) -ForegroundColor Red }
+            }
+        }
+    }
+    $overallWatch.Stop()
+    $report.Add('')
+    $report.Add(('Итог: прошло {0} из {1} (за {2} с)' -f $passed, $selected.Count, [int]$overallWatch.Elapsed.TotalSeconds))
+    [System.IO.File]::WriteAllLines($reportFile, $report.ToArray(), $utf8Bom)
+    Write-Host ''
+    Write-Host ('Итог: прошло {0} из {1} за {2} с. Отчёт: {3}' -f $passed, $selected.Count, [int]$overallWatch.Elapsed.TotalSeconds, $reportFile)
+    if (-not $Keep -and $passed -eq $selected.Count -and $failed -eq 0 -and $workerErrors -eq 0) {
+        Remove-Item -LiteralPath $workRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    if ($passed -ne $selected.Count -or $failed -gt 0 -or $workerErrors -gt 0) { exit 1 }
+    exit 0
+}
 $report.Add(('Тесты гейта без 1С, {0}, тестов {1}{2}' -f (Get-Date -Format 'dd.MM.yyyy HH:mm'), $selected.Count, $shardNote))
 $report.Add(('Песочницы: {0}' -f $workRoot))
 $report.Add('')
@@ -7850,9 +8025,9 @@ foreach ($test in $selected) {
 }
 $report.Add('')
 $report.Add(('Итог: прошло {0} из {1}' -f $passed, $selected.Count))
-[System.IO.File]::WriteAllLines((Join-Path $here 'last-run.txt'), $report.ToArray(), $utf8Bom)
+[System.IO.File]::WriteAllLines($reportFile, $report.ToArray(), $utf8Bom)
 Write-Host ''
-Write-Host ('Итог: прошло {0} из {1}. Отчёт: {2}' -f $passed, $selected.Count, (Join-Path $here 'last-run.txt'))
+Write-Host ('Итог: прошло {0} из {1}. Отчёт: {2}' -f $passed, $selected.Count, $reportFile)
 if (-not $Keep -and $passed -eq $selected.Count) { Remove-Item -LiteralPath $workRoot -Recurse -Force -ErrorAction SilentlyContinue }
 if ($passed -ne $selected.Count) { exit 1 }
 exit 0
