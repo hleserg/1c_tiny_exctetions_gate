@@ -1994,6 +1994,45 @@ function Original-Save-ProcessWindows {
         }
     },
     @{
+        Name = 'gate-exchange-set-snapshot-flag'
+        Text = 'обмены: exchange-set.txt помечает четвёртой колонкой «снимок» только объекты, чьи XML-снимки «обмен|...» есть в эталоне «до»'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name
+            $file = Add-InboxFile $sb $cfeName
+            $pkgUid = '11111111-2222-3333-4444-555555555555'
+            $queueUid = '66666666-7777-8888-9999-000000000000'
+            $snaps = @{
+                ('выгрузка|Бухгалтерия|Документ.РеализацияТоваровУслуг|' + $pkgUid) = 'ok'
+                ('обмен|Бухгалтерия|Документ.РеализацияТоваровУслуг|' + $pkgUid) = '<Message><Body>ok</Body></Message>'
+                ('выгрузка|Бухгалтерия|Документ.СписаниеДС|' + $queueUid) = 'ok'
+            }
+            $tasks = @(@{
+                key = 'Обмены'; title = 'Обмены'; step = 'Обмены'
+                lines = @(
+                    '[ОК] Обмены, Бухгалтерия: Документ.РеализацияТоваровУслуг: сообщение обмена сформировано без ошибок',
+                    '[ОК] Обмены, Бухгалтерия: Документ.СписаниеДС: сообщение обмена сформировано без ошибок'
+                )
+                snapshots = $snaps
+            })
+            $fake = @{ selfcheck = @(@{ tasks = $tasks }, @{ tasks = $tasks; fingerprint = 'после' }) }
+            $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f $file) -Fake $fake
+            Check-Common $r; Check-Verdict $r 'GREEN' 0
+            Check-Step $r 'Самопроверка после загрузки' 'OK'
+            if ($r.RunDir) {
+                $setFile = Join-Path $r.RunDir 'exchange-set.txt'
+                Check (Test-Path -LiteralPath $setFile) 'нет файла exchange-set.txt'
+                if (Test-Path -LiteralPath $setFile) {
+                    $rows = @([System.IO.File]::ReadAllLines($setFile, $utf8) | ForEach-Object { $_.TrimStart([char]0xFEFF) } | Where-Object { $_ })
+                    $pkgRow = "Бухгалтерия`tДокумент.РеализацияТоваровУслуг`t{0}`tснимок" -f $pkgUid
+                    $queueRow = "Бухгалтерия`tДокумент.СписаниеДС`t{0}" -f $queueUid
+                    Check ($rows -contains $pkgRow) ("в exchange-set.txt нет пометки «снимок» для объекта пакета: {0}" -f ($rows -join ' | '))
+                    Check ($rows -contains $queueRow) ("в exchange-set.txt объект очереди не должен иметь пометку «снимок»: {0}" -f ($rows -join ' | '))
+                }
+            }
+        }
+    },
+    @{
         Name = 'gate-exchange-asis-broken'
         Text = 'обмены: прогон «как есть» (комплекта нет), выгрузка упала - красный, но в начале разбора не «сломан комплектом», а «не выгружается, сломано не им»'
         Run = {

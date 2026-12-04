@@ -1191,14 +1191,37 @@ function Read-ExchangeResults {
     return $table
 }
 
+function Read-ExchangeSnapshotKeys {
+    # Ключи «узел|объект|УИД» тех объектов, чьи XML-снимки «обмен|...» есть в файле снимков эталона.
+    param([string]$Path)
+    $keys = @{}
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return $keys }
+    $prefix = '@@snap обмен|'
+    foreach ($line in [System.IO.File]::ReadAllLines($Path, [System.Text.Encoding]::UTF8)) {
+        if ($null -eq $line) { continue }
+        $clean = $line.TrimStart([char]0xFEFF)
+        if ($clean.StartsWith($prefix, [System.StringComparison]::Ordinal)) {
+            $exchangeKey = $clean.Substring($prefix.Length).Trim()
+            if ($exchangeKey.Length -gt 0) { $keys[$exchangeKey] = $true }
+        }
+    }
+    return $keys
+}
+
 function Write-ExchangeSetFile {
-    # Набор объектов прогона «до» для «после»: строки «узел<TAB>полное имя<TAB>УИД» (параметр exch= обработки).
-    param($Results, [string]$Path)
+    # Набор объектов прогона «до» для «после»: строки «узел<TAB>полное имя<TAB>УИД[<TAB>снимок]» (параметр exch= обработки).
+    # Четвёртая колонка «снимок» помечает объекты, чей XML-снимок «обмен|...» есть в эталоне, чтобы «после»
+    # снимало те же сообщения обмена и они не пропадали при сравнении снимков.
+    param($Results, [string]$Path, $SnapshotKeys = $null)
+    $hasSnapshots = ($null -ne $SnapshotKeys -and $SnapshotKeys.Count -gt 0)
     $lines = New-Object System.Collections.Generic.List[string]
     foreach ($key in @($Results.Keys | Sort-Object)) {
-        $parts = ([string]$key).Split('|')
+        $k = [string]$key
+        $parts = $k.Split('|')
         if ($parts.Count -lt 3) { continue }
-        $lines.Add(('{0}{1}{2}{1}{3}' -f $parts[0], "`t", $parts[1], $parts[2]))
+        $row = '{0}{1}{2}{1}{3}' -f $parts[0], "`t", $parts[1], $parts[2]
+        if ($hasSnapshots -and $SnapshotKeys.ContainsKey($k)) { $row += "`tснимок" }
+        $lines.Add($row)
     }
     [System.IO.File]::WriteAllLines($Path, $lines.ToArray(), $Utf8Bom)
 }
@@ -9564,7 +9587,10 @@ else { Set-PhaseState 'dumps' 'skipped' }
 if ($kitItems.Count -gt 0 -and $exchangeBeforeFile) {
     $exchangeSetFile = Join-Path $RunDir 'exchange-set.txt'
     $beforeExchange = Read-ExchangeResults $exchangeBeforeFile
-    if ($null -ne $beforeExchange -and $beforeExchange.Count -gt 0) { Write-ExchangeSetFile -Results $beforeExchange -Path $exchangeSetFile }
+    if ($null -ne $beforeExchange -and $beforeExchange.Count -gt 0) {
+        $exchangeSnapshotKeys = Read-ExchangeSnapshotKeys $selfCheckSnapshotsFile
+        Write-ExchangeSetFile -Results $beforeExchange -Path $exchangeSetFile -SnapshotKeys $exchangeSnapshotKeys
+    }
     else { $exchangeSetFile = '' }
 }
 if ($kitItems.Count -eq 0 -and (Test-Path -LiteralPath $selfCheckExchangeFile)) {
