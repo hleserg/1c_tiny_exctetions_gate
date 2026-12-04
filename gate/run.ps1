@@ -264,6 +264,7 @@ trap {
 }
 
 $Root = $PSScriptRoot
+. (Join-Path $Root 'common.ps1')
 . (Join-Path $Root 'cluster-target.ps1')
 . (Join-Path $Root 'operation-report.ps1')
 . (Join-Path $Root 'operations.ps1')
@@ -310,41 +311,7 @@ $Utf8Bom = New-Object System.Text.UTF8Encoding($true)
 # Имя базы должно быть похоже на тестовую. То же правило, что в обработке «Выполнить после обновления».
 $TestBasePattern = 'temp|test|copy|tmp|dev|sandbox|stand|тест|копи|стенд|песочниц'
 
-#region Общие функции
-
-function Resolve-RootPath {
-    param([string]$Path)
-    if ([string]::IsNullOrWhiteSpace($Path)) { return '' }
-    if ([System.IO.Path]::IsPathRooted($Path)) { return $Path }
-    # Явно корень скрипта: имена переменных PowerShell без учёта регистра, и локальная $root вызывающей функции
-    # подменяла бы корень (было: токен для типовой искался в git\<репозиторий>\secrets).
-    return (Join-Path $script:Root $Path)
-}
-
-function Get-Setting {
-    param([hashtable]$Table, [string]$Key, $Default)
-    if ($Table.ContainsKey($Key) -and $null -ne $Table[$Key]) { return $Table[$Key] }
-    return $Default
-}
-
-# Значения, которые в выводе и журнале заменяются звёздочками целиком (Get-MaskedLine): код разрешения входа.
-function Get-MaskedLine {
-    # Чувствительное - звёздочками, одной обработкой на консоль, run.log и всё, что из них собирается (отчёты, итог
-    # в GitHub): пароль и код разрешения входа в ключах запуска 1С (/P, /UC) и в строке соединения (Pwd=, UC=) и
-    # само значение UnlockCode, где бы оно ни встретилось, - если в нём шесть знаков и больше (короткий код вроде
-    # «0» совпал бы с обычными цифрами текста; он закрыт в ключах и строке соединения).
-    param([string]$Line)
-    return (Protect-GateReportText -Text $Line -LiteralValues $script:MaskValues)
-}
-
-function Write-RunLog {
-    param([string]$Text)
-    if ($script:GateOperation -and (Get-Command Write-UiTelemetryLog -CommandType Function -ErrorAction SilentlyContinue)) {
-        Write-UiTelemetryLog -Operation $script:GateOperation -Text $Text
-    }
-    $stamp = Get-Date -Format 'HH:mm:ss'
-    [System.IO.File]::AppendAllText($script:RunLogPath, ("{0} {1}`r`n" -f $stamp, (Get-MaskedLine $Text)), $Utf8Bom)
-}
+#region Общие функции (Resolve-RootPath, Get-Setting, Get-MaskedLine, Write-RunLog, Get-PlainPassword — в common.ps1)
 
 function Invoke-RunPublish {
     # Итог прогона - в GitHub (publish.ps1, настройка RunReportRepo, раздел 5.22). Сбой отправки прогон не портит.
@@ -377,24 +344,6 @@ function Invoke-RunPublish {
         & $publishScript -RunDir $script:PublishRunDir -Stage $Stage -Message $Message -Config $configPath
     }
     catch { Write-Host ("Итог прогона в GitHub не ушёл: {0}" -f $_.Exception.Message) -ForegroundColor Yellow }
-}
-
-function Get-PlainPassword {
-    param([string]$PassFile)
-    if ([string]::IsNullOrWhiteSpace($PassFile)) { return '' }
-    $path = Resolve-RootPath $PassFile
-    if (-not (Test-Path -LiteralPath $path)) {
-        throw "Нет файла пароля: $path. Создай его: .\run.ps1 -SavePassword `"$PassFile`""
-    }
-    try {
-        $encrypted = (Get-Content -LiteralPath $path -Raw).Trim()
-        $secure = ConvertTo-SecureString -String $encrypted
-    }
-    catch {
-        throw ("Не удалось прочитать сохранённый пароль из {0}. Проверь доступ к файлу и учётную запись Windows, под которой его сохранили. При смене пользователя или компьютера сохрани пароль заново через -SavePassword. Причина: {1}" -f $path, $_.Exception.Message)
-    }
-    $credential = New-Object System.Management.Automation.PSCredential('user', $secure)
-    return $credential.GetNetworkCredential().Password
 }
 
 function Get-ConnectionArgs {
@@ -5493,7 +5442,7 @@ $baselineDir = Join-Path (Join-Path $Root 'baseline') $baseKey
 $unitBaselineFile = Join-Path $baselineDir 'unittests.txt'
 
 $adminUser = [string](Get-Setting $cfg 'AdminUser' '')
-$adminPassword = Get-PlainPassword ([string](Get-Setting $cfg 'AdminPassFile' ''))
+$adminPassword = Get-GateAdminPassword -Config $cfg -Server $script:Server -Base $script:Base -User $adminUser -PassFile ([string](Get-Setting $cfg 'AdminPassFile' ''))
 $designerBase = @('DESIGNER') + @(Get-ConnectionArgs -User $adminUser -Password $adminPassword) +
     @('/DisableStartupDialogs', '/DisableStartupMessages')
 
@@ -5666,22 +5615,7 @@ function Invoke-Designer {
     }
 }
 
-function Get-ToolSourceHash {
-    # Отпечаток выгрузки обработки в файлы: <Имя>.xml и папка <Имя>, путь и хеш каждого файла.
-    # Слово в слово та же функция в run.ps1 и deploy.ps1 (их сверяет тест deploy-prod-precheck): отпечаток один на оба скрипта.
-    param([string]$Xml)
-    $sourceRoot = Split-Path -Parent $Xml
-    $sha = [System.Security.Cryptography.SHA256]::Create()
-    $files = @(Get-Item -LiteralPath $Xml)
-    $dir = Join-Path $sourceRoot ([System.IO.Path]::GetFileNameWithoutExtension($Xml))
-    if (Test-Path -LiteralPath $dir) { $files += @(Get-ChildItem -LiteralPath $dir -Recurse -File) }
-    $lines = New-Object System.Collections.Generic.List[string]
-    foreach ($file in @($files | Sort-Object FullName)) {
-        $relative = $file.FullName.Substring($sourceRoot.Length + 1).Replace('\', '/')
-        $lines.Add(('{0}={1}' -f $relative, [System.BitConverter]::ToString($sha.ComputeHash([System.IO.File]::ReadAllBytes($file.FullName))).Replace('-', '')))
-    }
-    return [System.BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes(($lines -join "`n")))).Replace('-', '')
-}
+# Get-ToolSourceHash — в common.ps1.
 
 # ** Хлебников С.Ю. 20261202 Локальная пустая файловая база для быстрой сборки EPF/ERF (~1 с вместо ~45-60 с на сервере).
 function Get-EmptyBuildIb {
@@ -7462,21 +7396,7 @@ function Invoke-KitRollback {
     return [pscustomobject]@{ Done = $allDone; Lines = $lines.ToArray() }
 }
 
-function Get-SessionAppName {
-    param([string]$App)
-    switch ($App) {
-        'BackgroundJob' { return 'фоновое задание' }
-        '1CV8C' { return 'тонкий клиент' }
-        '1CV8' { return 'толстый клиент' }
-        'Designer' { return 'конфигуратор' }
-        'WebClient' { return 'веб-клиент' }
-        'COMConnection' { return 'COM-соединение' }
-        'WSConnection' { return 'веб-сервис' }
-        'HTTPServiceConnection' { return 'HTTP-сервис' }
-        'SrvrConsole' { return 'консоль кластера' }
-        default { return $App }
-    }
-}
+# Get-SessionAppName, Format-ClusterSession — в common.ps1.
 
 function Connect-TestBaseAgent {
     # Агент сервера 1С (COM, V83.COMConnector) для тестовой базы. Имя базы проверяется ещё раз:
@@ -7522,18 +7442,6 @@ function Connect-TestBaseAgent {
     $link.Clusters = $clusters.ToArray()
     $link.Errors = $errors.ToArray()
     return $link
-}
-
-function Format-ClusterSession {
-    param($Session)
-    $text = "сеанс {0}: {1}, с {2}" -f $Session.SessionID, (Get-SessionAppName ([string]$Session.AppID)), $Session.StartedAt
-    $user = ''
-    $computer = ''
-    try { $user = [string]$Session.userName } catch { $user = '' }
-    try { $computer = [string]$Session.Host } catch { $computer = '' }
-    if ($user) { $text += (", пользователь {0}" -f $user) }
-    if ($computer) { $text += (", компьютер {0}" -f $computer) }
-    return $text
 }
 
 function Get-TestBaseSessions {

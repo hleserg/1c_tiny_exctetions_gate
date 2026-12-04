@@ -52,6 +52,7 @@ $RunFilesMaxTotalBytes = 100MB
 $RunFilesMaxCount = 1000
 # Клиент GitHub: голова ветки, коммит, ветка; подставной GitHub для тестов - CI_FAKE_GITHUB.
 if (-not $OperationHelpersLoaded) {
+    . (Join-Path $Root 'common.ps1')
     . (Join-Path $Root 'github.ps1')
     . (Join-Path $Root 'operation-report.ps1')
 }
@@ -62,7 +63,10 @@ if ($InstalledRoot) {
     $script:GateReportSettingsRoot = $InstalledRoot
     $tempRoot = [IO.Path]::GetTempPath().TrimEnd('\','/')
     if ($OperationDir -and (Split-Path -Parent $PSScriptRoot) -eq $tempRoot -and (Split-Path -Leaf $PSScriptRoot) -cmatch '^gate-report-[0-9a-f]{32}$') {
-        foreach ($file in 'publish.ps1','operation-report.ps1','github.ps1') { [IO.File]::Delete((Join-Path $PSScriptRoot $file)) }
+        foreach ($file in 'publish.ps1','operation-report.ps1','github.ps1','common.ps1') {
+            $p = Join-Path $PSScriptRoot $file
+            if ([IO.File]::Exists($p)) { [IO.File]::Delete($p) }
+        }
         [IO.Directory]::Delete($PSScriptRoot)
     }
 }
@@ -70,9 +74,10 @@ if ($InstalledRoot) {
 #region Настройки и токен
 
 function Get-PublishToken {
-    # Токен GitHub из файла DPAPI (как пароли гейта). В вывод и журналы не попадает.
+    # Токен GitHub из файла DPAPI (как пароли гейта) или gh-keyring. В вывод и журналы не попадает.
     param([string]$PassFile)
     try {
+        if ($PassFile -eq 'gh-keyring') { return (Get-GhKeyringToken) }
         if (-not $PassFile) { throw 'нет токена GitHub: «Настройки - Обновление гейта и git», GitHubTokenPassFile' }
         $path = $PassFile
         if (-not [System.IO.Path]::IsPathRooted($path)) { $path = Join-Path $Root $path }

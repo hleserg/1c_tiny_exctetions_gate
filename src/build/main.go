@@ -697,7 +697,7 @@ func buildGate() []entry {
 	version := "Версия " + placeholder + "."
 	// ** Хлебников С.Ю. 20261123 Проверяем также скрипты удалённой приёмки.
 	// ** Хлебников С.Ю. 20261124 В установленный комплект входит отправитель журнала операций.
-	scripts := []string{"run.ps1", "deploy.ps1", "nightly.ps1", "report.ps1", "settings.ps1", "stats.ps1", "ui.ps1", "deploy-pipeline.ps1", "unittests.ps1", "unittests-cli.ps1", "update.ps1", "publish.ps1", "operation-report.ps1", "test/operation-report.tests.ps1", "test/run-operation-report.tests.ps1", "test/deploy-operation-report.tests.ps1", "github.ps1", "operations.ps1", "delivery.ps1", "delivery-parcel.ps1", "delivery-worker.ps1", "delivery-designer.ps1", "delivery-git.ps1", "cluster-target.ps1", "canary-users.ps1", "locks.ps1", "post-update.ps1", "timeline.ps1", "selfcheck-compare.ps1", "check.ps1", "test/tests.ps1", "test/fakecom.ps1", "test/deploy-contract.tests.ps1", "test/deploy-pipeline-cases.ps1", "test/delivery.tests.ps1", "test/operator-support.tests.ps1", "test/action-file-preflight.tests.ps1", "test/action-target-contract.tests.ps1", "test/run-error-guidance.tests.ps1", "test/unit-failure-report.tests.ps1"}
+	scripts := []string{"common.ps1", "run.ps1", "deploy.ps1", "nightly.ps1", "report.ps1", "settings.ps1", "stats.ps1", "ui.ps1", "deploy-pipeline.ps1", "unittests.ps1", "unittests-cli.ps1", "update.ps1", "publish.ps1", "operation-report.ps1", "test/operation-report.tests.ps1", "test/run-operation-report.tests.ps1", "test/deploy-operation-report.tests.ps1", "github.ps1", "operations.ps1", "delivery.ps1", "delivery-parcel.ps1", "delivery-worker.ps1", "delivery-designer.ps1", "delivery-git.ps1", "cluster-target.ps1", "canary-users.ps1", "locks.ps1", "post-update.ps1", "timeline.ps1", "selfcheck-compare.ps1", "check.ps1", "test/tests.ps1", "test/fakecom.ps1", "test/deploy-contract.tests.ps1", "test/deploy-pipeline-cases.ps1", "test/delivery.tests.ps1", "test/operator-support.tests.ps1", "test/action-file-preflight.tests.ps1", "test/action-target-contract.tests.ps1", "test/run-error-guidance.tests.ps1", "test/unit-failure-report.tests.ps1"}
 	scripts = append(scripts, "test/deploy-optional-file.tests.ps1",
 		"test/telemetry-entry.tests.ps1", "test/telemetry-legacy.tests.ps1", "test/telemetry-other.tests.ps1",
 		"test/telemetry-sender.tests.ps1", "test/telemetry-ui.tests.ps1")
@@ -728,13 +728,18 @@ func buildGate() []entry {
 	}
 	config := readText(filepath.Join(gate, "config.example.psd1"))
 	files = append(files, entry{"ci/config.example.psd1", windowsBytes(config, true)})
-	// Настройки площадки: config/site.psd1 приватного репозитория -> ci/config.site.psd1. Гейт берёт из него
-	// ключи, которых нет в config.psd1, так что заводские настройки едут с поставкой, а не руками.
+	// Настройки площадки: config/site.psd1 (+ config/site.d/*.psd1 и ContractFile -> ContractJson)
+	// приватного репозитория -> ci/config.site.psd1. Гейт берёт из него ключи, которых нет в config.psd1.
 	if private != "" {
 		p, _ := filepath.Abs(private)
-		site := filepath.Join(p, "config", "site.psd1")
+		configDir := filepath.Join(p, "config")
+		site := filepath.Join(configDir, "site.psd1")
 		if _, err := os.Stat(site); err == nil {
-			files = append(files, entry{"ci/config.site.psd1", windowsBytes(readText(site), true)})
+			assembled, err := assembleSiteConfig(configDir)
+			if err != nil {
+				fail("config/site.psd1: %v", err)
+			}
+			files = append(files, entry{"ci/config.site.psd1", windowsBytes(assembled, true)})
 		}
 		// В поставку попадают только исходники команды переноса из репозитория площадки.
 		migrationRoot := filepath.Join(p, "migration")
@@ -785,6 +790,98 @@ func buildGate() []entry {
 		files = append(files, entry{f, windowsBytes(text, strings.HasSuffix(f, ".ps1"))})
 	}
 	return files
+}
+
+var contractFileRe = regexp.MustCompile(`ContractFile\s*=\s*'([^']+)'`)
+
+// assembleSiteConfig собирает ci/config.site.psd1 из config/site.psd1, необязательных фрагментов
+// config/site.d/*.psd1 (в лексикографическом порядке) и подставляет ContractFile = '...' -> ContractJson = '...'
+// в каноничном компактном JSON (ключи отсортированы, без экранирования HTML).
+func assembleSiteConfig(configDir string) (string, error) {
+	baseBytes, err := os.ReadFile(filepath.Join(configDir, "site.psd1"))
+	if err != nil {
+		return "", err
+	}
+	text := strings.TrimPrefix(string(baseBytes), "\xef\xbb\xbf")
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+
+	siteD := filepath.Join(configDir, "site.d")
+	if entries, err := os.ReadDir(siteD); err == nil {
+		var names []string
+		for _, e := range entries {
+			if !e.IsDir() && strings.HasSuffix(strings.ToLower(e.Name()), ".psd1") {
+				names = append(names, e.Name())
+			}
+		}
+		sort.Strings(names)
+		if len(names) > 0 {
+			closeIdx := strings.LastIndex(text, "}")
+			if closeIdx < 0 {
+				return "", fmt.Errorf("site.psd1 не заканчивается '}'")
+			}
+			var buf strings.Builder
+			buf.WriteString(strings.TrimRight(text[:closeIdx], " \t\n"))
+			buf.WriteString("\n")
+			for _, name := range names {
+				raw, err := os.ReadFile(filepath.Join(siteD, name))
+				if err != nil {
+					return "", fmt.Errorf("site.d/%s: %w", name, err)
+				}
+				frag := strings.TrimPrefix(string(raw), "\xef\xbb\xbf")
+				frag = strings.ReplaceAll(frag, "\r\n", "\n")
+				openIdx := strings.Index(frag, "@{")
+				endIdx := strings.LastIndex(frag, "}")
+				if openIdx < 0 || endIdx <= openIdx {
+					return "", fmt.Errorf("site.d/%s: ожидается хеш-таблица @{ ... }", name)
+				}
+				body := strings.Trim(frag[openIdx+2:endIdx], "\n")
+				if strings.TrimSpace(body) != "" {
+					buf.WriteString("\n    # --- site.d/" + name + " ---\n")
+					buf.WriteString(body)
+					buf.WriteString("\n")
+				}
+			}
+			buf.WriteString(text[closeIdx:])
+			text = buf.String()
+		}
+	} else if !os.IsNotExist(err) {
+		return "", err
+	}
+
+	var expandErr error
+	text = contractFileRe.ReplaceAllStringFunc(text, func(match string) string {
+		if expandErr != nil {
+			return match
+		}
+		sub := contractFileRe.FindStringSubmatch(match)
+		rel := filepath.FromSlash(sub[1])
+		target := filepath.Join(configDir, rel)
+		raw, err := os.ReadFile(target)
+		if err != nil {
+			expandErr = fmt.Errorf("ContractFile %s: %w", sub[1], err)
+			return match
+		}
+		raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
+		var parsed any
+		if err := json.Unmarshal(raw, &parsed); err != nil {
+			expandErr = fmt.Errorf("ContractFile %s: неверный JSON: %w", sub[1], err)
+			return match
+		}
+		var out bytes.Buffer
+		enc := json.NewEncoder(&out)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(parsed); err != nil {
+			expandErr = fmt.Errorf("ContractFile %s: %w", sub[1], err)
+			return match
+		}
+		compact := strings.TrimSuffix(out.String(), "\n")
+		escaped := strings.ReplaceAll(compact, "'", "''")
+		return "ContractJson = '" + escaped + "'"
+	})
+	if expandErr != nil {
+		return "", expandErr
+	}
+	return text, nil
 }
 
 // ui.ps1 и stats.ps1 подключаются точкой: их переменные $script:X живут в одной области с ключами и

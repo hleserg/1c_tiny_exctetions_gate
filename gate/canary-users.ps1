@@ -16,6 +16,12 @@ function Get-GateCanaryProfiles {
         $mode = 'Missing'
         if ($passFile -and (Test-Path -LiteralPath (Resolve-RootPath $passFile) -PathType Leaf)) { $mode = 'Password' }
         elseif ($windows -and [Security.Principal.WindowsIdentity]::GetCurrent().Name -ieq $windows) { $mode = 'Windows' }
+        if ($mode -eq 'Missing' -and $Config['UseLocalCredentialManager'] -and $Config['AdminUser'] -and $name -eq [string]$Config['AdminUser']) {
+            $baseName = [string]$Config['Base']
+            if ($Deploy) { $baseName = [string]$Config['ProdBase'] }
+            [pscustomobject]@{ Name = $name; Label = $name; Mode = 'LocalCredential'; Server = [string]$Config['Server']; Base = $baseName; PassFile = ''; Optional = [bool]$entry['Optional']; Expected = $name }
+            continue
+        }
         [pscustomobject]@{ Name = $name; Label = $name; PassFile = $passFile; Mode = $mode; Optional = [bool]$entry['Optional']; Expected = $name }
     }
     if ($priority.Count -gt 0 -and @($priority | Where-Object { -not [bool]$_['Optional'] }).Count -eq 0) {
@@ -49,13 +55,14 @@ function Get-GateCanaryAuthArgs {
         'Windows' { return '/WA+' }
         'DeployAdmin' { return }
     }
-    if ($Profile.Mode -eq 'Password') { '/WA-' }
+    if ($Profile.Mode -in @('Password', 'LocalCredential')) { '/WA-' }
     if ($Profile.Name) {
         # Формат отдельных аргументов 1cv8c.exe при сборке строки для Start-Process.
         # Строки в кавычках экранируем по правилам командной строки Windows.
         '/N"' + (ConvertTo-CanaryQuotedValue $Profile.Name) + '"'
-        $password = Get-PlainPassword $Profile.PassFile
-        if ($Profile.Mode -eq 'Password' -and [string]::IsNullOrEmpty($password)) { throw 'Файл пароля пуст.' }
+        if ($Profile.Mode -eq 'LocalCredential') { $password = Get-LocalGatePassword $Profile.Server $Profile.Base $Profile.Name }
+        else { $password = Get-PlainPassword $Profile.PassFile }
+        if ($Profile.Mode -in @('Password', 'LocalCredential') -and [string]::IsNullOrEmpty($password)) { throw 'Пароль для выбранного пользователя не получен.' }
         if ($password) { '/P"' + (ConvertTo-CanaryQuotedValue $password) + '"' }
     }
 }

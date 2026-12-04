@@ -70,24 +70,34 @@ function ConvertTo-Psd1 {
     return "'" + ([string]$Value).Replace("'", "''") + "'"
 }
 
+function Copy-ReadOnlyBinary {
+    param([string]$Source, [string]$Destination)
+    try {
+        $null = New-Item -ItemType HardLink -Path $Destination -Value $Source -Force -ErrorAction Stop
+    }
+    catch {
+        Copy-Item -LiteralPath $Source -Destination $Destination -Force
+    }
+}
+
 function New-Sandbox {
     # Папка теста: скрипты гейта, подставная 1С в bin, пустые обработки в tools, inbox, config.psd1.
     param([string]$Name, [hashtable]$Config = @{})
     $dir = Join-Path $workRoot $Name
     foreach ($sub in @('bin', 'tools', 'inbox', 'fake')) { New-Item -ItemType Directory -Path (Join-Path $dir $sub) -Force | Out-Null }
     # ** Хлебников С.Ю. 20261123 Песочница содержит полный комплект удалённой приёмки.
-    foreach ($script in @('run.ps1', 'ui.ps1', 'deploy-pipeline.ps1', 'stats.ps1', 'report.ps1', 'deploy.ps1', 'settings.ps1', 'nightly.ps1', 'unittests.ps1', 'unittests-cli.ps1', 'update.ps1', 'publish.ps1', 'operation-report.ps1', 'github.ps1', 'operations.ps1', 'delivery.ps1', 'delivery-parcel.ps1', 'delivery-designer.ps1', 'delivery-git.ps1', 'delivery-worker.ps1', 'cluster-target.ps1', 'canary-users.ps1', 'locks.ps1', 'post-update.ps1', 'timeline.ps1', 'selfcheck-compare.ps1')) {
+    foreach ($script in @('common.ps1', 'run.ps1', 'ui.ps1', 'deploy-pipeline.ps1', 'stats.ps1', 'report.ps1', 'deploy.ps1', 'settings.ps1', 'nightly.ps1', 'unittests.ps1', 'unittests-cli.ps1', 'update.ps1', 'publish.ps1', 'operation-report.ps1', 'github.ps1', 'operations.ps1', 'delivery.ps1', 'delivery-parcel.ps1', 'delivery-designer.ps1', 'delivery-git.ps1', 'delivery-worker.ps1', 'cluster-target.ps1', 'canary-users.ps1', 'locks.ps1', 'post-update.ps1', 'timeline.ps1', 'selfcheck-compare.ps1')) {
         Copy-Item -LiteralPath (Join-Path $ciRoot $script) -Destination $dir
     }
     # Объединение поставок (раздел 5.26): merge1c.exe рядом с fake1c.exe (собирает CI).
     foreach ($mergeExe in @((Join-Path $here 'merge1c.exe'), (Join-Path $ciRoot 'merge1c.exe'))) {
-        if (Test-Path -LiteralPath $mergeExe) { Copy-Item -LiteralPath $mergeExe -Destination $dir; break }
+        if (Test-Path -LiteralPath $mergeExe) { Copy-ReadOnlyBinary -Source $mergeExe -Destination (Join-Path $dir 'merge1c.exe'); break }
     }
     # Подставной COM для deploy.ps1: скрипт берёт его из test\ рядом с собой, когда задан CI_FAKE_COM.
     New-Item -ItemType Directory -Path (Join-Path $dir 'test') -Force | Out-Null
     Copy-Item -LiteralPath (Join-Path $here 'fakecom.ps1') -Destination (Join-Path $dir 'test')
-    Copy-Item -LiteralPath $fakeExe -Destination (Join-Path $dir 'bin\1cv8.exe')
-    Copy-Item -LiteralPath $fakeExe -Destination (Join-Path $dir 'bin\1cv8c.exe')
+    Copy-ReadOnlyBinary -Source $fakeExe -Destination (Join-Path $dir 'bin\1cv8.exe')
+    Copy-ReadOnlyBinary -Source $fakeExe -Destination (Join-Path $dir 'bin\1cv8c.exe')
     # Гейт проверяет только, что файлы обработок есть: открывает их подставная 1С, ей всё равно.
     [System.IO.File]::WriteAllText((Join-Path $dir 'tools\ВыполнитьПослеОбновления.epf'), 'fake', $utf8)
     [System.IO.File]::WriteAllText((Join-Path $dir 'tools\Канарейка.epf'), 'fake', $utf8)
@@ -191,6 +201,7 @@ function Invoke-Script {
     $info.StandardErrorEncoding = $utf8
     $info.EnvironmentVariables['CI_FAKE_SCENARIO'] = $scenarioFile
     $info.EnvironmentVariables['CI_FAKE_LOG'] = $callsFile
+    $info.EnvironmentVariables['CI_FAST_POLL'] = '1'
     if (Test-Path -LiteralPath $comFile) { $info.EnvironmentVariables['CI_FAKE_COM'] = $comFile }
     # Подставной GitHub для update.ps1: папка fake-http песочницы (ответы - файлами по адресам).
     $httpDir = Join-Path $Sandbox 'fake-http'
@@ -211,7 +222,7 @@ function Invoke-Script {
     $timedOut = $false
     while ($true) {
         $read = $process.StandardOutput.ReadLineAsync()
-        while (-not $read.Wait(500)) {
+        while (-not $read.Wait(50)) {
             if ($watch.Elapsed.TotalSeconds -gt $TimeoutSec) { $timedOut = $true; break }
         }
         if ($timedOut) { break }
@@ -3725,12 +3736,12 @@ function Original-Save-ProcessWindows {
             Check-DeployCommon $again -LocksExpected $false
             Check ((Get-Calls $again @('/LoadExternalDataProcessorOrReportFromFiles')).Count -eq 0) 'вторая проверка снова собирала обработку'
             Check ((Get-Calls $again @('ENTERPRISE', 'precheck', 'fake\erp_base')).Count -eq 1) 'вторая проверка не запустила клиент рабочей'
-            # Отпечаток исходников считают оба скрипта: функции должны совпадать слово в слово, иначе обработка
-            # пересобиралась бы по кругу - то гейтом, то проверкой.
+            # Отпечаток исходников считают оба скрипта через единую функцию в common.ps1 (без дублей в run.ps1/deploy.ps1).
             $hashPattern = '(?s)function Get-ToolSourceHash \{.*?\n\}'
-            $inRun = [regex]::Match([System.IO.File]::ReadAllText((Join-Path $sb 'run.ps1'), $utf8), $hashPattern).Value
-            $inDeploy = [regex]::Match([System.IO.File]::ReadAllText((Join-Path $sb 'deploy.ps1'), $utf8), $hashPattern).Value
-            Check ($inRun -and $inRun -eq $inDeploy) 'Get-ToolSourceHash в run.ps1 и deploy.ps1 разошлись: отпечаток обработок должен быть один'
+            $inCommon = [regex]::Match([System.IO.File]::ReadAllText((Join-Path $sb 'common.ps1'), $utf8), $hashPattern).Value
+            $runText = [System.IO.File]::ReadAllText((Join-Path $sb 'run.ps1'), $utf8)
+            $deployText = [System.IO.File]::ReadAllText((Join-Path $sb 'deploy.ps1'), $utf8)
+            Check ([bool]$inCommon -and $runText -match "common\.ps1" -and $deployText -match "common\.ps1" -and -not ($runText -match $hashPattern) -and -not ($deployText -match $hashPattern)) 'Get-ToolSourceHash должна жить в common.ps1 без копипаста в run.ps1/deploy.ps1'
         }
     },
     @{

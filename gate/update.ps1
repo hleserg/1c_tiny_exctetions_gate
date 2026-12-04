@@ -29,6 +29,7 @@ if ($UiChannel) {
     $ProgressPreference = 'SilentlyContinue'
 }
 $Root = $PSScriptRoot
+. (Join-Path $Root 'common.ps1')
 . (Join-Path $Root 'ui.ps1')
 . (Join-Path $Root 'github.ps1')
 . (Join-Path $Root 'operations.ps1')
@@ -66,8 +67,9 @@ function Get-UpdateSetting {
 }
 
 function Get-UpdateToken {
-    # Токен GitHub из файла DPAPI (как пароли гейта). В вывод и журналы не попадает.
+    # Токен GitHub из файла DPAPI (как пароли гейта) или gh-keyring. В вывод и журналы не попадает.
     param([string]$PassFile)
+    if ($PassFile -eq 'gh-keyring') { return (Get-GhKeyringToken) }
     if (-not $PassFile) { return '' }
     $path = $PassFile
     if (-not [System.IO.Path]::IsPathRooted($path)) { $path = Join-Path $Root $path }
