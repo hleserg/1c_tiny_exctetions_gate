@@ -473,7 +473,7 @@ function Request-UiAnswer {
         while ($true) {
             Test-UiStop
             if (Test-Path -LiteralPath $answerFile) {
-                Start-Sleep -Milliseconds 50
+                if ($env:CI_FAST_POLL -ne '1') { Start-Sleep -Milliseconds 50 }
                 $text = [System.IO.File]::ReadAllText($answerFile, [System.Text.Encoding]::UTF8)
                 Remove-Item -LiteralPath $answerFile -Force -ErrorAction SilentlyContinue
                 $answer = $text | ConvertFrom-Json -ErrorAction Stop
@@ -507,7 +507,7 @@ function Request-UiAnswer {
                     return [pscustomobject]@{ polled = $polled }
                 }
             }
-            Start-Sleep -Milliseconds 200
+            Start-Sleep -Milliseconds $(if ($env:CI_FAST_POLL -eq '1') { 15 } else { 200 })
         }
     }
     finally { Stop-UiAskLog $askLog }
@@ -571,7 +571,7 @@ function Read-UiChoice {
                 try { $polled = [string](& $Poll) } catch { $polled = '' }
                 if ($polled) { $askLog.Outcome = 'automatic'; Write-Host ''; return $polled }
             }
-            Start-Sleep -Milliseconds 200
+            Start-Sleep -Milliseconds $(if ($env:CI_FAST_POLL -eq '1') { 15 } else { 200 })
         }
     }
     finally { Stop-UiAskLog $askLog }

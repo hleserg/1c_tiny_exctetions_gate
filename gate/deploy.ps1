@@ -200,6 +200,7 @@ trap {
 }
 
 $Root = $PSScriptRoot
+. (Join-Path $Root 'common.ps1')
 . (Join-Path $Root 'operation-report.ps1')
 . (Join-Path $Root 'cluster-target.ps1')
 $Utf8Bom = New-Object System.Text.UTF8Encoding($true)
@@ -207,22 +208,7 @@ $TestBasePattern = 'temp|test|copy|tmp|dev|sandbox|stand|тест|копи|ст�
 $SelfCheckLineRegex = New-Object System.Text.RegularExpressions.Regex('^\d\d:\d\d:\d\d \[(ОК|ОШИБКА|ВНИМАНИЕ|ПРОПУСК|ИНФО)\]\s*(.*)$')
 $SelfCheckIndent = '                    '
 
-#region Общие функции
-
-function Resolve-RootPath {
-    param([string]$Path)
-    if ([string]::IsNullOrWhiteSpace($Path)) { return '' }
-    if ([System.IO.Path]::IsPathRooted($Path)) { return $Path }
-    # Явно корень скрипта: имена переменных PowerShell без учёта регистра, и локальная $root вызывающей функции
-    # подменяла бы корень (было: токен для типовой искался в git\<репозиторий>\secrets).
-    return (Join-Path $script:Root $Path)
-}
-
-function Get-Setting {
-    param([hashtable]$Table, [string]$Key, $Default)
-    if ($Table.ContainsKey($Key) -and $null -ne $Table[$Key]) { return $Table[$Key] }
-    return $Default
-}
+#region Общие функции (Resolve-RootPath, Get-Setting, Write-RunLog, Get-PlainPassword, Get-MaskedLine — в common.ps1)
 
 # Значения, которые в выводе и журнале заменяются звёздочками целиком (Get-MaskedLine): код разрешения входа.
 $script:MaskValues = @()
@@ -257,15 +243,6 @@ function Set-DeployReportResult {
     if (-not $script:DeployReportDeferred) { Complete-DeployReport $Outcome }
 }
 
-function Write-RunLog {
-    param([string]$Text)
-    if ($script:GateOperation -and (Get-Command Write-UiTelemetryLog -CommandType Function -ErrorAction SilentlyContinue)) {
-        Write-UiTelemetryLog -Operation $script:GateOperation -Text $Text
-    }
-    $stamp = Get-Date -Format 'HH:mm:ss'
-    [System.IO.File]::AppendAllText($script:RunLogPath, ("{0} {1}`r`n" -f $stamp, (Get-MaskedLine $Text)), $Utf8Bom)
-}
-
 function Write-Line {
     # Строка в консоль (в ci.exe с сохранением цвета) и в run.log.
     param([string]$Text, [string]$Color = 'Gray')
@@ -289,19 +266,6 @@ function Write-SectionLine {
     if (-not $NoReport -and $null -ne $script:DeployReport) { Add-GateOperationLine -Context $script:DeployReport -Text $Title }
 }
 
-function Get-PlainPassword {
-    param([string]$PassFile)
-    if ([string]::IsNullOrWhiteSpace($PassFile)) { return '' }
-    $path = Resolve-RootPath $PassFile
-    if (-not (Test-Path -LiteralPath $path)) {
-        throw "Нет файла пароля: $path. Создай его: .\run.ps1 -SavePassword `"$PassFile`""
-    }
-    $encrypted = (Get-Content -LiteralPath $path -Raw).Trim()
-    $secure = ConvertTo-SecureString -String $encrypted
-    $credential = New-Object System.Management.Automation.PSCredential('user', $secure)
-    return $credential.GetNetworkCredential().Password
-}
-
 function Get-ConnectionArgs {
     # Строка соединения с базой кластера. Код разрешения входа - если в базе стоит блокировка сеансов.
     param([string]$BaseName, [string]$User, [string]$Password, [switch]$NoUnlockCode)
@@ -313,15 +277,6 @@ function Get-ConnectionArgs {
         if (-not [string]::IsNullOrEmpty($Password)) { $list.Add(('/P"{0}"' -f $Password)) }
     }
     return $list.ToArray()
-}
-
-function Get-MaskedLine {
-    # Чувствительное - звёздочками, одной обработкой на консоль, run.log и всё, что из них собирается (отчёты, итог
-    # в GitHub): пароль и код разрешения входа в ключах запуска 1С (/P, /UC) и в строке соединения (Pwd=, UC=) и
-    # само значение UnlockCode, где бы оно ни встретилось, - если в нём шесть знаков и больше (короткий код вроде
-    # «0» совпал бы с обычными цифрами текста; он закрыт в ключах и строке соединения).
-    param([string]$Line)
-    return (Protect-GateReportText -Text $Line -LiteralValues $script:MaskValues)
 }
 
 function Invoke-V8 {
@@ -536,21 +491,7 @@ function ConvertTo-Html {
 
 #region Агент сервера 1С: сеансы и свойства базы
 
-function Get-SessionAppName {
-    param([string]$App)
-    switch ($App) {
-        'BackgroundJob' { return 'фоновое задание' }
-        '1CV8C' { return 'тонкий клиент' }
-        '1CV8' { return 'толстый клиент' }
-        'Designer' { return 'конфигуратор' }
-        'WebClient' { return 'веб-клиент' }
-        'COMConnection' { return 'COM-соединение' }
-        'WSConnection' { return 'веб-сервис' }
-        'HTTPServiceConnection' { return 'HTTP-сервис' }
-        'SrvrConsole' { return 'консоль кластера' }
-        default { return $App }
-    }
-}
+# Get-SessionAppName, Format-ClusterSession — в common.ps1.
 
 function Connect-ClusterAgent {
     $link = [pscustomobject]@{
@@ -583,18 +524,6 @@ function Connect-ClusterAgent {
     $link.Clusters = $clusters.ToArray()
     $link.Errors = $errors.ToArray()
     return $link
-}
-
-function Format-ClusterSession {
-    param($Session)
-    $text = "сеанс {0}: {1}, с {2}" -f $Session.SessionID, (Get-SessionAppName ([string]$Session.AppID)), $Session.StartedAt
-    $user = ''
-    $computer = ''
-    try { $user = [string]$Session.userName } catch { $user = '' }
-    try { $computer = [string]$Session.Host } catch { $computer = '' }
-    if ($user) { $text += (", пользователь {0}" -f $user) }
-    if ($computer) { $text += (", компьютер {0}" -f $computer) }
-    return $text
 }
 
 function Get-SessionTarget {
@@ -1225,7 +1154,7 @@ if ($env:CI_FAKE_COM) {
 }
 
 $script:TempUser = [string](Get-Setting $cfg 'AdminUser' '')
-$script:TempPassword = Get-PlainPassword ([string](Get-Setting $cfg 'AdminPassFile' ''))
+$script:TempPassword = Get-GateAdminPassword -Config $cfg -Server $script:Server -Base $script:TempBase -User $script:TempUser -PassFile ([string](Get-Setting $cfg 'AdminPassFile' ''))
 # Пустые ProdAdminUser и ProdAdminPassFile - как у тестовой базы.
 $script:ProdUser = [string](Get-Setting $cfg 'ProdAdminUser' '')
 $prodPassFile = [string](Get-Setting $cfg 'ProdAdminPassFile' '')
@@ -1233,7 +1162,7 @@ if (-not $script:ProdUser) {
     $script:ProdUser = $script:TempUser
     if (-not $prodPassFile) { $prodPassFile = [string](Get-Setting $cfg 'AdminPassFile' '') }
 }
-$script:ProdPassword = Get-PlainPassword $prodPassFile
+$script:ProdPassword = Get-GateAdminPassword -Config $cfg -Server $script:Server -Base $script:ProdBase -User $script:ProdUser -PassFile $prodPassFile
 
 $deployExtensions = @(Get-Setting $cfg 'DeployExtensions' @() | Where-Object { $_ })
 if ($deployExtensions.Count -eq 0) { $deployExtensions = @(Get-Setting $cfg 'Extensions' @() | Where-Object { $_ }) }
@@ -3360,22 +3289,7 @@ if ($OpenBase) {
 }
 # ** Хлебников С.Ю. 20261120 конец
 
-function Get-ToolSourceHash {
-    # Отпечаток выгрузки обработки в файлы: <Имя>.xml и папка <Имя>, путь и хеш каждого файла.
-    # Слово в слово та же функция в run.ps1 и deploy.ps1 (их сверяет тест deploy-prod-precheck): отпечаток один на оба скрипта.
-    param([string]$Xml)
-    $sourceRoot = Split-Path -Parent $Xml
-    $sha = [System.Security.Cryptography.SHA256]::Create()
-    $files = @(Get-Item -LiteralPath $Xml)
-    $dir = Join-Path $sourceRoot ([System.IO.Path]::GetFileNameWithoutExtension($Xml))
-    if (Test-Path -LiteralPath $dir) { $files += @(Get-ChildItem -LiteralPath $dir -Recurse -File) }
-    $lines = New-Object System.Collections.Generic.List[string]
-    foreach ($file in @($files | Sort-Object FullName)) {
-        $relative = $file.FullName.Substring($sourceRoot.Length + 1).Replace('\', '/')
-        $lines.Add(('{0}={1}' -f $relative, [System.BitConverter]::ToString($sha.ComputeHash([System.IO.File]::ReadAllBytes($file.FullName))).Replace('-', '')))
-    }
-    return [System.BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes(($lines -join "`n")))).Replace('-', '')
-}
+# Get-ToolSourceHash — в common.ps1.
 
 function Update-SelfCheckEpf {
     param([switch]$RequireCurrent) # ** Хлебников С.Ю. 20261124 Для записи с guardfile нужен действующий исполнитель.

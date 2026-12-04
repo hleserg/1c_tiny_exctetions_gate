@@ -287,8 +287,9 @@ function Start-GateOperationReport {
             # Установщик может заменить publish.ps1 более ранней версией до записи итога.
             if ($background) {
                 $sources = @{}
-                foreach ($file in 'publish.ps1','operation-report.ps1','github.ps1') {
-                    $sources[$file] = [IO.File]::ReadAllBytes((Join-Path $PSScriptRoot $file))
+                foreach ($file in 'publish.ps1','operation-report.ps1','github.ps1','common.ps1') {
+                    $filePath = Join-Path $PSScriptRoot $file
+                    if ([IO.File]::Exists($filePath)) { $sources[$file] = [IO.File]::ReadAllBytes($filePath) }
                 }
             } else { $publisher = (Get-Command (Join-Path $PSScriptRoot 'publish.ps1')).ScriptBlock }
         }

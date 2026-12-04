@@ -17,6 +17,7 @@ function New-ContractDeployModule {
     return (New-Module -ArgumentList ($definitions -join "`n"), (Join-Path $ciRoot 'locks.ps1'), (Join-Path $ciRoot 'cluster-target.ps1'), (Join-Path $ciRoot 'ui.ps1') -ScriptBlock {
             param($Source, $LocksScript, $ClusterScript, $UiScript)
             . $UiScript
+            . (Join-Path (Split-Path -Parent $UiScript) 'common.ps1')
             . (Join-Path (Split-Path -Parent $UiScript) 'deploy-pipeline.ps1')
             . $ClusterScript
             . $LocksScript

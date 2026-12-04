@@ -39,6 +39,19 @@ jobs:
           & ./gate/check.ps1
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
+      - name: Статический анализ PowerShell (PSScriptAnalyzer, Severity=Error)
+        shell: pwsh
+        run: |
+          if (-not (Get-Module -ListAvailable -Name PSScriptAnalyzer)) {
+            Install-Module -Name PSScriptAnalyzer -Force -Scope CurrentUser -ErrorAction Stop
+          }
+          $issues = @(Invoke-ScriptAnalyzer -Path ./gate -Severity Error -ExcludeRule @('PSUseDeclaredVarsMoreThanAssignments', 'PSAvoidUsingUsernameAndPasswordParams'))
+          if ($issues.Count -gt 0) {
+            $issues | Format-Table ScriptName, Line, RuleName, Message -AutoSize
+            exit 1
+          }
+          Write-Host "PSScriptAnalyzer OK: 0 errors in gate/*.ps1"
+
       - name: Подставная 1С
         shell: pwsh
         working-directory: src/fake1c
