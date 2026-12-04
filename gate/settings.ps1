@@ -264,6 +264,7 @@ function Remove-ConfigValue {
 
 function Save-PasswordFile {
     # Пароль - в файл, зашифрованный для текущего пользователя Windows (DPAPI). Возвращает путь для настройки.
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingConvertToSecureStringWithPlainText', '')]
     param([string]$Key, [string]$Current)
     $relative = $Current
     if (-not $relative) { $relative = 'secrets\' + $Key.Replace('PassFile', '').ToLowerInvariant() + '.txt' }
