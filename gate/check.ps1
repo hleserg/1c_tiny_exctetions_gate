@@ -1,6 +1,7 @@
 ﻿#requires -Version 5.1
 # Проверка скриптов гейта самим PowerShell: разбор без запуска. Ничего не запускает и в базы не ходит.
-# Запуск: .\check.cmd в папке C:\ci после распаковки архива.
+# Запуск: .\check.cmd в папке C:\ci после распаковки архива. Ключ -Lint включает PSScriptAnalyzer (если установлен).
+param([switch]$Lint)
 $ErrorActionPreference = 'Stop'
 # ** Хлебников С.Ю. 20261123 Скрипты протокола и исполнителя входят в проверку сборки.
 $failed = 0
@@ -36,16 +37,19 @@ if ($ciExe -and (Test-Path -LiteralPath $ciExe)) {
     else { $failed++; Write-Host ("[FAIL] ci.exe не запустился: {0}" -f $ciVersion) -ForegroundColor Red }
 }
 else { Write-Host '[----] ci.exe нет: экран ci недоступен, run.cmd и deploy.cmd работают' -ForegroundColor Yellow }
-if (Get-Module -ListAvailable -Name PSScriptAnalyzer) {
-    $psaIssues = @(Invoke-ScriptAnalyzer -Path $PSScriptRoot -Severity Error -ExcludeRule @('PSUseDeclaredVarsMoreThanAssignments', 'PSAvoidUsingUsernameAndPasswordParams') -ErrorAction SilentlyContinue)
-    if ($psaIssues.Count -eq 0) { Write-Host '[OK]   PSScriptAnalyzer (Severity=Error): 0 ошибок' -ForegroundColor Green }
-    else {
-        $failed++
-        Write-Host ("[FAIL] PSScriptAnalyzer (Severity=Error): {0}" -f $psaIssues.Count) -ForegroundColor Red
-        foreach ($issue in @($psaIssues | Select-Object -First 10)) {
-            Write-Host ("       {0}:{1} [{2}] {3}" -f $issue.ScriptName, $issue.Line, $issue.RuleName, $issue.Message)
+if ($Lint) {
+    if (Get-Module -ListAvailable -Name PSScriptAnalyzer) {
+        $psaIssues = @(Invoke-ScriptAnalyzer -Path $PSScriptRoot -Severity Error -ExcludeRule @('PSUseDeclaredVarsMoreThanAssignments', 'PSAvoidUsingUsernameAndPasswordParams') -ErrorAction SilentlyContinue)
+        if ($psaIssues.Count -eq 0) { Write-Host '[OK]   PSScriptAnalyzer (Severity=Error): 0 ошибок' -ForegroundColor Green }
+        else {
+            $failed++
+            Write-Host ("[FAIL] PSScriptAnalyzer (Severity=Error): {0}" -f $psaIssues.Count) -ForegroundColor Red
+            foreach ($issue in @($psaIssues | Select-Object -First 10)) {
+                Write-Host ("       {0}:{1} [{2}] {3}" -f $issue.ScriptName, $issue.Line, $issue.RuleName, $issue.Message)
+            }
         }
     }
+    else { Write-Host '[----] PSScriptAnalyzer: модуль не установлен' -ForegroundColor Yellow }
 }
 if ($failed -gt 0) { exit 1 }
 exit 0

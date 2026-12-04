@@ -10,6 +10,37 @@ permissions:
   contents: read
 
 jobs:
+  test-bins:
+    name: Сборка бинарников тестов (fake1c и merge1c)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: src/fake1c/go.mod
+          cache: false
+
+      - name: Подставная 1С
+        shell: pwsh
+        working-directory: src/fake1c
+        run: go build -o ../../gate/test/fake1c.exe .
+
+      - name: Объединение поставок (merge1c)
+        shell: pwsh
+        working-directory: src/merge1c
+        run: go build -o ../../gate/test/merge1c.exe .
+
+      - name: Передать бинарники шардам тестов
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-bins
+          path: |
+            gate/test/fake1c.exe
+            gate/test/merge1c.exe
+          retention-days: 1
+          if-no-files-found: error
+
   build:
     name: Сборка, Go и проверка скриптов
     runs-on: windows-latest
@@ -52,26 +83,6 @@ jobs:
           }
           Write-Host "PSScriptAnalyzer OK: 0 errors in gate/*.ps1"
 
-      - name: Подставная 1С
-        shell: pwsh
-        working-directory: src/fake1c
-        run: go build -o ../../gate/test/fake1c.exe .
-
-      - name: Объединение поставок (merge1c)
-        shell: pwsh
-        working-directory: src/merge1c
-        run: go build -o ../../gate/test/merge1c.exe .
-
-      - name: Передать бинарники шардам тестов
-        uses: actions/upload-artifact@v4
-        with:
-          name: test-bins
-          path: |
-            gate/test/fake1c.exe
-            gate/test/merge1c.exe
-          retention-days: 1
-          if-no-files-found: error
-
       - name: Сборка
         shell: pwsh
         run: |
@@ -98,7 +109,7 @@ jobs:
 
   tests:
     name: Тесты гейта (${{ matrix.shard }}/8)
-    needs: [build]
+    needs: [test-bins]
     runs-on: windows-latest
     strategy:
       fail-fast: false
@@ -116,7 +127,7 @@ jobs:
       - name: Тесты гейта без 1С — шард ${{ matrix.shard }}/8 (Windows PowerShell 5.1)
         shell: powershell
         run: |
-          & ./gate/test/tests.ps1 -ShardIndex ${{ matrix.shard }} -ShardCount 8 -TimeoutSec 600
+          & ./gate/test/tests.ps1 -ShardIndex ${{ matrix.shard }} -ShardCount 8 -Workers 3 -TimeoutSec 600
           exit $LASTEXITCODE
 
       - name: Отчёт тестов шарда ${{ matrix.shard }}
