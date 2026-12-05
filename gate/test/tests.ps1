@@ -8441,9 +8441,14 @@ if ($env:CI_FAKE_HTTP) {
                 }
                 $origUserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
                 try {
+                    $keepIbDir = Join-Path $instTarget '1c-ibcmd\bin'
+                    New-Item -ItemType Directory -Path $keepIbDir -Force | Out-Null
+                    $keepIbExe = Join-Path $keepIbDir 'ibcmd.exe'
+                    [System.IO.File]::WriteAllBytes($keepIbExe, [byte[]]@(0x4D, 0x5A))
                     $instOut = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $bundle 'install.ps1') -Target $instTarget -Unattended 2>&1
                     Check ($LASTEXITCODE -eq 0) ("install.ps1 -Unattended без ibcmd упал (код {0}): {1}" -f $LASTEXITCODE, (@($instOut) -join ' | '))
                     Check (Test-Path -LiteralPath (Join-Path $instTarget 'meta-ib.ps1') -PathType Leaf) 'install.ps1 не скопировал meta-ib.ps1'
+                    Check (Test-Path -LiteralPath $keepIbExe -PathType Leaf) 'install.ps1 затёр пользовательский 1c-ibcmd\bin\ibcmd.exe'
                 }
                 finally {
                     try { [Environment]::SetEnvironmentVariable('Path', $origUserPath, 'User') } catch { }
@@ -8462,12 +8467,22 @@ if ($env:CI_FAKE_HTTP) {
             foreach ($b in @($bin999, $bin2140, $binOther)) {
                 [System.IO.File]::WriteAllBytes((Join-Path $b 'ibcmd.exe'), [byte[]]@(0x4D, 0x5A))
             }
-            $foundBest = Get-GateIbcmdPath -V8Exe $v8NoIb
+            $foundBest = Get-GateIbcmdPath -V8Exe $v8NoIb -ExplicitPath '1c-ibcmd\bin\ibcmd.exe' -RootDir $dir
             Check ($foundBest -and (Test-Path -LiteralPath $foundBest -PathType Leaf) -and $foundBest.EndsWith('\gate-meta-ib-epf-and-fallback\1cv8\8.3.27.2140\bin\ibcmd.exe', [StringComparison]::OrdinalIgnoreCase)) ("ожидался ibcmd из 8.3.27.2140, получено: {0}" -f $foundBest)
             $explicitExe = Join-Path $dir 'custom-ibcmd.exe'
             [System.IO.File]::WriteAllBytes($explicitExe, [byte[]]@(0x4D, 0x5A))
             $foundExp = Get-GateIbcmdPath -V8Exe $v8NoIb -ExplicitPath $explicitExe
             Check ($foundExp -eq $explicitExe) ("ExplicitPath не сработал: {0}" -f $foundExp)
+
+            # 5) Портативный ci\1c-ibcmd\bin\ibcmd.exe внутри RootDir (по умолчанию и с пустым ExplicitPath).
+            $portableRoot = Join-Path $dir 'portable-ci'
+            $portableBin = Join-Path $portableRoot '1c-ibcmd\bin'
+            New-Item -ItemType Directory -Path $portableBin -Force | Out-Null
+            [System.IO.File]::WriteAllBytes((Join-Path $portableBin 'ibcmd.exe'), [byte[]]@(0x4D, 0x5A))
+            $foundRel = Get-GateIbcmdPath -V8Exe $v8NoIb -ExplicitPath '1c-ibcmd\bin\ibcmd.exe' -RootDir $portableRoot
+            Check ($foundRel -and (Test-Path -LiteralPath $foundRel -PathType Leaf) -and $foundRel.EndsWith('\portable-ci\1c-ibcmd\bin\ibcmd.exe', [StringComparison]::OrdinalIgnoreCase)) ("относительный 1c-ibcmd\bin\ibcmd.exe не найден: {0}" -f $foundRel)
+            $foundRoot = Get-GateIbcmdPath -V8Exe $v8NoIb -RootDir $portableRoot
+            Check ($foundRoot -and (Test-Path -LiteralPath $foundRoot -PathType Leaf) -and $foundRoot.EndsWith('\portable-ci\1c-ibcmd\bin\ibcmd.exe', [StringComparison]::OrdinalIgnoreCase)) ("автопоиск 1c-ibcmd\bin\ibcmd.exe в RootDir не сработал: {0}" -f $foundRoot)
         }
     }
 )
