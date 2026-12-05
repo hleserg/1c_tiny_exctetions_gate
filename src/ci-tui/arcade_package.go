@@ -103,6 +103,7 @@ foreach ($name in 'config.psd1','config.site.psd1') {
 }`
 	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script)
 	cmd.Dir = baseDir
+	cmd.WaitDelay = 2 * time.Second
 	cmd.Env = envWithoutPSModulePath(os.Environ())
 	hideChildWindow(cmd)
 	data, err := cmd.Output()

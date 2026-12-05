@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -47,7 +48,7 @@ func loadSiteArcade(dir string) *siteArcade {
 	if err == nil {
 		defer f.Close()
 		data, e := io.ReadAll(io.LimitReader(f, 65537))
-		if e == nil && len(data) <= 65536 && json.Unmarshal(data, &s.pin) == nil && s.pin.valid() {
+		if e == nil && len(data) <= 65536 && json.Unmarshal(bytes.TrimPrefix(data, []byte{0xef, 0xbb, 0xbf}), &s.pin) == nil && s.pin.valid() {
 			return s
 		}
 	}
@@ -244,8 +245,9 @@ func (s *siteArcade) menu(w, h int) arcadeMenuLayout {
 		}
 	}
 	if len(l.lines) < h {
-		if s.cancel == nil && n > 0 && box >= 39 {
-			add("↑↓ выбрать  ·  Enter играть  ·  Esc назад", arcadeBackRow)
+		const controls = "↑↓ выбрать  ·  Enter играть  ·  Esc назад"
+		if s.cancel == nil && n > 0 && box >= lipgloss.Width(controls) {
+			add(controls, arcadeBackRow)
 		} else {
 			add("Esc назад", arcadeBackRow)
 		}
