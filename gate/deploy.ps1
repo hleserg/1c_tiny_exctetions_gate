@@ -1903,14 +1903,16 @@ function Export-Processings {
     # с File = ''.
     # Внешнее соединение - в фоне, со строкой хода и таймаутом (ComTimeoutSec, втрое: файлов бывает много):
     # раньше синхронный вызов вешал экран, и до кнопки остановки скрипт не доходил.
-    param([string]$BaseName, [string]$User, [string]$Password, [string]$Dir, [switch]$All, [switch]$WithDates, [switch]$ForGit)
+    param([string]$BaseName, [string]$User, [string]$Password, [string]$Dir, [switch]$All, [switch]$WithDates, [switch]$ForGit, [switch]$WithExtensionStates)
     New-Item -ItemType Directory -Path $Dir -Force | Out-Null
     $reader = {
-        param([string]$Line, [string]$Dir, [string]$FakeScript, [string]$FakeFile, [bool]$All, [bool]$ReadDates, [string[]]$ExcludedProcessings)
+        param([string]$Line, [string]$Dir, [string]$FakeScript, [string]$FakeFile, [bool]$All, [bool]$ReadDates, [string[]]$ExcludedProcessings, [bool]$ReadExtensions)
         if ($FakeScript) { . $FakeScript; $connector = New-FakeComConnector $FakeFile }
         else { $connector = New-Object -ComObject V83.COMConnector }
         $connection = $null
         $found = New-Object System.Collections.Generic.List[object]
+        $extItems = @{}
+        $extOk = $false
         try {
             try { $connection = $connector.Connect($Line) }
             catch {
@@ -2058,6 +2060,52 @@ function Export-Processings {
                     elseif ($targets.ContainsKey($entry.Ref)) { $entry.Targets = @($targets[$entry.Ref] | Sort-Object) }
                 }
             }
+            if ($ReadExtensions -and $null -ne $connection) {
+                # Читаем состояния расширений в этом же COM-сеансе, чтобы не открывать второе внешнее соединение к temp.
+                try {
+                    $member = {
+                        param($Object, [string]$Name, [object[]]$Arguments = $null)
+                        if ($null -eq $Object) { throw ("нет объекта, у которого брать «{0}»" -f $Name) }
+                        if ([Runtime.InteropServices.Marshal]::IsComObject($Object)) {
+                            $flags = [System.Reflection.BindingFlags]::GetProperty
+                            $raw = $null
+                            if ($null -ne $Arguments) {
+                                $flags = [System.Reflection.BindingFlags]::InvokeMethod
+                                $raw = New-Object 'object[]' $Arguments.Count
+                                for ($k = 0; $k -lt $Arguments.Count; $k++) { if ($null -ne $Arguments[$k]) { $raw[$k] = $Arguments[$k].PSObject.BaseObject } }
+                            }
+                            $comType = [type]::GetType('System.__ComObject')
+                            if ($null -eq $comType) { $comType = $Object.GetType() }
+                            return , ($comType.InvokeMember($Name, $flags, $null, $Object, $raw))
+                        }
+                        if ($null -ne $Arguments) { return , ($Object.$Name.Invoke($Arguments)) }
+                        return , ($Object.$Name)
+                    }
+                    $manager = $null
+                    foreach ($managerName in @('ConfigurationExtensions', 'РасширенияКонфигурации')) {
+                        try { $manager = & $member $connection $managerName } catch { $manager = $null }
+                        if ($null -ne $manager) { break }
+                    }
+                    if ($null -ne $manager) {
+                        $list = $null
+                        $source = $null
+                        try { $source = & $member (& $member $connection 'ConfigurationExtensionsSource') 'Database' } catch { $source = $null }
+                        if ($null -ne $source) { try { $list = & $member $manager 'Get' @((& $member $connection 'NewObject' @('Structure')), $source) } catch { $list = $null } }
+                        if ($null -eq $list) { $list = & $member $manager 'Get' @() }
+                        if ($null -ne $list) {
+                            $extCount = [int](& $member $list 'Count' @())
+                            for ($ei = 0; $ei -lt $extCount; $ei++) {
+                                $extension = & $member $list 'Get' @($ei)
+                                $extHash = ''
+                                try { $extHash = [string](& $member $connection 'Base64String' @((& $member $extension 'HashSum'))) } catch { $extHash = '' }
+                                $extItems[[string](& $member $extension 'Name')] = [pscustomobject]@{ Version = [string](& $member $extension 'Version'); Hash = $extHash }
+                            }
+                            $extOk = $true
+                        }
+                    }
+                }
+                catch { $extOk = $false; $extItems = @{} }
+            }
         }
         finally {
             foreach ($comObject in @($connection, $connector)) {
@@ -2066,21 +2114,31 @@ function Export-Processings {
             [GC]::Collect()
             [GC]::WaitForPendingFinalizers()
         }
+        if ($ReadExtensions) {
+            return [pscustomobject]@{ Items = @($found.ToArray()); Extensions = $extItems; ExtensionsOk = $extOk }
+        }
         return , @($found.ToArray())
     }
     $progressTitle = "Читаю внешние отчёты и обработки из $BaseName"
     if ($ForGit) { $progressTitle += ' для сверки с Git' }
-    $call = Invoke-UiBackground -ProgressTitle $progressTitle -Script $reader -Arguments @((Get-ComConnectionLine $BaseName $User $Password), $Dir, $script:FakeComScript, [string]$env:CI_FAKE_COM, [bool]$All, [bool]($All -or $WithDates), $excludedProcessings) `
+    $call = Invoke-UiBackground -ProgressTitle $progressTitle -Script $reader -Arguments @((Get-ComConnectionLine $BaseName $User $Password), $Dir, $script:FakeComScript, [string]$env:CI_FAKE_COM, [bool]$All, [bool]($All -or $WithDates), $excludedProcessings, [bool]$WithExtensionStates) `
         -Title ("Выгрузить обработки {0}" -f $BaseName) -TimeoutSec ($comTimeoutSec * 3)
     $message = $call.Error
     if ($Password -and $message) { $message = $message.Replace($Password, '***') }
     if (-not $call.Ok) {
         if (-not $message) { $message = 'внешнее соединение ничего не вернуло' }
         Write-RunLog ("Обработки {0} через COM не выгружены: {1}" -f $BaseName, $message)
-        return [pscustomobject]@{ Ok = $false; Error = $message; Items = @() }
+        return [pscustomobject]@{ Ok = $false; Error = $message; Items = @(); Extensions = @{}; ExtensionsOk = $false }
+    }
+    if ($WithExtensionStates -and $null -ne $call.Result -and $null -ne $call.Result.PSObject.Properties['Items']) {
+        $items = @($call.Result.Items | Where-Object { $null -ne $_ })
+        $extItems = if ($call.Result.Extensions -is [hashtable]) { $call.Result.Extensions } else { @{} }
+        $extOk = [bool]$call.Result.ExtensionsOk
+        if ($extOk) { Write-RunLog ("Расширения {0} через COM (вместе с обработками): {1}" -f $BaseName, (@($extItems.Keys | Sort-Object) -join ', ')) }
+        return [pscustomobject]@{ Ok = $true; Error = ''; Items = $items; Extensions = $extItems; ExtensionsOk = $extOk }
     }
     $items = @($call.Result | Where-Object { $null -ne $_ })
-    return [pscustomobject]@{ Ok = $true; Error = ''; Items = $items }
+    return [pscustomobject]@{ Ok = $true; Error = ''; Items = $items; Extensions = @{}; ExtensionsOk = $false }
 }
 
 function Invoke-ProdClient {
@@ -4191,16 +4249,23 @@ function Get-TempSnapshot {
         $extItems = @{}
         if ($names.Count -gt 0) {
             Write-Line ("Выгружено расширений из {0}: {1} из {2}" -f $script:TempBase, $exported, $names.Count)
-            $extStates = Get-ExtensionStates -BaseName $script:TempBase -User $script:TempUser -Password $script:TempPassword
-            if ($extStates.Ok -and $null -ne $extStates.Items) { $extItems = $extStates.Items }
         }
+        $extLoaded = $false
         if ($WithProcessings) {
             $taken = Add-GitProcessingSnapshot -Files $files -BaseName $script:TempBase -User $script:TempUser -Password $script:TempPassword `
-                -Root (Join-Path $Setup.Work 'processings') -EpfDir (Join-Path $script:RunDir 'epf') -Source 'temp'
+                -Root (Join-Path $Setup.Work 'processings') -EpfDir (Join-Path $script:RunDir 'epf') -Source 'temp' -WithExtensionStates:($names.Count -gt 0)
             $items = $taken.Items
             $folders = $taken.Folders
             $skipped = @($taken.Skipped)
             $prefixes.Add('processings/')
+            if ($names.Count -gt 0 -and $taken.ExtensionsOk -and $null -ne $taken.Extensions) {
+                $extItems = $taken.Extensions
+                $extLoaded = $true
+            }
+        }
+        if ($names.Count -gt 0 -and -not $extLoaded) {
+            $extStates = Get-ExtensionStates -BaseName $script:TempBase -User $script:TempUser -Password $script:TempPassword
+            if ($extStates.Ok -and $null -ne $extStates.Items) { $extItems = $extStates.Items }
         }
         return [pscustomobject]@{ Files = $files; Missing = $missing.ToArray(); Prefixes = $prefixes.ToArray(); Extensions = $extItems; Processings = $items; Folders = $folders; Skipped = $skipped }
     }
@@ -4212,9 +4277,9 @@ function Get-TempSnapshot {
 function Add-GitProcessingSnapshot {
     # Все элементы справочника обработок базы (внешнее соединение, только чтение) - выгрузкой в файлы в папку Root
     # (конфигуратор temp) и manifest.json; в Files - пути processings/... Возвращает Items и Folders.
-    param([hashtable]$Files, [string]$BaseName, [string]$User, [string]$Password, [string]$Root, [string]$EpfDir, [string]$Source)
+    param([hashtable]$Files, [string]$BaseName, [string]$User, [string]$Password, [string]$Root, [string]$EpfDir, [string]$Source, [switch]$WithExtensionStates)
     if (Test-Path -LiteralPath $EpfDir) { Remove-Item -LiteralPath $EpfDir -Recurse -Force }
-    $export = Export-Processings -BaseName $BaseName -User $User -Password $Password -Dir $EpfDir -All -ForGit
+    $export = Export-Processings -BaseName $BaseName -User $User -Password $Password -Dir $EpfDir -All -ForGit -WithExtensionStates:$WithExtensionStates
     if (-not $export.Ok) { throw ("обработки {0} не выгрузил: {1}" -f $BaseName, $export.Error) }
     $items = @($export.Items)
     $folders = Get-GitProcessingFolders $items
@@ -4267,7 +4332,7 @@ function Add-GitProcessingSnapshot {
     [System.IO.File]::WriteAllText($manifest, (Get-GitProcessingManifest -Items $items -Folders $folders), (New-Object System.Text.UTF8Encoding($false)))
     $Files['processings/manifest.json'] = $manifest
     Write-RunLog ("git: обработок {0} в справочнике {1}, с файлом {2}, выгружено конфигуратором {3}, остальные - с прошлого раза" -f $BaseName, $items.Count, $kept.Count, $dumpedCount)
-    return [pscustomobject]@{ Items = $items; Folders = $folders; Skipped = $skipped }
+    return [pscustomobject]@{ Items = $items; Folders = $folders; Skipped = $skipped; Extensions = $export.Extensions; ExtensionsOk = [bool]$export.ExtensionsOk }
 }
 
 function Read-GitJsonFile {
@@ -4325,15 +4390,20 @@ function Initialize-GitBinaryShas {
 function Get-GitSkippedPaths {
     # Пути папок processings/<папка>/ коммита, которые выгрузка temp пропустила (обработка принята файлом целиком).
     param($Snapshot, [hashtable]$Files)
-    $paths = @(foreach ($path in $Files.Keys) {
-        $parts = $path.Split('/')
-        if ($parts.Count -ge 3 -and $parts[0] -eq 'processings' -and ($parts[1] -split '~', 2)[0] -in $excludedProcessings) { $path }
-    })
-    foreach ($folder in @($Snapshot.Skipped)) {
-        $prefix = 'processings/' + $folder + '/'
-        $paths += @($Files.Keys | Where-Object { ([string]$_).StartsWith($prefix, [System.StringComparison]::Ordinal) })
+    $skippedFolders = New-Object System.Collections.Generic.HashSet[string] ([System.StringComparer]::Ordinal)
+    foreach ($folder in @($Snapshot.Skipped)) { if ($folder) { [void]$skippedFolders.Add([string]$folder) } }
+    $paths = New-Object System.Collections.Generic.List[string]
+    foreach ($path in $Files.Keys) {
+        $s = [string]$path
+        if (-not $s.StartsWith('processings/', [System.StringComparison]::Ordinal)) { continue }
+        $slash = $s.IndexOf('/', 12)
+        if ($slash -lt 0) { continue }
+        $folder = $s.Substring(12, $slash - 12)
+        if ($skippedFolders.Contains($folder) -or (($folder -split '~', 2)[0] -in $excludedProcessings)) {
+            $paths.Add($s)
+        }
     }
-    return , @($paths)
+    return , @($paths.ToArray())
 }
 
 function Test-GitPrefix {
@@ -4346,14 +4416,31 @@ function Compare-GitSnapshot {
     # Чем выгрузка temp отличается от файлов коммита - только в выгрузившихся папках. Path, Kind (add, change,
     # delete), File (файл на диске), Sha (git-хеш файла). Ignore - пути, которые не сравниваются.
     param([hashtable]$Local, [hashtable]$Remote, [string[]]$Prefixes, [string[]]$Ignore = @(), [hashtable]$LocalShas)
+    $ignoreSet = New-Object System.Collections.Generic.HashSet[string] ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($ig in @($Ignore)) { if ($null -ne $ig) { [void]$ignoreSet.Add([string]$ig) } }
     $changes = New-Object System.Collections.Generic.List[object]
-    foreach ($path in @($Local.Keys | Where-Object { @($Ignore) -notcontains $_ } | Sort-Object)) {
-        $sha = if ($null -ne $LocalShas) { $LocalShas[$path] } else { Get-GitBlobSha ([System.IO.File]::ReadAllBytes($Local[$path])) }
-        if (-not $Remote.ContainsKey($path)) { $changes.Add([pscustomobject]@{ Path = $path; Kind = 'add'; File = $Local[$path]; Sha = $sha }) }
-        elseif ([string]$Remote[$path] -ne $sha) { $changes.Add([pscustomobject]@{ Path = $path; Kind = 'change'; File = $Local[$path]; Sha = $sha }) }
+    $localKeys = New-Object System.Collections.Generic.List[string]
+    foreach ($path in $Local.Keys) {
+        $s = [string]$path
+        if (-not $ignoreSet.Contains($s)) { $localKeys.Add($s) }
     }
-    foreach ($path in @($Remote.Keys | Where-Object { @($Ignore) -notcontains $_ } | Sort-Object)) {
-        if ($Local.ContainsKey($path) -or -not (Test-GitPrefix $path $Prefixes)) { continue }
+    $localKeys.Sort([System.StringComparer]::OrdinalIgnoreCase)
+    $shaObj = if ($null -eq $LocalShas) { [System.Security.Cryptography.SHA1]::Create() } else { $null }
+    try {
+        foreach ($path in $localKeys) {
+            $sha = if ($null -ne $LocalShas) { $LocalShas[$path] } else { Get-GitBlobSha ([System.IO.File]::ReadAllBytes($Local[$path])) -Sha $shaObj }
+            if (-not $Remote.ContainsKey($path)) { $changes.Add([pscustomobject]@{ Path = $path; Kind = 'add'; File = $Local[$path]; Sha = $sha }) }
+            elseif ([string]$Remote[$path] -ne $sha) { $changes.Add([pscustomobject]@{ Path = $path; Kind = 'change'; File = $Local[$path]; Sha = $sha }) }
+        }
+    }
+    finally { if ($null -ne $shaObj) { $shaObj.Dispose() } }
+    $remoteKeys = New-Object System.Collections.Generic.List[string]
+    foreach ($path in $Remote.Keys) {
+        $s = [string]$path
+        if (-not $ignoreSet.Contains($s) -and -not $Local.ContainsKey($s) -and (Test-GitPrefix $s $Prefixes)) { $remoteKeys.Add($s) }
+    }
+    $remoteKeys.Sort([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($path in $remoteKeys) {
         $changes.Add([pscustomobject]@{ Path = $path; Kind = 'delete'; File = ''; Sha = '' })
     }
     return , @($changes.ToArray())
@@ -4836,7 +4923,55 @@ function Write-GitKitTarget {
 function Get-GitFolderPrint {
     # Отпечаток папки: её файлы и хеши одной строкой - сравнить папку в main с тем, что в temp.
     param([hashtable]$Shas, [string]$Prefix)
-    return (@($Shas.Keys | Where-Object { ([string]$_).StartsWith($Prefix, [System.StringComparison]::Ordinal) } | Sort-Object | ForEach-Object { '{0}={1}' -f $_, $Shas[$_] }) -join "`n")
+    $keys = New-Object System.Collections.Generic.List[string]
+    foreach ($k in $Shas.Keys) {
+        $s = [string]$k
+        if ($s.StartsWith($Prefix, [System.StringComparison]::Ordinal)) { $keys.Add($s) }
+    }
+    if ($keys.Count -eq 0) { return '' }
+    $keys.Sort([System.StringComparer]::OrdinalIgnoreCase)
+    $sb = New-Object System.Text.StringBuilder ($keys.Count * 64)
+    for ($i = 0; $i -lt $keys.Count; $i++) {
+        if ($i -gt 0) { [void]$sb.Append("`n") }
+        $k = $keys[$i]
+        [void]$sb.Append($k).Append('=').Append([string]$Shas[$k])
+    }
+    return $sb.ToString()
+}
+
+function Get-GitFolderPrintMap {
+    # За один проход строит отпечатки для всех папок extensions/<имя>/ и processings/<имя>/.
+    param([hashtable]$Shas)
+    $groups = @{}
+    foreach ($k in $Shas.Keys) {
+        $s = [string]$k
+        $first = $s.IndexOf('/')
+        if ($first -le 0) { continue }
+        $top = $s.Substring(0, $first)
+        if ($top -cne 'extensions' -and $top -cne 'processings') { continue }
+        $second = $s.IndexOf('/', $first + 1)
+        if ($second -le $first + 1) { continue }
+        $prefix = $s.Substring(0, $second + 1)
+        $list = $groups[$prefix]
+        if ($null -eq $list) {
+            $list = New-Object System.Collections.Generic.List[string]
+            $groups[$prefix] = $list
+        }
+        $list.Add($s)
+    }
+    $result = @{}
+    foreach ($prefix in $groups.Keys) {
+        $list = $groups[$prefix]
+        $list.Sort([System.StringComparer]::OrdinalIgnoreCase)
+        $sb = New-Object System.Text.StringBuilder ($list.Count * 64)
+        for ($i = 0; $i -lt $list.Count; $i++) {
+            if ($i -gt 0) { [void]$sb.Append("`n") }
+            $key = $list[$i]
+            [void]$sb.Append($key).Append('=').Append([string]$Shas[$key])
+        }
+        $result[$prefix] = $sb.ToString()
+    }
+    return $result
 }
 
 function Save-GitImportResult {
@@ -5381,10 +5516,12 @@ function Test-GitRoleDumpPair {
 
 function Get-GitDumpComparisonFiles {
     # Копия таблицы хешей только для сравнения. В комплект скачиваются оригинальные файлы коммита.
-    param($Setup, [hashtable]$Local, [hashtable]$LocalShas, [hashtable]$Remote, [hashtable]$Cache)
+    param($Setup, [hashtable]$Local, [hashtable]$LocalShas, [hashtable]$Remote, [hashtable]$Cache, [string[]]$SkipPrefixes = @())
     $files = $Remote.Clone()
+    $hasSkip = ($null -ne $SkipPrefixes -and $SkipPrefixes.Count -gt 0)
     foreach ($path in $Local.Keys) {
         if (-not $Remote.ContainsKey($path) -or $LocalShas[$path] -eq $Remote[$path]) { continue }
+        if ($hasSkip -and (Test-GitPrefix ([string]$path) $SkipPrefixes)) { continue }
         if (Test-GitRoleDumpPair $Setup $path $LocalShas[$path] $Remote[$path]) {
             $files[$path] = $LocalShas[$path]
             continue
@@ -5465,10 +5602,19 @@ function Get-GitSnapshotComparison {
     # Хеши выгрузки считаем один раз. Совпадающие пары XML для основы снимка и main читаем один раз.
     param($Setup, [hashtable]$Local, [hashtable]$KnownFiles, [hashtable]$HeadFiles, [string]$KnownCommit, [string]$HeadCommit, $State = $null, $Snapshot = $null)
     $localShas = @{}
-    foreach ($path in $Local.Keys) {
-        Test-UiStop
-        $localShas[$path] = Get-GitBlobSha ([IO.File]::ReadAllBytes($Local[$path]))
+    $shaObj = [System.Security.Cryptography.SHA1]::Create()
+    try {
+        $i = 0
+        foreach ($path in $Local.Keys) {
+            if (($i -band 255) -eq 0) { Test-UiStop }
+            $i++
+            $localShas[$path] = Get-GitBlobSha ([IO.File]::ReadAllBytes($Local[$path])) -Sha $shaObj
+        }
     }
+    finally { $shaObj.Dispose() }
+    $localPrints = Get-GitFolderPrintMap $localShas
+    $knownPrints = Get-GitFolderPrintMap $KnownFiles
+    $headPrints = if ([object]::ReferenceEquals($KnownFiles, $HeadFiles)) { $knownPrints } else { Get-GitFolderPrintMap $HeadFiles }
     $knownSource = $KnownFiles
     $publishedVersion = $false
     # Если прежний прогон оборвался после загрузки расширения (до verdict.json), базой для этого расширения
@@ -5483,7 +5629,8 @@ function Get-GitSnapshotComparison {
             if (-not $extCommit -or $extCommit -eq $KnownCommit) { continue }
             $extPrefix = 'extensions/' + $extName + '/'
             $recPrint = [string]$rec['sourcePrint']
-            if ($recPrint -and $recPrint -ceq (Get-GitFolderPrint $KnownFiles $extPrefix)) { continue }
+            $kPrint = if ($knownPrints.ContainsKey($extPrefix)) { [string]$knownPrints[$extPrefix] } else { '' }
+            if ($recPrint -and $recPrint -ceq $kPrint) { continue }
             $extFiles = $null
             if ($commitCache.ContainsKey($extCommit)) { $extFiles = $commitCache[$extCommit] }
             else {
@@ -5502,20 +5649,13 @@ function Get-GitSnapshotComparison {
             $publishedVersion = $true
         }
     }
-    $cache = @{}
-    $known = Get-GitDumpComparisonFiles $Setup $Local $localShas $knownSource $cache
-    $head = $known
-    if (-not [object]::ReferenceEquals($knownSource, $HeadFiles)) {
-        $head = Get-GitDumpComparisonFiles $Setup $Local $localShas $HeadFiles $cache
-    }
-    # Если в базе совпадают и HashSum (конфигурация БД через COM), и dumpSha256 (отпечаток выгрузки редактируемой
-    # конфигурации /DumpConfigToFiles сразу после загрузки гейтом), ручных правок не было даже без F7 (Ctrl+S):
-    # переформатирование XML Конфигуратором не даёт ложный PR. При совпадении sourcePrint с main перезагрузка не нужна.
+    # Сначала определяем расширения и обработки, которые уже подтверждены по HashSum+dumpSha256 или SHA-256 бинарника:
+    # для них не нужно скачивать blob из GitHub и парсить XML в Get-GitDumpComparisonFiles.
+    $verifiedKnownPrefixes = New-Object System.Collections.Generic.List[string]
+    $verifiedHeadPrefixes = New-Object System.Collections.Generic.List[string]
+    $verifiedLogs = New-Object System.Collections.Generic.List[string]
     if ($null -ne $State -and $null -ne $Snapshot -and $State.Contains('loadedExtensions') -and $State['loadedExtensions'].Count -gt 0 -and
         $null -ne $Snapshot.PSObject.Properties['Extensions'] -and $null -ne $Snapshot.Extensions -and $Snapshot.Extensions.Count -gt 0) {
-        $extHeadIsSameRef = [object]::ReferenceEquals($known, $head)
-        $extKnownCloned = $false
-        $extHeadCloned = $false
         foreach ($extName in @($State['loadedExtensions'].Keys)) {
             $rec = $State['loadedExtensions'][$extName]
             if ($null -eq $rec -or -not ($rec -is [System.Collections.IDictionary])) { continue }
@@ -5527,27 +5667,20 @@ function Get-GitSnapshotComparison {
             $curHash = if ($null -ne $curExt -and $null -ne $curExt.PSObject.Properties['Hash']) { [string]$curExt.Hash } else { '' }
             if (-not $curHash -or $curHash -cne $recHash) { continue }
             $prefix = 'extensions/' + $extName + '/'
-            if (-not (Get-GitFolderPrint $KnownFiles $prefix) -and -not (Get-GitFolderPrint $HeadFiles $prefix)) { continue }
-            $localRel = Get-GitRelativeFiles $localShas ('extensions/' + $extName)
-            if ($localRel.Count -eq 0) { continue }
-            $curDumpSha = Get-GitTextSha256 (Get-GitFolderPrint $localShas $prefix)
+            $hasK = $knownPrints.ContainsKey($prefix) -and [bool]$knownPrints[$prefix]
+            $hasH = $headPrints.ContainsKey($prefix) -and [bool]$headPrints[$prefix]
+            if (-not $hasK -and -not $hasH) { continue }
+            $lPrint = if ($localPrints.ContainsKey($prefix)) { [string]$localPrints[$prefix] } else { '' }
+            if (-not $lPrint) { continue }
+            $curDumpSha = Get-GitTextSha256 $lPrint
             if ($curDumpSha -cne $recDumpSha) { continue }
-            if (-not $extKnownCloned) { $known = $known.Clone(); $extKnownCloned = $true }
-            foreach ($rel in (Get-GitRelativeFiles $known ('extensions/' + $extName)).Keys) { $known.Remove($prefix + $rel) }
-            foreach ($rel in $localRel.Keys) { $known[$prefix + $rel] = $localRel[$rel] }
-            $publishedVersion = $true
-            $headPrint = Get-GitFolderPrint $HeadFiles $prefix
-            if ($recPrint -and $recPrint -ceq $headPrint) {
-                if ($extHeadIsSameRef -or -not $extHeadCloned) { $head = $head.Clone(); $extHeadCloned = $true; $extHeadIsSameRef = $false }
-                foreach ($rel in (Get-GitRelativeFiles $head ('extensions/' + $extName)).Keys) { $head.Remove($prefix + $rel) }
-                foreach ($rel in $localRel.Keys) { $head[$prefix + $rel] = $localRel[$rel] }
-            }
+            $verifiedKnownPrefixes.Add($prefix)
+            $headPrint = if ($headPrints.ContainsKey($prefix)) { [string]$headPrints[$prefix] } else { '' }
+            if ($recPrint -and $recPrint -ceq $headPrint) { $verifiedHeadPrefixes.Add($prefix) }
             $shortHash = if ($recHash.Length -gt 12) { $recHash.Substring(0, 12) } else { $recHash }
-            Write-RunLog ("git: расширение {0} по HashSum ({1}) и дампу ({2}) совпадает с загруженным гейтом" -f $extName, $shortHash, $recDumpSha.Substring(0, 12))
+            $verifiedLogs.Add(("git: расширение {0} по HashSum ({1}) и дампу ({2}) совпадает с загруженным гейтом" -f $extName, $shortHash, $recDumpSha.Substring(0, 12)))
         }
     }
-    # Если бинарный файл обработки в базе по SHA-256 побайтно совпадает с тем, что сам гейт записал в temp,
-    # ручных правок исходников в базе точно нет. Если и в main папка не менялась, повторная сборка не нужна.
     if ($null -ne $State -and $null -ne $Snapshot -and $State.Contains('loadedProcessings') -and $State['loadedProcessings'].Count -gt 0 -and
         $null -ne $Snapshot.PSObject.Properties['Processings'] -and $null -ne $Snapshot.PSObject.Properties['Folders']) {
         $procByFolder = @{}
@@ -5558,9 +5691,6 @@ function Get-GitSnapshotComparison {
             $itemHash = ([string]$item.Hash).Replace('-', '').ToLowerInvariant()
             if ($itemFolder -and $itemHash) { $procByFolder[$itemFolder] = @{ ref = $itemRef; sha256 = $itemHash } }
         }
-        $headIsSameRef = [object]::ReferenceEquals($known, $head)
-        $knownCloned = $false
-        $headCloned = $false
         foreach ($folder in @($State['loadedProcessings'].Keys)) {
             $rec = $State['loadedProcessings'][$folder]
             if ($null -eq $rec -or -not ($rec -is [System.Collections.IDictionary])) { continue }
@@ -5572,21 +5702,40 @@ function Get-GitSnapshotComparison {
             if ($cur.sha256 -cne $recSha) { continue }
             if ($recRef -and $cur.ref -cne $recRef) { continue }
             $prefix = 'processings/' + $folder + '/'
-            if (-not (Get-GitFolderPrint $KnownFiles $prefix) -and -not (Get-GitFolderPrint $HeadFiles $prefix)) { continue }
-            $localRel = Get-GitRelativeFiles $localShas ('processings/' + $folder)
-            if ($localRel.Count -eq 0) { continue }
-            if (-not $knownCloned) { $known = $known.Clone(); $knownCloned = $true }
-            foreach ($rel in (Get-GitRelativeFiles $known ('processings/' + $folder)).Keys) { $known.Remove($prefix + $rel) }
-            foreach ($rel in $localRel.Keys) { $known[$prefix + $rel] = $localRel[$rel] }
-            $publishedVersion = $true
-            $headPrint = Get-GitFolderPrint $HeadFiles $prefix
-            if ($recPrint -and $recPrint -ceq $headPrint) {
-                if ($headIsSameRef -or -not $headCloned) { $head = $head.Clone(); $headCloned = $true; $headIsSameRef = $false }
-                foreach ($rel in (Get-GitRelativeFiles $head ('processings/' + $folder)).Keys) { $head.Remove($prefix + $rel) }
-                foreach ($rel in $localRel.Keys) { $head[$prefix + $rel] = $localRel[$rel] }
-            }
-            Write-RunLog ("git: обработка {0} по SHA-256 ({1}) совпадает с загруженной гейтом" -f $folder, $recSha.Substring(0, 12))
+            $hasK = $knownPrints.ContainsKey($prefix) -and [bool]$knownPrints[$prefix]
+            $hasH = $headPrints.ContainsKey($prefix) -and [bool]$headPrints[$prefix]
+            if (-not $hasK -and -not $hasH) { continue }
+            if (-not $localPrints.ContainsKey($prefix) -or -not $localPrints[$prefix]) { continue }
+            $verifiedKnownPrefixes.Add($prefix)
+            $headPrint = if ($headPrints.ContainsKey($prefix)) { [string]$headPrints[$prefix] } else { '' }
+            if ($recPrint -and $recPrint -ceq $headPrint) { $verifiedHeadPrefixes.Add($prefix) }
+            $verifiedLogs.Add(("git: обработка {0} по SHA-256 ({1}) совпадает с загруженной гейтом" -f $folder, $recSha.Substring(0, 12)))
         }
+    }
+
+    $cache = @{}
+    $skipKnown = $verifiedKnownPrefixes.ToArray()
+    $skipHead = $verifiedHeadPrefixes.ToArray()
+    $known = Get-GitDumpComparisonFiles $Setup $Local $localShas $knownSource $cache -SkipPrefixes $skipKnown
+    $head = $known
+    $needSeparateHead = (-not [object]::ReferenceEquals($knownSource, $HeadFiles)) -or ($skipKnown.Count -ne $skipHead.Count)
+    if ($needSeparateHead) {
+        $head = Get-GitDumpComparisonFiles $Setup $Local $localShas $HeadFiles $cache -SkipPrefixes $skipHead
+    }
+    if ($skipKnown.Count -gt 0) {
+        $publishedVersion = $true
+        $known = $known.Clone()
+        foreach ($k in @($known.Keys)) { if (Test-GitPrefix ([string]$k) $skipKnown) { $known.Remove($k) } }
+        foreach ($k in $localShas.Keys) { if (Test-GitPrefix ([string]$k) $skipKnown) { $known[$k] = $localShas[$k] } }
+        if ($skipHead.Count -gt 0) {
+            if ([object]::ReferenceEquals($known, $head)) { $head = $known }
+            else {
+                $head = $head.Clone()
+                foreach ($k in @($head.Keys)) { if (Test-GitPrefix ([string]$k) $skipHead) { $head.Remove($k) } }
+                foreach ($k in $localShas.Keys) { if (Test-GitPrefix ([string]$k) $skipHead) { $head[$k] = $localShas[$k] } }
+            }
+        }
+        foreach ($logLine in $verifiedLogs) { Write-RunLog $logLine }
     }
     if ($KnownCommit -and $HeadCommit -and $KnownCommit -ne $HeadCommit) {
         # Для загрузки остаются байты текущего main. История влияет только на поиск прямых правок.
@@ -5727,6 +5876,7 @@ function Invoke-GitImport {
     # ** Хлебников С.Ю. 20261124 SHA и ссылка из снимка подтверждают исходный EPF поставщика, даже если выгрузка форм отличается.
     $manifestRefs = Get-GitManifestRefs -Setup $Setup -Files $headFiles
     $vendorFolders = @{}
+    $vendorSkipPrefixes = New-Object System.Collections.Generic.List[string]
     foreach ($folder in $manifestRefs.Keys) {
         $card = $manifestRefs[$folder]
         $objectName = Get-UiField $card 'objectName' ''
@@ -5738,10 +5888,15 @@ function Invoke-GitImport {
                 ('sha256:' + ([string]$_.Hash).Replace('-', '')) -eq $wanted
         })
         $vendorFolders[$folder] = $wanted -match '^sha256:[0-9a-f]{64}$' -and $ref -and $originals.Count -eq 1
-        if ($vendorFolders[$folder]) {
-            $prefix = 'processings/' + $folder + '/'
-            $skippedPaths += @(@($snapshot.Files.Keys) + @($knownFiles.Keys) | Where-Object { ([string]$_).StartsWith($prefix, [StringComparison]::Ordinal) })
-        }
+        if ($vendorFolders[$folder]) { $vendorSkipPrefixes.Add('processings/' + $folder + '/') }
+    }
+    if ($vendorSkipPrefixes.Count -gt 0) {
+        $vPrefixes = $vendorSkipPrefixes.ToArray()
+        $extraSkipped = New-Object System.Collections.Generic.List[string]
+        foreach ($p in $skippedPaths) { $extraSkipped.Add([string]$p) }
+        foreach ($k in $snapshot.Files.Keys) { if (Test-GitPrefix ([string]$k) $vPrefixes) { $extraSkipped.Add([string]$k) } }
+        foreach ($k in $knownFiles.Keys) { if (Test-GitPrefix ([string]$k) $vPrefixes) { $extraSkipped.Add([string]$k) } }
+        $skippedPaths = $extraSkipped.ToArray()
     }
     # ** Хлебников С.Ю. 20261124 конец
     $comparison = Get-GitSnapshotComparison $Setup $snapshot.Files $knownFiles $headFiles $known $head.Sha $State $snapshot
@@ -5815,10 +5970,14 @@ function Invoke-GitImport {
     }
     # Что грузить: папки main, которые не такие, как в temp (в том числе новые).
     $headTracked = Get-GitFolders $headFiles
+    $compareHeadPrints = Get-GitFolderPrintMap $compareHead
+    $localPrintsMap = Get-GitFolderPrintMap $localShas
     $toLoad = New-Object System.Collections.Generic.List[object]
     foreach ($name in @($headTracked.Extensions)) {
         $prefix = 'extensions/' + $name + '/'
-        if ((Get-GitFolderPrint $compareHead $prefix) -ne (Get-GitFolderPrint $localShas $prefix)) { $toLoad.Add([pscustomobject]@{ Kind = 'extension'; Name = $name; Prefix = $prefix; Ref = ''; Binary = $null }) }
+        $hp = if ($compareHeadPrints.ContainsKey($prefix)) { [string]$compareHeadPrints[$prefix] } else { '' }
+        $lp = if ($localPrintsMap.ContainsKey($prefix)) { [string]$localPrintsMap[$prefix] } else { '' }
+        if ($hp -ne $lp) { $toLoad.Add([pscustomobject]@{ Kind = 'extension'; Name = $name; Prefix = $prefix; Ref = ''; Binary = $null }) }
     }
     # Элемент справочника каждой папки - из manifest.json main: запись идёт в него (regepf с ref=), а не в первый
     # элемент с тем же именем объекта. Обработки, принятые файлом целиком, - из binaries/ (раздел 5.26).
@@ -5837,7 +5996,9 @@ function Invoke-GitImport {
             throw ("{0}: исходный EPF с SHA-256 из manifest.json не подтверждён в temp. Нужен оригинал в binaries/." -f $name)
         }
         # ** Хлебников С.Ю. 20261124 конец
-        if ((Get-GitFolderPrint $compareHead $prefix) -eq (Get-GitFolderPrint $localShas $prefix)) { continue }
+        $hp = if ($compareHeadPrints.ContainsKey($prefix)) { [string]$compareHeadPrints[$prefix] } else { '' }
+        $lp = if ($localPrintsMap.ContainsKey($prefix)) { [string]$localPrintsMap[$prefix] } else { '' }
+        if ($hp -eq $lp) { continue }
         $ref = ''
         if ($manifestRefs.ContainsKey($name)) { $ref = [string]$manifestRefs[$name].ref }
         # <имя>~<ссылка> - не основной элемент с этим именем объекта: без ссылки из manifest.json загрузка писала бы в
@@ -6064,7 +6225,7 @@ function Invoke-GitImport {
     }
     $verdictFile = Join-Path $fresh[0].FullName 'verdict.json'
     if (-not (Test-Path -LiteralPath $verdictFile)) {
-        Save-GitLoadedObjects -Setup $Setup -State $State -RunDir $fresh[0].FullName -RunId $fresh[0].Name -Commit $head.Sha -HeadFiles $headFiles -ToLoad $toLoad.ToArray() -Verdict $null
+        Save-GitLoadedObjects -Setup $Setup -State $State -RunDir $fresh[0].FullName -RunId $fresh[0].Name -Commit $head.Sha -HeadFiles $headFiles -ToLoad $toLoad.ToArray() -Verdict $null -KitDir $kitDir
         Write-Line ("Прогон {0} без итога: состояние git не меняю, temp смотреть по прогону." -f $fresh[0].Name) 'Yellow'
         Save-GitImportResult -Setup $Setup -Ran $true -Run $fresh[0].Name -Code $runCode -Note 'прогон без итога' -Outcome 'noverdict' -Commit $head.Sha
         return $runCode
@@ -6084,12 +6245,12 @@ function Invoke-GitImport {
         Save-GitImportResult -Setup $Setup -Ran $true -Run $fresh[0].Name -Code $runCode -Note ('откат: ' + $decision) -Outcome 'rolledback' -Commit $head.Sha
     }
     elseif ($notLoaded.Count -gt 0) {
-        Save-GitLoadedObjects -Setup $Setup -State $State -RunDir $fresh[0].FullName -RunId $fresh[0].Name -Commit $head.Sha -HeadFiles $headFiles -ToLoad $toLoad.ToArray() -Verdict $result
+        Save-GitLoadedObjects -Setup $Setup -State $State -RunDir $fresh[0].FullName -RunId $fresh[0].Name -Commit $head.Sha -HeadFiles $headFiles -ToLoad $toLoad.ToArray() -Verdict $result -KitDir $kitDir
         Write-Line ("Загрузилось не всё ({0}): {1} не соответствует {2}, состояние git не меняю." -f ($notLoaded -join ', '), $script:TempBase, $Setup.Branch) 'Yellow'
         Save-GitImportResult -Setup $Setup -Ran $true -Run $fresh[0].Name -Code $runCode -Note ('загрузилось не всё: ' + ($notLoaded -join ', ')) -Outcome 'partial' -Commit $head.Sha
     }
     else {
-        Save-GitLoadedObjects -Setup $Setup -State $State -RunDir $fresh[0].FullName -RunId $fresh[0].Name -Commit $head.Sha -HeadFiles $headFiles -ToLoad $toLoad.ToArray() -Verdict $result
+        Save-GitLoadedObjects -Setup $Setup -State $State -RunDir $fresh[0].FullName -RunId $fresh[0].Name -Commit $head.Sha -HeadFiles $headFiles -ToLoad $toLoad.ToArray() -Verdict $result -KitDir $kitDir
         Set-GitLoaded -Setup $Setup -State $State -Commit $head.Sha -Run $fresh[0].Name
         Write-Line ("{0} теперь на {1}, коммит {2} (прогон {3}, вердикт {4})." -f $script:TempBase, $Setup.Branch, (Get-GitShort $head.Sha), $fresh[0].Name, $result.verdict) 'Green'
         Save-GitImportResult -Setup $Setup -Ran $true -Run $fresh[0].Name -Code $runCode -Note ('загрузка из git, коммит ' + (Get-GitShort $head.Sha)) -Outcome 'loaded' -Commit $head.Sha
@@ -6460,7 +6621,7 @@ function Invoke-GitTypical {
 function Save-GitLoadedObjects {
     # Сохраняет пообъектно, что сам гейт уже успел загрузить в temp в этом прогоне (если отката не было).
     # Для обработок пишем SHA-256 бинарного файла и отпечаток исходников в Git, для расширений - загруженный коммит.
-    param($Setup, $State, [string]$RunDir, [string]$RunId, [string]$Commit, [hashtable]$HeadFiles, $ToLoad, $Verdict = $null, [switch]$SkipExtensions)
+    param($Setup, $State, [string]$RunDir, [string]$RunId, [string]$Commit, [hashtable]$HeadFiles, $ToLoad, $Verdict = $null, [switch]$SkipExtensions, [string]$KitDir = '')
     if (-not $Commit) { return }
     $rollbackLogs = @(Get-ChildItem -LiteralPath $RunDir -Filter 'rollback_*.log' -File -ErrorAction SilentlyContinue)
     if ($rollbackLogs.Count -gt 0) { return }
@@ -6555,6 +6716,7 @@ function Save-GitLoadedObjects {
         }
     }
     $gitCards = $null
+    $procCacheUpdates = @{}
     foreach ($proc in $processings) {
         if (-not [bool](Get-UiField $proc 'loaded' $false)) { continue }
         $sha = ([string](Get-UiField $proc 'loadedSha256' '')).ToLowerInvariant()
@@ -6591,6 +6753,42 @@ function Save-GitLoadedObjects {
         }
         $State['loadedProcessings'][$folder] = $record
         $changed = $true
+        # Прогреваем work\processings и processings.cache.json исходниками из комплекта для только что загруженной обработки:
+        # при следующем GitImport, если SHA-256 бинарника в temp не изменился, Конфигуратор не будет тратить ~1 мин на её повторную выгрузку.
+        if ($KitDir -and $sourcePrint) {
+            $srcDir = Join-Path $KitDir $folder
+            if (-not (Test-Path -LiteralPath $srcDir -PathType Container)) { $srcDir = Join-Path $KitDir ('epf_' + $folder) }
+            if (Test-Path -LiteralPath $srcDir -PathType Container) {
+                $objName = [string](Get-UiField $proc 'objectName' '')
+                if (-not $objName) { $objName = ($folder -split '~', 2)[0] }
+                if (Test-Path -LiteralPath (Join-Path $srcDir ($objName + '.xml')) -PathType Leaf) {
+                    $procCacheUpdates[$folder] = @{ SourceDir = $srcDir; Sha = $sha }
+                }
+            }
+        }
+    }
+    if ($procCacheUpdates.Count -gt 0 -and $Setup.Work) {
+        try {
+            $procWorkRoot = Join-Path $Setup.Work 'processings'
+            $cachePath = Join-Path $Setup.Work 'processings.cache.json'
+            New-Item -ItemType Directory -Path $procWorkRoot -Force | Out-Null
+            $procCache = [ordered]@{}
+            if (Test-Path -LiteralPath $cachePath -PathType Leaf) {
+                $existing = [System.IO.File]::ReadAllText($cachePath, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF) | ConvertFrom-Json
+                foreach ($p in $existing.PSObject.Properties) { $procCache[$p.Name] = [string]$p.Value }
+            }
+            foreach ($folder in $procCacheUpdates.Keys) {
+                $upd = $procCacheUpdates[$folder]
+                $dstDir = Join-Path $procWorkRoot $folder
+                if (Test-Path -LiteralPath $dstDir) { Remove-Item -LiteralPath $dstDir -Recurse -Force }
+                Copy-Item -LiteralPath $upd.SourceDir -Destination $dstDir -Recurse -Force
+                $dashHash = (($upd.Sha.ToUpperInvariant() -replace '(.{2})(?=.)', '$1-'))
+                $procCache[$folder] = '{0}|{1}' -f $dashHash, $script:V8
+            }
+            [System.IO.File]::WriteAllText($cachePath, (ConvertTo-Json -InputObject $procCache), $Utf8Bom)
+            Write-RunLog ("git: кэш выгрузки обработок обновлён после загрузки ({0} шт.)" -f $procCacheUpdates.Count)
+        }
+        catch { Write-RunLog ("git: не обновил кэш выгрузки обработок: {0}" -f $_.Exception.Message) }
     }
     if ($changed) { Save-GitState $Setup $State }
 }
