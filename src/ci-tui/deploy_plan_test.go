@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -213,6 +214,13 @@ func TestDeployUnexpectedExitFreezesLastSnapshot(t *testing.T) {
 
 const timedDeploy = `{"kind":"deployPlan","phase":"execution","nodes":[{"id":"db","title":"Обновить конфигурацию БД","status":"active","elapsedSeconds":0}],"done":29,"total":51,"elapsedSeconds":1895,"workSeconds":1792,"downtimeSeconds":895,"downtimeActive":true,"downtimeOperatorWaitSeconds":60,"downtimeSessionWaitSeconds":5,"etaSeconds":815,"etaUnknown":4,"confidence":"unknown","waitKind":"","operatorWaitSeconds":91,"sessionWaitSeconds":11}`
 
+func deployColorProfile(t *testing.T, profile termenv.Profile) {
+	t.Helper()
+	previous := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(profile)
+	t.Cleanup(func() { lipgloss.SetColorProfile(previous) })
+}
+
 func deployTimeTracks(panel string) []string {
 	var tracks []string
 	for _, line := range strings.Split(ansi.Strip(panel), "\n") {
@@ -221,7 +229,7 @@ func deployTimeTracks(panel string) []string {
 			continue
 		}
 		for _, cells := range fields {
-			if lipgloss.Width(cells) >= 2 && strings.Trim(cells, "█▓░■·□") == "" {
+			if lipgloss.Width(cells) >= 2 && strings.Trim(cells, "█▓░▒") == "" {
 				tracks = append(tracks, cells)
 			}
 		}
@@ -229,11 +237,42 @@ func deployTimeTracks(panel string) []string {
 	return tracks
 }
 
+// Процент расположен после трека, в том числе при нулевом заполнении.
+// В компактном режиме перед треком может стоять время с начала выкладки.
+func checkDeployProgressTrack(t *testing.T, panel, percent string, width, filled int) string {
+	t.Helper()
+	var result string
+	count := 0
+	for _, line := range strings.Split(panel, "\n") {
+		plain := strings.TrimRight(ansi.Strip(line), " ")
+		before, ok := strings.CutSuffix(plain, " "+percent)
+		if !ok {
+			continue
+		}
+		count++
+		cells := []rune(before)
+		if len(cells) < width || (len(cells) > width && !strings.HasPrefix(before, "Прошло ")) {
+			t.Fatalf("вместо трека шириной %d: %q", width, plain)
+		}
+		track := string(cells[len(cells)-width:])
+		painted := strings.TrimRight(track, " ")
+		if lipgloss.Width(painted) != filled || strings.Contains(painted, " ") || strings.Trim(painted, "█▓░▒") != "" {
+			t.Errorf("ожидались %d заполненных и %d пустых ячеек: %q", filled, width-filled, plain)
+		}
+		result = line
+	}
+	if count != 1 {
+		t.Fatalf("ожидалась ровно одна строка со шкалой и %s (найдено %d):\n%s", percent, count, panel)
+	}
+	return result
+}
+
 func TestDeployTimeBarFromOperatorScreen(t *testing.T) {
+	deployColorProfile(t, termenv.Ascii)
 	m := deployEvent(t, testModel(120, 35), timedDeploy)
 	panel := m.viewPipe(32, 30)
-	checkDeployTimes(t, panel, "План выкладки · этапы 29/51", "Прошло 31 мин 35 с", "При открытом входе", "█ Работа гейта 16 мин 3 с", "▓ Ждали ответа 31 с", "░ Ждали выхода из 1С 6 с", "■ Простой базы 14 мин 55 с", "Вход в базу временно закрыт", "По части этапов ещё ~13 мин 35 с", "Этапов без оценки: 4", "Обновить конфигурацию БД")
-	checkDeployTextAbsent(t, panel, "56%", "готово 29", "пройдено 29", "впереди 21", "● текущий", "√ готово", "Гейт ждёт", "Точность")
+	checkDeployTimes(t, panel, "План выкладки · этапы 29/51", "Прошло 31 мин 35 с", "При открытом входе", "█ Работа гейта 16 мин 3 с", "▓ Ждали ответа 31 с", "░ Ждали выхода из 1С 6 с", "▒ Простой базы 14 мин 55 с", "Вход в базу временно закрыт", "По части этапов ещё ~13 мин 35 с", "Этапов без оценки: 4", "Обновить конфигурацию БД")
+	checkDeployTextAbsent(t, panel, "готово 29", "пройдено 29", "впереди 21", "● текущий", "√ готово", "Гейт ждёт", "Точность")
 	if lipgloss.Width(panel) > 32 {
 		t.Errorf("панель шире 32 символов:\n%s", panel)
 	}
@@ -243,16 +282,11 @@ func TestDeployTimeBarFromOperatorScreen(t *testing.T) {
 		t.Fatalf("ожидалась одна шкала для всего времени, получено %d:\n%s", len(tracks), panel)
 	}
 	bar := tracks[0]
-	for _, mark := range []string{"█", "▓", "░", "■"} {
-		checkDeployText(t, bar, mark)
-	}
-	// Внутри 895 с закрытого входа гейт 60 с ждал ответа и 5 с — сеансов.
-	// Оставшиеся 830 с входят в общие 1792 с работы. На шкале им отведён лишь жёлтый сектор.
-	for mark, seconds := range map[string]int{"█": 963, "▓": 31, "░": 6, "■": 895} {
-		want := float64(lipgloss.Width(bar)*seconds) / 1895
-		if got := float64(strings.Count(bar, mark)); got < want-2 || got > want+2 {
-			t.Errorf("доля %s за %d с не совпала со шкалой %q", mark, seconds, bar)
-		}
+	checkDeployProgressTrack(t, panel, "56%", 28, 16)
+	// Простой занимает round(16 × 895 / 1895) = 8 ячеек.
+	// При открытом входе оставляем видимыми оба коротких ожидания: по одной ячейке.
+	if bar != "██████▓░▒▒▒▒▒▒▒▒" {
+		t.Errorf("ожидались 6 ячеек работы, 1 ответа, 1 сеансов и 8 простоя: %q", bar)
 	}
 
 	m = ask(m, uiEvent{Kind: "many", Header: "Выберите расширения", Items: []string{"Первое"}})
@@ -275,32 +309,35 @@ func TestDeployTimeBarFromOperatorScreen(t *testing.T) {
 }
 
 func TestDeployShortLockRemainsVisible(t *testing.T) {
-	m := deployEvent(t, testModel(120, 35), `{"kind":"deployPlan","phase":"execution","elapsedSeconds":1895,"workSeconds":1895,"operatorWaitSeconds":0,"sessionWaitSeconds":0,"downtimeOperatorWaitSeconds":0,"downtimeSessionWaitSeconds":0}`)
+	deployColorProfile(t, termenv.Ascii)
+	m := deployEvent(t, testModel(120, 35), `{"kind":"deployPlan","phase":"execution","done":1,"total":1,"elapsedSeconds":1895,"workSeconds":1895,"operatorWaitSeconds":0,"sessionWaitSeconds":0,"downtimeOperatorWaitSeconds":0,"downtimeSessionWaitSeconds":0}`)
 	for _, seconds := range []float64{1, 1894} {
 		m.deploy.DowntimeSeconds = seconds
 		tracks := deployTimeTracks(m.viewPipe(32, 30))
-		if len(tracks) != 1 || !strings.Contains(tracks[0], "■") || !strings.Contains(tracks[0], "█") {
+		if len(tracks) != 1 || !strings.Contains(tracks[0], "▒") || !strings.Contains(tracks[0], "█") {
 			t.Errorf("при простое %.0f с ожидалась одна шкала с обеими частями: %q", seconds, tracks)
 		}
 	}
 }
 
 func TestDeployTimeBarWithoutIntersection(t *testing.T) {
+	deployColorProfile(t, termenv.Ascii)
 	missing := strings.Replace(timedDeploy, `"downtimeOperatorWaitSeconds":60,"downtimeSessionWaitSeconds":5,`, "", 1)
 	m := deployEvent(t, testModel(120, 35), missing)
 	panel := m.viewPipe(32, 30)
-	checkDeployTimes(t, panel, "□ Вход открыт 16 мин 40 с", "■ Простой базы 14 мин 55 с", "За всю выкладку", "Работа гейта 29 мин 52 с", "Ждали ответа 1 мин 31 с", "Ждали выхода из 1С 11 с")
+	checkDeployTimes(t, panel, "█ Вход открыт 16 мин 40 с", "▒ Простой базы 14 мин 55 с", "За всю выкладку", "Работа гейта 29 мин 52 с", "Ждали ответа 1 мин 31 с", "Ждали выхода из 1С 11 с")
 	tracks := deployTimeTracks(panel)
 	if len(tracks) != 1 {
 		t.Fatalf("для старого снимка ожидалась одна шкала открытого и закрытого входа: %q", tracks)
 	}
-	checkDeployText(t, tracks[0], "□", "■")
-	checkDeployTextAbsent(t, tracks[0], "█", "▓", "░")
+	checkDeployText(t, tracks[0], "█", "▒")
+	checkDeployTextAbsent(t, tracks[0], "▓", "░")
 	checkDeployTextAbsent(t, panel, "При открытом входе")
 }
 
 func TestDeploySessionWaitEntirelyDuringDowntime(t *testing.T) {
-	m := deployEvent(t, testModel(120, 35), `{"kind":"deployPlan","phase":"execution","elapsedSeconds":400,"workSeconds":240,"operatorWaitSeconds":100,"sessionWaitSeconds":60,"downtimeSeconds":200,"downtimeOperatorWaitSeconds":40,"downtimeSessionWaitSeconds":60}`)
+	deployColorProfile(t, termenv.Ascii)
+	m := deployEvent(t, testModel(120, 35), `{"kind":"deployPlan","phase":"execution","done":1,"total":1,"elapsedSeconds":400,"workSeconds":240,"operatorWaitSeconds":100,"sessionWaitSeconds":60,"downtimeSeconds":200,"downtimeOperatorWaitSeconds":40,"downtimeSessionWaitSeconds":60}`)
 	panel := m.viewPipe(40, 30)
 	checkDeployTimes(t, panel, "Работа гейта 2 мин 20 с", "Ждали ответа 1 мин", "Простой базы 3 мин 20 с")
 	tracks := deployTimeTracks(panel)
@@ -308,12 +345,13 @@ func TestDeploySessionWaitEntirelyDuringDowntime(t *testing.T) {
 		t.Fatalf("ожидалась одна шкала за 400 с: %q", tracks)
 	}
 	checkDeployTextAbsent(t, tracks[0], "░")
-	checkDeployText(t, tracks[0], "█", "▓", "■")
+	checkDeployText(t, tracks[0], "█", "▓", "▒")
 }
 
 // Гейт передаёт целые секунды каждого таймера. На границе полусекунды
 // проверяем подписи по одним часам, не привязывая тест к скорости отрисовки.
 func TestDeployTimeBarRoundsWaitOnlyRun(t *testing.T) {
+	deployColorProfile(t, termenv.Ascii)
 	m := deployEvent(t, testModel(120, 35), `{"kind":"deployPlan","phase":"execution","waitKind":"sessions","elapsedSeconds":7,"workSeconds":0,"operatorWaitSeconds":2,"sessionWaitSeconds":4,"downtimeSeconds":3,"downtimeActive":true,"downtimeOperatorWaitSeconds":1,"downtimeSessionWaitSeconds":2}`)
 	for _, tc := range []struct {
 		age            float64
@@ -332,22 +370,56 @@ func TestDeployTimeBarRoundsWaitOnlyRun(t *testing.T) {
 }
 
 func TestDeployTimeBarANSI256(t *testing.T) {
-	previous := lipgloss.ColorProfile()
-	lipgloss.SetColorProfile(termenv.ANSI256)
-	t.Cleanup(func() { lipgloss.SetColorProfile(previous) })
+	deployColorProfile(t, termenv.ANSI256)
 	m := deployEvent(t, testModel(120, 35), timedDeploy)
 	panel := m.viewPipe(32, 30)
-	for _, marker := range []string{"38;5;42m█", "38;5;141m▓", "38;5;117m░"} {
-		if strings.Count(panel, marker) < 2 {
-			t.Errorf("ожидался один цвет символа %q в полосе и в её легенде:\n%q", marker, panel)
+	lines := strings.Split(panel, "\n")
+	track := checkDeployProgressTrack(t, panel, "56%", 28, 16)
+	if ansi.Strip(track) != strings.Repeat("█", 16)+strings.Repeat(" ", 12)+" 56%" {
+		t.Fatalf("ожидались 16 сплошных цветных блоков и пустая часть до процента:\n%q", track)
+	}
+	afterPaint := track[strings.LastIndex(track, "█")+len("█"):]
+	if !strings.HasPrefix(afterPaint, "\x1b[0m"+strings.Repeat(" ", 12)) {
+		t.Fatalf("цвет секторов должен сбрасываться перед пустой частью: %q", afterPaint)
+	}
+
+	// Одинаковые цвета фона и символа закрашивают ячейку целиком,
+	// включая края, которые шрифт терминала может оставлять вокруг самого символа.
+	coloredBlocks := regexp.MustCompile(`(?:\x1b\[[0-9;]*m)+(█+)`)
+	checkCells := func(text string, colors ...string) {
+		t.Helper()
+		runs := coloredBlocks.FindAllStringSubmatch(text, -1)
+		if len(runs) != len(colors) {
+			t.Fatalf("получено %d цветных секторов, ожидалось %d:\n%q", len(runs), len(colors), text)
+		}
+		for i, run := range runs {
+			style := strings.TrimSuffix(run[0], run[1])
+			if !strings.Contains(style, "38;5;"+colors[i]) || !strings.Contains(style, "48;5;"+colors[i]) {
+				t.Errorf("у сектора %d фон и символ должны иметь цвет %s: %q", i, colors[i], run[0])
+			}
 		}
 	}
-	if !strings.Contains(panel, "38;5;214m■") {
-		t.Errorf("время закрытого входа должно быть выделено жёлтым:\n%q", panel)
+	checkCells(track, "42", "141", "117", "214")
+
+	for _, item := range []struct{ label, color string }{
+		{"Работа гейта", "42"}, {"Ждали ответа", "141"}, {"Ждали выхода из 1С", "117"}, {"Простой базы", "214"},
+	} {
+		found := false
+		for _, line := range lines {
+			if strings.Contains(ansi.Strip(line), "█ "+item.label) {
+				checkCells(line, item.color)
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("у подписи %q нет полноразмерного цветного образца", item.label)
+		}
 	}
 }
 
 func TestDeployTimeBarMissingOrZeroTimes(t *testing.T) {
+	deployColorProfile(t, termenv.Ascii)
 	for _, snapshot := range []string{
 		`{"kind":"deployPlan","phase":"execution","elapsedSeconds":120}`,
 		`{"kind":"deployPlan","phase":"execution","elapsedSeconds":120,"operatorWaitSeconds":30}`,
@@ -355,7 +427,7 @@ func TestDeployTimeBarMissingOrZeroTimes(t *testing.T) {
 		m := deployEvent(t, testModel(120, 35), snapshot)
 		panel := m.viewPipe(32, 25)
 		checkDeployTimes(t, panel, "Прошло 2 мин")
-		checkDeployTextAbsent(t, panel, "Работа гейта", "Ждали выхода из 1С", "Простой базы", "■")
+		checkDeployTextAbsent(t, panel, "Работа гейта", "Ждали выхода из 1С", "Простой базы", "▒")
 	}
 	m := deployEvent(t, testModel(120, 35), `{"kind":"deployPlan","phase":"execution","elapsedSeconds":120,"workSeconds":120,"operatorWaitSeconds":0,"sessionWaitSeconds":0,"downtimeSeconds":0,"downtimeActive":false}`)
 	panel := m.viewPipe(32, 25)
@@ -363,7 +435,42 @@ func TestDeployTimeBarMissingOrZeroTimes(t *testing.T) {
 	checkDeployTextAbsent(t, panel, "Ждали ответа", "Ждали выхода из 1С", "▓", "░", "Простой базы")
 }
 
+func TestDeployTimeBarProgressLimits(t *testing.T) {
+	deployColorProfile(t, termenv.Ascii)
+	for _, tc := range []struct {
+		done, total int
+		label       string
+		width, fill int
+	}{{0, 51, "0%", 29, 0}, {51, 51, "100%", 27, 27}} {
+		m := deployEvent(t, testModel(120, 35), timedDeploy)
+		m.deploy.done, m.deploy.total = tc.done, tc.total
+		panel := m.viewPipe(32, 30)
+		checkDeployProgressTrack(t, panel, tc.label, tc.width, tc.fill)
+	}
+	m := deployEvent(t, testModel(120, 35), timedDeploy)
+	m.deploy.done, m.deploy.total = 0, 0
+	panel := m.viewPipe(32, 30)
+	checkDeployTextAbsent(t, panel, "%")
+	if tracks := deployTimeTracks(panel); len(tracks) != 0 {
+		t.Fatalf("при неизвестном числе этапов показана шкала: %q", tracks)
+	}
+}
+
+func TestDeployTimeBarWithoutTimingsShowsNeutralProgress(t *testing.T) {
+	deployColorProfile(t, termenv.ANSI256)
+	m := deployEvent(t, testModel(120, 35), `{"kind":"deployPlan","phase":"execution","done":1,"total":2}`)
+	panel := m.viewPipe(32, 30)
+	line := checkDeployProgressTrack(t, panel, "50%", 28, 14)
+	checkDeployText(t, panel, "Без разбивки времени")
+	checkDeployTextAbsent(t, panel, "Работа гейта", "Ждали", "Простой базы")
+	paint, _, painted := strings.Cut(line, "█")
+	if !painted || !strings.Contains(paint, "38;5;248") || !strings.Contains(paint, "48;5;248") {
+		t.Fatalf("пройденные этапы без разбивки времени должны быть нейтрального цвета: %q", line)
+	}
+}
+
 func TestDeployTimeBarCompact(t *testing.T) {
+	deployColorProfile(t, termenv.Ascii)
 	m := deployEvent(t, testModel(120, 35), timedDeploy)
 	short := m.viewPipe(32, 8)
 	checkDeployTimes(t, short, "Вход в базу временно закрыт", "● Обновить конфигурацию БД")
@@ -372,7 +479,8 @@ func TestDeployTimeBarCompact(t *testing.T) {
 	}
 	m = deployEvent(t, testModel(80, 15), strings.Replace(timedDeploy, `"waitKind":""`, `"waitKind":"sessions"`, 1))
 	view := m.View()
-	checkDeployTimes(t, view, "Прошло 31:35", "█ Работа 16:03", "▓ Ответ 0:31", "░ Выход из 1С 0:06", "■ Простой базы 14:55", "Вход в базу временно закрыт", "Гейт ждёт завершения сеансов 1С", "● Обновить конфигурацию БД")
+	checkDeployTimes(t, view, "Прошло 31:35", "█ Работа 16:03", "▓ Ответ 0:31", "░ Выход из 1С 0:06", "▒ Простой базы 14:55", "Вход в базу временно закрыт", "Гейт ждёт завершения сеансов 1С", "● Обновить конфигурацию БД")
+	checkDeployProgressTrack(t, view, "56%", 48, 27)
 	tracks := deployTimeTracks(view)
 	if len(tracks) != 1 || lipgloss.Height(view) > 15 || lipgloss.Width(view) > 80 {
 		t.Errorf("в окне 80×15 ожидалась одна шкала и видимый текущий этап:\n%s", view)
@@ -402,6 +510,7 @@ func TestDeployTimeBarStopsWithRun(t *testing.T) {
 		}
 		panel := m.viewPipe(52, 30)
 		checkDeployTimes(t, panel, "Прошло "+elapsed, "Работа гейта 16 мин 3 с", "Ждали ответа 31 с", "Ждали выхода из 1С 6 с", "Простой базы 14 мин 55 с", "При последней проверке вход был закрыт")
+		checkDeployProgressTrack(t, panel, "56%", 48, 27)
 		if !finished {
 			checkDeployText(t, panel, "По последнему замеру")
 		}

@@ -3,10 +3,12 @@ package main
 import (
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/muesli/termenv"
 )
 
 var styleDeployAnswer = lipgloss.NewStyle().Foreground(lipgloss.Color("141")).Bold(true)
@@ -15,6 +17,15 @@ type deployTimePart struct {
 	mark, label, short string
 	style              lipgloss.Style
 	seconds            float64
+}
+
+// Цвет заполняет всю ячейку, включая межстрочный зазор. Без цвета сектора
+// различаются штриховкой. Для легенды используем ту же заливку на одну ячейку.
+func (part deployTimePart) swatch(cells int) string {
+	if lipgloss.ColorProfile() == termenv.Ascii {
+		return strings.Repeat(part.mark, cells)
+	}
+	return part.style.Background(part.style.GetForeground()).Render(strings.Repeat("█", cells))
 }
 
 // Отсутствующее измерение старого гейта отличается от измеренных нуля секунд.
@@ -71,7 +82,7 @@ func (p deployPlan) timeSectors(totals []deployTimePart, elapsed, downtime, live
 	if downtime <= 0 || downtime > elapsed {
 		return nil, false
 	}
-	closed := deployTimePart{"■", "Простой базы", "Простой базы", styleWarn, math.Round(downtime)}
+	closed := deployTimePart{"▒", "Простой базы", "Простой базы", styleWarn, math.Round(downtime)}
 	if complete && p.DowntimeOperatorWaitSeconds != nil && *p.DowntimeOperatorWaitSeconds >= 0 &&
 		p.DowntimeSessionWaitSeconds != nil && *p.DowntimeSessionWaitSeconds >= 0 {
 		closedAnswer, closedSessions := *p.DowntimeOperatorWaitSeconds, *p.DowntimeSessionWaitSeconds
@@ -97,11 +108,11 @@ func (p deployPlan) timeSectors(totals []deployTimePart, elapsed, downtime, live
 		}
 	}
 	// Старая версия знает длительность блокировки без разбивки по видам работы внутри неё.
-	open := deployTimePart{"□", "Вход открыт", "Вход открыт", styleText, openBudget}
+	open := deployTimePart{"█", "Вход открыт", "Вход открыт", styleText, openBudget}
 	return []deployTimePart{open, closed}, true
 }
 
-func deployActivityBar(parts []deployTimePart, width int) string {
+func deployActivityBar(parts []deployTimePart, width int, hasDowntime bool) string {
 	total, nonempty := 0.0, 0
 	for _, part := range parts {
 		if part.seconds > 0 {
@@ -111,6 +122,24 @@ func deployActivityBar(parts []deployTimePart, width int) string {
 	}
 	if width <= 0 || total == 0 {
 		return ""
+	}
+
+	// Доля закрытого входа должна сохраняться даже при округлении коротких ожиданий
+	// до целой ячейки. Поэтому сначала отводим место простою, затем делим остаток.
+	closedBar := ""
+	if hasDowntime {
+		closed := parts[len(parts)-1]
+		closedWidth := int(math.Round(float64(width) * closed.seconds / total))
+		if width >= 2 && closed.seconds > 0 && closed.seconds < total {
+			closedWidth = min(width-1, max(1, closedWidth))
+		}
+		closedBar = closed.swatch(closedWidth)
+		parts = parts[:len(parts)-1]
+		total -= closed.seconds
+		width -= closedWidth
+		if closed.seconds > 0 {
+			nonempty--
+		}
 	}
 
 	var bar strings.Builder
@@ -126,10 +155,10 @@ func deployActivityBar(parts []deployTimePart, width int) string {
 			// Оставляем хотя бы ячейку даже коротким зарегистрированным интервалам.
 			end = min(width-remaining, max(drawn+1, end))
 		}
-		bar.WriteString(part.style.Render(strings.Repeat(part.mark, end-drawn)))
+		bar.WriteString(part.swatch(end - drawn))
 		drawn = end
 	}
-	return bar.String()
+	return bar.String() + closedBar
 }
 
 func timeLegend(parts []deployTimePart, width int, compact, marks bool) []string {
@@ -143,8 +172,9 @@ func timeLegend(parts []deployTimePart, width int, compact, marks bool) []string
 		if compact {
 			label, value = part.short, formatDuration(part.seconds)
 		}
+		label, value = part.style.Render(label), part.style.Render(value)
 		if marks {
-			label = part.mark + " " + label
+			label = part.swatch(1) + " " + label
 		}
 		item := label + " " + value
 		if row != "" && (!compact || lipgloss.Width(row+"  "+item) > width) {
@@ -153,16 +183,14 @@ func timeLegend(parts []deployTimePart, width int, compact, marks bool) []string
 		}
 		if lipgloss.Width(item) > width {
 			for _, text := range []string{label, value} {
-				for _, line := range strings.Split(ansi.Wrap(text, width, ""), "\n") {
-					lines = append(lines, part.style.Render(line))
-				}
+				lines = append(lines, strings.Split(ansi.Wrap(text, width, ""), "\n")...)
 			}
 			continue
 		}
 		if row != "" {
 			row += "  "
 		}
-		row += part.style.Render(item)
+		row += item
 	}
 	if row != "" {
 		lines = append(lines, row)
@@ -198,22 +226,41 @@ func (p deployPlan) timeLines(width int, age float64, compact bool) []string {
 	header := "Прошло " + duration
 	lines := strings.Split(styleBold.Render(ansi.Wrap(header, width, "")), "\n")
 	if unobserved {
-		if len(parts) != 0 || totals[0].seconds >= 0 || totals[1].seconds >= 0 || totals[2].seconds >= 0 {
+		if p.total > 0 || len(parts) != 0 || totals[0].seconds >= 0 || totals[1].seconds >= 0 || totals[2].seconds >= 0 {
 			lines = append(lines, strings.Split(styleMuted.Render(ansi.Wrap("По последнему замеру", width, "")), "\n")...)
 		}
-	} else {
-		room := width - lipgloss.Width(header) - 2
-		inline := compact && room >= 8
-		barWidth := min(48, width)
+	}
+	if p.total > 0 {
+		done := min(max(0, p.done), p.total)
+		percent := strconv.Itoa(done*100/p.total) + "%"
+		room := width - len(percent) - 1
+		inlineRoom := room - lipgloss.Width(header) - 2
+		inline := compact && !unobserved && inlineRoom >= 8
 		if inline {
-			barWidth = min(48, room)
+			room = inlineRoom
 		}
-		if bar := deployActivityBar(parts, barWidth); bar != "" {
+		barWidth := min(48, room)
+		if barWidth > 0 {
+			filled := int(math.Round(float64(barWidth) * p.fraction()))
+			if done < p.total {
+				filled = min(filled, barWidth-1)
+			}
+			bar := deployActivityBar(parts, filled, downtime > 0)
+			neutral := filled > 0 && bar == ""
+			if neutral {
+				bar = (deployTimePart{mark: "█", style: styleMuted}).swatch(filled)
+			}
+			bar += strings.Repeat(" ", barWidth-filled) + " " + percent
 			if inline {
 				lines[0] += "  " + bar
 			} else {
 				lines = append(lines, bar)
 			}
+			if neutral {
+				lines = append(lines, strings.Split(styleMuted.Render(ansi.Wrap("Без разбивки времени", width, "")), "\n")...)
+			}
+		} else {
+			lines = append(lines, strings.Split(ansi.Wrap(percent, width, ""), "\n")...)
 		}
 	}
 	if !compact && !accessOnly && len(parts) > len(totals) {
