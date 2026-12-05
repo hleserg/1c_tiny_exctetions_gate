@@ -7794,6 +7794,7 @@ $tests = @($tests) + @(. (Join-Path $here 'action-file-preflight.tests.ps1'))
 $tests = @($tests) + @(. (Join-Path $here 'action-target-contract.tests.ps1'))
 $tests = @($tests) + @(. (Join-Path $here 'action-archive.tests.ps1'))
 $tests = @($tests) + @(. (Join-Path $here 'deploy-optional-file.tests.ps1'))
+$tests = @($tests) + @(. (Join-Path $here 'deploy-new-processing-setup.tests.ps1'))
 # Приёмка поставок подрядчика (раздел 5.26).
 $tests = @($tests) + @(. (Join-Path $here 'delivery.tests.ps1'))
 $tests = @($tests) + @(. (Join-Path $here 'operation-report.tests.ps1'))

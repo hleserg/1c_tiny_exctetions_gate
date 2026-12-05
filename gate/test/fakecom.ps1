@@ -349,8 +349,48 @@ function New-FakeComConnection {
     $metadata | Add-Member -NotePropertyName Catalogs -NotePropertyValue $catalogs
     # ** Хлебников С.Ю. 20261124 конец
     $connection | Add-Member -NotePropertyName Metadata -NotePropertyValue $metadata
+    $fakeJobMap = @{}
+    if ($null -ne $baseState) {
+        $allProcForJobs = Get-FakeComList $baseState 'processings'
+        for ($pi = 0; $pi -lt @($allProcForJobs).Count; $pi++) {
+            $prItem = @($allProcForJobs)[$pi]
+            if (-not $prItem.PSObject.Properties['schedules']) { continue }
+            $si = 0
+            foreach ($sch in @($prItem.schedules)) {
+                $si++
+                $jid = ('99000000-0000-0000-{0:d4}-{1:d12}' -f ($pi + 1), $si)
+                if ($sch.PSObject.Properties['guid'] -and $sch.guid) { $jid = [string]$sch.guid }
+                $schedObj = [pscustomobject]@{
+                    Data = [string]($(if ($sch.PSObject.Properties['scheduleData']) { $sch.scheduleData } else { '' }))
+                    Text = [string]($(if ($sch.PSObject.Properties['scheduleText']) { $sch.scheduleText } else { '' }))
+                }
+                $fakeJobMap[$jid.ToLowerInvariant()] = [pscustomobject]@{
+                    Enabled = [bool]($(if ($sch.PSObject.Properties['enabled']) { $sch.enabled } else { $false }))
+                    Schedule = $schedObj
+                }
+            }
+        }
+    }
+    $rjMgr = [pscustomobject]@{ Jobs = $fakeJobMap }
+    $rjMgr | Add-Member -MemberType ScriptMethod -Name FindByUUID -Value {
+        param($Uuid)
+        $k = if ($Uuid -and $Uuid.PSObject.Properties['Id']) { [string]$Uuid.Id } else { [string]$Uuid }
+        $k = $k.ToLowerInvariant()
+        if ($this.Jobs.ContainsKey($k)) { return $this.Jobs[$k] }
+        return $null
+    }
+    $connection | Add-Member -NotePropertyName ScheduledJobs -NotePropertyValue $rjMgr
+    $connection | Add-Member -MemberType ScriptMethod -Name ValueToStringInternal -Value {
+        param($Value)
+        if ($null -ne $Value -and $Value.PSObject.Properties['Data']) { return [string]$Value.Data }
+        return [string]$Value
+    }
     $connection | Add-Member -MemberType ScriptMethod -Name Base64String -Value { param($Value) return [string]$Value }
-    $connection | Add-Member -MemberType ScriptMethod -Name String -Value { param($Value) return [string]$Value }
+    $connection | Add-Member -MemberType ScriptMethod -Name String -Value {
+        param($Value)
+        if ($null -ne $Value -and $Value.PSObject.Properties['Text']) { return [string]$Value.Text }
+        return [string]$Value
+    }
     $connection | Add-Member ScriptMethod UnloadEventLog {
         param($Table, $Filter, $Columns, $File, $Limit)
         $state = Read-FakeComState $this.StateFile
@@ -525,7 +565,41 @@ function New-FakeComConnection {
                 $row = @($all)[$index]
                 $ref = ('00000000-0000-0000-0000-{0:d12}' -f ($index + 1))
                 if ($null -ne $row.PSObject.Properties['ref'] -and $row.ref) { $ref = [string]$row.ref }
-                $numbered.Add([pscustomobject]@{ Row = $row; Ref = $ref })
+                $numbered.Add([pscustomobject]@{ Row = $row; Ref = $ref; ProcIdx = $index })
+            }
+            if ([string]$this.Text -match 'ДополнительныеОтчетыИОбработки\.Команды') {
+                $cmdRows = New-Object System.Collections.Generic.List[object]
+                foreach ($entry in $numbered) {
+                    if (-not $entry.Row.PSObject.Properties['schedules']) { continue }
+                    $si = 0
+                    foreach ($sch in @($entry.Row.schedules)) {
+                        $si++
+                        $jid = ('99000000-0000-0000-{0:d4}-{1:d12}' -f ($entry.ProcIdx + 1), $si)
+                        if ($sch.PSObject.Properties['guid'] -and $sch.guid) { $jid = [string]$sch.guid }
+                        $cmdRows.Add([pscustomobject]@{
+                            Ref = $entry.Ref
+                            CmdId = [string]$sch.commandId
+                            Pres = [string]($(if ($sch.PSObject.Properties['presentation']) { $sch.presentation } else { $sch.commandId }))
+                            JobGuid = $jid
+                        })
+                    }
+                }
+                $cmdResult = [pscustomobject]@{ Rows = $cmdRows.ToArray() }
+                $cmdResult | Add-Member -MemberType ScriptMethod -Name Select -Value {
+                    $cmdSel = [pscustomobject]@{ Rows = $this.Rows; Index = -1 }
+                    $cmdSel | Add-Member -MemberType ScriptMethod -Name Next -Value { $this.Index++; return ($this.Index -lt @($this.Rows).Count) }
+                    $cmdSel | Add-Member -MemberType ScriptMethod -Name Get -Value {
+                        param([int]$Index)
+                        $r = @($this.Rows)[$this.Index]
+                        if ($Index -eq 0) { $ro = [pscustomobject]@{ Id = $r.Ref }; $ro | Add-Member -MemberType ScriptMethod -Name UUID -Value { return $this.Id }; return $ro }
+                        if ($Index -eq 1) { return $r.CmdId }
+                        if ($Index -eq 2) { return $r.Pres }
+                        if ($Index -eq 3) { return ([pscustomobject]@{ Id = $r.JobGuid }) }
+                        return $null
+                    }
+                    return $cmdSel
+                }
+                return $cmdResult
             }
             if ([string]$this.Text -match '\.Назначение|РегистрСведений\.ВерсииОбъектов') {
                 $targetRows = New-Object System.Collections.Generic.List[object]
