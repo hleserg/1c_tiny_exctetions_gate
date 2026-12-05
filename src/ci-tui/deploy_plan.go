@@ -19,18 +19,13 @@ type deployNode struct {
 }
 
 type deployPlanFields struct {
-	Phase               string       `json:"phase"`
-	Nodes               []deployNode `json:"nodes"`
-	ElapsedSeconds      float64      `json:"elapsedSeconds"`
-	WorkSeconds         *float64     `json:"workSeconds"`
-	DowntimeSeconds     float64      `json:"downtimeSeconds"`
-	DowntimeActive      bool         `json:"downtimeActive"`
-	ETASeconds          float64      `json:"etaSeconds"`
-	ETAUnknown          int          `json:"etaUnknown"`
-	Confidence          string       `json:"confidence"`
-	WaitKind            string       `json:"waitKind"`
-	OperatorWaitSeconds float64      `json:"operatorWaitSeconds"`
-	SessionWaitSeconds  float64      `json:"sessionWaitSeconds"`
+	Phase          string       `json:"phase"`
+	Nodes          []deployNode `json:"nodes"`
+	ElapsedSeconds float64      `json:"elapsedSeconds"`
+	DowntimeActive bool         `json:"downtimeActive"`
+	ETASeconds     float64      `json:"etaSeconds"`
+	ETAUnknown     int          `json:"etaUnknown"`
+	WaitKind       string       `json:"waitKind"`
 }
 
 type deployPlan struct {
@@ -130,22 +125,32 @@ func (p deployPlan) heading() string {
 		title = "Итог выкладки не получен"
 	}
 	if p.total > 0 {
-		title += fmt.Sprintf(" · %d/%d", p.done, p.total)
+		title += fmt.Sprintf(" · этапы %d/%d", p.done, p.total)
 	}
 	return title
 }
 
 func (p deployPlan) waitLabel() string {
-	if !p.interrupted.IsZero() {
+	if !p.interrupted.IsZero() || p.Phase == "finished" {
 		return ""
 	}
 	switch p.WaitKind {
 	case "operator":
-		return "Ожидание ответа оператора"
+		return "Гейт ждёт вашего ответа"
 	case "sessions":
-		return "Ожидание сеансов"
+		return "Гейт ждёт завершения сеансов 1С"
 	}
 	return ""
+}
+
+func (p deployPlan) entryStatus() string {
+	if !p.DowntimeActive {
+		return ""
+	}
+	if !p.interrupted.IsZero() || p.Phase == "finished" {
+		return "При последней проверке вход был закрыт"
+	}
+	return "Вход в базу временно закрыт"
 }
 
 func (m *model) setDeployDialog() {
@@ -162,14 +167,14 @@ func (m *model) setDeployDialog() {
 	if p.Phase == "discovery" {
 		parts = append(parts, "Состав уточняется")
 	}
-	estimate, _ := p.estimate(0)
-	parts = append(parts, strings.ReplaceAll(estimate, "\n", " · "))
+	if label := p.entryStatus(); label != "" {
+		parts = append(parts, label)
+	}
 	if label := p.waitLabel(); label != "" {
-		seconds := p.OperatorWaitSeconds
-		if p.WaitKind == "sessions" {
-			seconds = p.SessionWaitSeconds
-		}
-		parts = append(parts, label+" "+formatDuration(seconds))
+		parts = append(parts, label)
+	}
+	if estimate := p.estimate(0); estimate != "" {
+		parts = append(parts, strings.ReplaceAll(estimate, "\n", " · "))
 	}
 	d.planNote = strings.Join(parts, " · ")
 }
@@ -183,7 +188,7 @@ func (p deployPlan) fraction() float64 {
 
 // Во время ожидания или работы без оценки остаток по известным этапам сохраняется.
 // Между снимками вычитаем только ещё не израсходованное время активных оценённых этапов.
-func (p deployPlan) estimate(age float64) (string, bool) {
+func (p deployPlan) estimate(age float64) string {
 	left := p.ETASeconds
 	if p.WaitKind != "" {
 		age = 0
@@ -204,24 +209,34 @@ func (p deployPlan) estimate(age float64) (string, bool) {
 		}
 	}
 	unknown := max(p.ETAUnknown, expired) + newlyExpired
-	changed := unknown > p.ETAUnknown
 	var text string
 	switch {
 	case left > 0 && (unknown > 0 || p.Phase == "discovery"):
-		text = "По известным этапам ~" + formatDuration(math.Ceil(left))
+		text = "По части этапов ещё ~" + deployDuration(math.Ceil(left))
 	case left > 0:
-		text = "Осталось около " + formatDuration(math.Ceil(left))
+		text = "Осталось около " + deployDuration(math.Ceil(left))
 	case unknown > 0:
-		return fmt.Sprintf("Этапов без оценки %d", unknown), changed
-	case p.Phase == "execution" && p.total > 0:
-		text = "Остаток работы по плану 0:00"
-	default:
-		text = "Пока без оценки"
+		return fmt.Sprintf("Этапов без оценки: %d", unknown)
 	}
 	if unknown > 0 {
-		return fmt.Sprintf("%s\nЭтапов без оценки %d", text, unknown), changed
+		return fmt.Sprintf("%s\nЭтапов без оценки: %d", text, unknown)
 	}
-	return text, changed
+	return text
+}
+
+func deployDuration(seconds float64) string {
+	total := max(0, int(math.Round(seconds)))
+	var parts []string
+	if hours := total / 3600; hours > 0 {
+		parts = append(parts, fmt.Sprintf("%d ч", hours))
+	}
+	if minutes := total / 60 % 60; minutes > 0 {
+		parts = append(parts, fmt.Sprintf("%d мин", minutes))
+	}
+	if rest := total % 60; rest > 0 || total == 0 {
+		parts = append(parts, fmt.Sprintf("%d с", rest))
+	}
+	return strings.Join(parts, " ")
 }
 
 func (m model) viewDeployPlan(width, height int) string {
@@ -242,60 +257,19 @@ func (m model) viewDeployPlan(width, height int) string {
 	} else if m.width >= minWidthForSteps && p.total > 0 {
 		lines = append(lines, m.overall.ViewAs(p.fraction())+fmt.Sprintf(" %d%%", int(100*p.fraction())))
 	}
-	elapsed := "Прошло " + formatDuration(p.ElapsedSeconds+age)
-	if p.WorkSeconds != nil {
-		work := *p.WorkSeconds
-		if p.WaitKind == "" {
-			work += age
-		}
-		elapsed += " · работа " + formatDuration(work)
+	add(styleDim, "Прошло с начала "+deployDuration(p.ElapsedSeconds+age))
+	if label := p.entryStatus(); label != "" {
+		add(styleWarn, label)
 	}
-	if p.DowntimeSeconds > 0 || p.DowntimeActive {
-		downtime := p.DowntimeSeconds
-		if p.DowntimeActive {
-			downtime += age
-		}
-		label := "Простой " + formatDuration(downtime)
-		if p.DowntimeActive && p.Phase != "finished" && p.interrupted.IsZero() {
-			label += " · идёт"
-		}
-		if lipgloss.Width(elapsed+" · "+label) <= width {
-			elapsed += " · " + label
-		} else {
-			add(styleDim, elapsed)
-			elapsed = label
-		}
-	}
-	add(styleDim, elapsed)
-	if p.Phase != "finished" && p.interrupted.IsZero() {
-		estimate, changed := p.estimate(age)
-		if compact := strings.ReplaceAll(estimate, "\n", " · "); lipgloss.Width(compact) <= width {
-			estimate = compact
-		}
-		for _, line := range strings.Split(estimate, "\n") {
-			add(styleText, line)
-		}
-		confidence := map[string]string{"low": "низкая", "medium": "средняя", "high": "высокая"}[p.Confidence]
-		if changed {
-			add(styleDim, "Оценка уточняется")
-		} else if confidence != "" {
-			add(styleDim, "Точность оценки "+confidence)
-		} else if p.ETASeconds > 0 {
-			add(styleDim, "Точность пока неизвестна")
-		}
-	}
-	operator, sessions := p.OperatorWaitSeconds, p.SessionWaitSeconds
 	if label := p.waitLabel(); label != "" {
 		add(styleWarn, label)
 	}
-	switch p.WaitKind {
-	case "operator":
-		operator += age
-	case "sessions":
-		sessions += age
-	}
-	if p.WaitKind != "" || operator+sessions > 0 {
-		add(styleDim, "Оператор "+formatDuration(operator)+" · сеансы "+formatDuration(sessions))
+	if p.Phase != "finished" && p.interrupted.IsZero() {
+		if estimate := p.estimate(age); estimate != "" {
+			for _, line := range strings.Split(estimate, "\n") {
+				add(styleText, line)
+			}
+		}
 	}
 
 	// Длинный план показывает активный этап. Переносим и раскрашиваем лишь видимую часть списка.
@@ -387,10 +361,10 @@ func (n deployNode) render(width int, age float64, wait string, interrupted bool
 		}
 	}
 	if seconds > 0 || n.Status == "active" {
-		label += " · " + formatDuration(seconds)
+		label += " · " + deployDuration(seconds)
 	}
 	if !interrupted && (n.Status == "pending" || n.Status == "active" || overdue) && n.ExpectedSeconds != nil {
-		label += " · ~" + formatDuration(*n.ExpectedSeconds)
+		label += " · оценка " + deployDuration(*n.ExpectedSeconds)
 	}
 	return hang(style.Render(icon)+" ", label, width, style)
 }
