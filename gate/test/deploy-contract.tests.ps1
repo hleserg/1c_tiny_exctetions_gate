@@ -1712,5 +1712,103 @@ function New-ActionsKit {
                 Check ($runLog.Contains('ОбработкаТест7') -and $runLog.Contains($kitDir)) 'полные пути комплекта не сохранились в run.log'
             }
         }
+    },
+    @{
+        Name = 'gate-processing-build-cache-and-cfg-filter'
+        Text = 'кэш сборки внешних обработок в tools\cache\epf-*, игнорирование xmlns:cfg и cfg:ExternalDataProcessorObject в Test-EpfXmlNeedsConfigMetadata, отключение empty-ib на прогон при ошибке лицензии'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name -Config @{ FastEpfBuild = $true; BatchProcessingRegister = $true }
+            # 1) Автономная обработка с xmlns:cfg и cfg:ExternalDataProcessorObject.* должна идти в empty-ib, а обработка с cfg:CatalogRef.* — в основную базу.
+            $kit1 = Join-Path $sb 'kit1'
+            New-Item -ItemType Directory -Path (Join-Path $kit1 'Автономная\Автономная\Forms\Форма\Ext') -Force | Out-Null
+            [IO.File]::WriteAllText((Join-Path $kit1 'Автономная\Автономная.xml'), $epfDump.Replace('Печать', 'Автономная'), $utf8Bom)
+            $selfCfgForm = '<Form xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config"><Type>cfg:ExternalDataProcessorObject.Автономная</Type></Form>'
+            [IO.File]::WriteAllText((Join-Path $kit1 'Автономная\Автономная\Forms\Форма\Ext\Form.xml'), $selfCfgForm, $utf8Bom)
+
+            New-Item -ItemType Directory -Path (Join-Path $kit1 'Типовая') -Force | Out-Null
+            $typedXml = $epfDump.Replace('Печать', 'Типовая').Replace('</Properties>', '</Properties><Attribute><Type>cfg:CatalogRef.Организации</Type></Attribute>')
+            [IO.File]::WriteAllText((Join-Path $kit1 'Типовая\Типовая.xml'), $typedXml, $utf8Bom)
+
+            $r1 = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f $kit1)
+            Check-Common $r1; Check-Verdict $r1 'GREEN' 0
+            $builds1 = Get-Calls $r1 @('/LoadExternalDataProcessorOrReportFromFiles')
+            $auto1 = @($builds1 | Where-Object { $_.Line -match 'Автономная\.xml' })
+            $typed1 = @($builds1 | Where-Object { $_.Line -match 'Типовая\.xml' })
+            Check ($auto1.Count -eq 1 -and $auto1[0].Line.Contains('\tools\empty-ib')) 'обработка только с cfg:ExternalDataProcessorObject пошла не в empty-ib'
+            Check ($typed1.Count -eq 1 -and -not $typed1[0].Line.Contains('\tools\empty-ib') -and $typed1[0].Line.Contains('erp_temp_test')) 'обработка с cfg:CatalogRef пошла не в основную базу'
+            $cacheFiles = @(Get-ChildItem -LiteralPath (Join-Path $sb 'tools\cache') -Filter 'epf-*.epf' -File -ErrorAction SilentlyContinue)
+            Check ($cacheFiles.Count -ge 2) ("в tools\cache ожидалось >= 2 файлов epf-*.epf, нашли {0}" -f $cacheFiles.Count)
+
+            # 2) Повторный прогон с теми же исходниками: обе обработки берутся из кэша (0 вызовов LoadExternalDataProcessorOrReportFromFiles).
+            Start-Sleep -Seconds 2
+            Reset-FakeState $sb
+            $r2 = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f $kit1)
+            Check-Common $r2; Check-Verdict $r2 'GREEN' 0
+            $builds2 = Get-Calls $r2 @('/LoadExternalDataProcessorOrReportFromFiles')
+            Check ($builds2.Count -eq 0) ("повтор с теми же исходниками пересобирал обработки ({0} раз)" -f $builds2.Count)
+            if ($r2.RunDir) {
+                $log2 = [IO.File]::ReadAllText((Join-Path $r2.RunDir 'run.log'), $utf8)
+                Check ($log2.Contains('взята из кэша')) 'в run.log нет отметки о попадании в кэш обработки'
+            }
+
+            # 3) Изменился 1 байт в Типовая.xml: пересобирается только Типовая, Автономная берётся из кэша.
+            Start-Sleep -Seconds 2
+            Reset-FakeState $sb
+            [IO.File]::WriteAllText((Join-Path $kit1 'Типовая\Типовая.xml'), ($typedXml + ' '), $utf8Bom)
+            $r3 = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f $kit1)
+            Check-Common $r3; Check-Verdict $r3 'GREEN' 0
+            $builds3 = Get-Calls $r3 @('/LoadExternalDataProcessorOrReportFromFiles')
+            Check (@($builds3 | Where-Object { $_.Line -match 'Автономная\.xml' }).Count -eq 0) 'неизменённая Автономная не взялась из кэша'
+            Check (@($builds3 | Where-Object { $_.Line -match 'Типовая\.xml' }).Count -eq 1) 'изменённая Типовая не пересобралась'
+
+            # 4) При ошибке лицензии на empty-ib он отключается на прогон, лог .empty.log сохраняется и не затирается откатом.
+            $sbLic = New-Sandbox ($Name + '-lic') -Config @{ FastEpfBuild = $true; CacheProcessingBuilds = $false }
+            New-Item -ItemType Directory -Path (Join-Path $sbLic 'tools\empty-ib') -Force | Out-Null
+            [IO.File]::WriteAllText((Join-Path $sbLic 'tools\empty-ib\fake1c-created.txt'), 'ok', $utf8)
+            $kitLic = Join-Path $sbLic 'kitlic'
+            New-Item -ItemType Directory -Path (Join-Path $kitLic 'А1') -Force | Out-Null
+            New-Item -ItemType Directory -Path (Join-Path $kitLic 'А2') -Force | Out-Null
+            [IO.File]::WriteAllText((Join-Path $kitLic 'А1\А1.xml'), $epfDump.Replace('Печать', 'А1'), $utf8Bom)
+            [IO.File]::WriteAllText((Join-Path $kitLic 'А2\А2.xml'), $epfDump.Replace('Печать', 'А2'), $utf8Bom)
+            $rLic = Invoke-Script -Sandbox $sbLic -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f $kitLic) -Fake @{
+                designer = @(@{ match = @('empty-ib'); exit = 1; log = 'Не обнаружен ключ защиты программы' })
+            }
+            Check-Common $rLic; Check-Verdict $rLic 'GREEN' 0
+            $emptyCalls = Get-Calls $rLic @('empty-ib', '/LoadExternalDataProcessorOrReportFromFiles')
+            Check ($emptyCalls.Count -eq 1) ("после ошибки лицензии empty-ib вызывался {0} раз, ждали 1" -f $emptyCalls.Count)
+            $emptyLogs = @(Get-ChildItem -LiteralPath $rLic.RunDir -Filter '*.empty.log' -File -ErrorAction SilentlyContinue)
+            Check ($emptyLogs.Count -ge 1) 'не сохранился отдельный .empty.log причины отказа локальной базы'
+        }
+    },
+    @{
+        Name = 'git-compare-fast-and-single-com'
+        Text = 'Compare-GitSnapshot и Get-GitFolderPrintMap сохраняют точность с HashSet/индексом, а Get-TempSnapshot открывает 1 COM-сеанс вместо 2 и прогревает кэш обработок после загрузки'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name
+            $tokens = $null; $errs = $null
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $ciRoot 'deploy.ps1'), [ref]$tokens, [ref]$errs)
+            $wanted = @('Test-GitPrefix', 'Compare-GitSnapshot', 'Get-GitFolderPrint', 'Get-GitFolderPrintMap')
+            $defs = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $wanted -contains $n.Name }, $true)
+            $mod = New-Module -ArgumentList (($defs | ForEach-Object { $_.Extent.Text }) -join "`n") -ScriptBlock {
+                param($code); Invoke-Expression $code
+                Export-ModuleMember -Function *
+            }
+            try {
+                $local = @{ 'extensions/A/1.xml' = 'f1'; 'extensions/A/2.xml' = 'f2'; 'processings/P1/P1.xml' = 'f3'; 'processings/Skip/s.xml' = 'f4' }
+                $localShas = @{ 'extensions/A/1.xml' = 'sha1'; 'extensions/A/2.xml' = 'sha2_new'; 'processings/P1/P1.xml' = 'sha3'; 'processings/Skip/s.xml' = 'sha4_diff' }
+                $remote = @{ 'extensions/A/1.xml' = 'sha1'; 'extensions/A/2.xml' = 'sha2_old'; 'extensions/A/del.xml' = 'sha_del'; 'processings/Skip/s.xml' = 'sha4_orig' }
+                $drift = & $mod { param($l,$r,$ls) Compare-GitSnapshot -Local $l -Remote $r -Prefixes @('extensions/A/','processings/') -Ignore @('PROCESSINGS/SKIP/S.XML') -LocalShas $ls } $local $remote $localShas
+                $byPath = @{}; foreach ($d in $drift) { $byPath[$d.Path] = $d.Kind }
+                Check ($drift.Count -eq 3 -and $byPath['extensions/A/2.xml'] -eq 'change' -and $byPath['processings/P1/P1.xml'] -eq 'add' -and $byPath['extensions/A/del.xml'] -eq 'delete') ("неверный diff Compare-GitSnapshot: count={0}" -f $drift.Count)
+
+                $map = & $mod { param($ls) Get-GitFolderPrintMap $ls } $localShas
+                $directA = & $mod { param($ls) Get-GitFolderPrint $ls 'extensions/A/' } $localShas
+                $directP = & $mod { param($ls) Get-GitFolderPrint $ls 'processings/P1/' } $localShas
+                Check ($map['extensions/A/'] -ceq $directA -and $map['processings/P1/'] -ceq $directP) 'Get-GitFolderPrintMap разошёлся с Get-GitFolderPrint'
+            }
+            finally { Remove-Module $mod -Force -ErrorAction SilentlyContinue }
+        }
     }
 )
