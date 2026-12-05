@@ -18,10 +18,25 @@ param(
 function Get-GateIbcmdPath {
     param(
         [string]$V8Exe = '',
-        [string]$ExplicitPath = ''
+        [string]$ExplicitPath = '',
+        [string]$RootDir = ''
     )
-    if (-not [string]::IsNullOrWhiteSpace($ExplicitPath) -and (Test-Path -LiteralPath $ExplicitPath -PathType Leaf)) {
-        return $ExplicitPath
+    if (-not [string]::IsNullOrWhiteSpace($ExplicitPath)) {
+        $resolvedExplicit = if (-not [System.IO.Path]::IsPathRooted($ExplicitPath) -and -not [string]::IsNullOrWhiteSpace($RootDir)) {
+            Join-Path $RootDir $ExplicitPath
+        }
+        else {
+            $ExplicitPath
+        }
+        if (Test-Path -LiteralPath $resolvedExplicit -PathType Leaf) {
+            return $resolvedExplicit
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($RootDir)) {
+        $portableIbcmd = Join-Path (Join-Path (Join-Path $RootDir '1c-ibcmd') 'bin') 'ibcmd.exe'
+        if (Test-Path -LiteralPath $portableIbcmd -PathType Leaf) {
+            return $portableIbcmd
+        }
     }
     $majorMinor = ''
     $searchRoots = New-Object System.Collections.Generic.List[string]
@@ -338,7 +353,7 @@ function Invoke-IbcmdExportEpf {
         [switch]$UseEmptyIb,
         [string]$IbcmdExe = ''
     )
-    $ibcmd = Get-GateIbcmdPath -V8Exe $V8Exe -ExplicitPath $IbcmdExe
+    $ibcmd = Get-GateIbcmdPath -V8Exe $V8Exe -ExplicitPath $IbcmdExe -RootDir $RootDir
     if (-not $ibcmd) {
         return [pscustomobject]@{ Ok = $false; Reason = 'no-ibcmd'; NeedsFallback = $true; UnresolvedRefs = $false; NeedsSync = $false; ExitCode = -1; TimedOut = $false; Seconds = 0; Log = $LogPath; Lines = @(); Text = '' }
     }
@@ -403,7 +418,7 @@ function Invoke-IbcmdImportEpf {
         [switch]$UseEmptyIb,
         [string]$IbcmdExe = ''
     )
-    $ibcmd = Get-GateIbcmdPath -V8Exe $V8Exe -ExplicitPath $IbcmdExe
+    $ibcmd = Get-GateIbcmdPath -V8Exe $V8Exe -ExplicitPath $IbcmdExe -RootDir $RootDir
     if (-not $ibcmd) {
         return [pscustomobject]@{ Ok = $false; Reason = 'no-ibcmd'; NeedsFallback = $true; UnknownType = $false; NeedsSync = $false; ExitCode = -1; TimedOut = $false; Seconds = 0; Log = $LogPath; Lines = @(); Text = '' }
     }
@@ -495,7 +510,7 @@ function Sync-GateMetaIb {
         [switch]$Force,
         [string]$IbcmdExe = ''
     )
-    $ibcmd = Get-GateIbcmdPath -V8Exe $V8Exe -ExplicitPath $IbcmdExe
+    $ibcmd = Get-GateIbcmdPath -V8Exe $V8Exe -ExplicitPath $IbcmdExe -RootDir $RootDir
     if (-not $ibcmd -or -not $V8Exe -or -not (Test-Path -LiteralPath $V8Exe -PathType Leaf)) {
         return [pscustomobject]@{ Ready = $false; Action = 'unavailable'; Reason = 'no-ibcmd-or-v8'; DbDir = ''; DataDir = '' }
     }
@@ -619,7 +634,7 @@ function Test-GateMetaIbConfigRunnable {
     $v8Exe = Join-Path $binDir '1cv8.exe'
     if (-not (Test-Path -LiteralPath $v8Exe -PathType Leaf)) { return $false }
     $explicitIbcmd = if ($Config.ContainsKey('IbcmdExe')) { [string]$Config['IbcmdExe'] } else { '' }
-    if (-not (Get-GateIbcmdPath -V8Exe $v8Exe -ExplicitPath $explicitIbcmd)) { return $false }
+    if (-not (Get-GateIbcmdPath -V8Exe $v8Exe -ExplicitPath $explicitIbcmd -RootDir $RootDir)) { return $false }
     $fileBase = if ($Config.ContainsKey('File')) { [string]$Config['File'] } else { '' }
     if ($fileBase) { return (Test-Path -LiteralPath $fileBase) }
     $server = if ($Config.ContainsKey('Server')) { [string]$Config['Server'] } else { '' }

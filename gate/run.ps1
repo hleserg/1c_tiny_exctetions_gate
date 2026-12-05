@@ -5500,7 +5500,7 @@ $checkOnly = @(Get-Setting $cfg 'CheckOnly' @() | Where-Object { $_ })
 if ($FullCheckConfig) { $checkOnly = @() }
 $fastEpfBuild = [bool](Get-Setting $cfg 'FastEpfBuild' $true)
 $useIbcmdMetaIb = [bool](Get-Setting $cfg 'UseIbcmdMetaIb' $true)
-$ibcmdExe = [string](Get-Setting $cfg 'IbcmdExe' '')
+$ibcmdExe = [string](Get-Setting $cfg 'IbcmdExe' '1c-ibcmd\bin\ibcmd.exe')
 $script:IbcmdMissingLogged = $false
 $script:MetaIbNeedsSync = $false
 $script:DetectedConfigVersion = ''
@@ -8439,7 +8439,7 @@ function Invoke-FastEpfBuild {
             if ($ibEmpty.Reason -eq 'no-ibcmd') {
                 if (-not $script:IbcmdMissingLogged) {
                     $script:IbcmdMissingLogged = $true
-                    Write-RunLog 'ibcmd.exe не найден (искал рядом с 1cv8.exe и в каталогах 1cv8) — сборка обработок идёт через Конфигуратор; для ускорения установите компонент «Автономный сервер»'
+                    Write-RunLog 'ibcmd.exe не найден (искал в 1c-ibcmd\bin, рядом с 1cv8.exe и в каталогах 1cv8) — сборка обработок идёт через Конфигуратор; для ускорения положите портативный bin в ci\1c-ibcmd\bin или установите компонент «Сервер 1С:Предприятия 8» без сервиса'
                 }
             }
             elseif ($ibEmpty.Reason) {
@@ -8456,7 +8456,7 @@ function Invoke-FastEpfBuild {
             if ($ib.Reason -eq 'no-ibcmd') {
                 if (-not $script:IbcmdMissingLogged) {
                     $script:IbcmdMissingLogged = $true
-                    Write-RunLog 'ibcmd.exe не найден (искал рядом с 1cv8.exe и в каталогах 1cv8) — сборка обработок идёт через Конфигуратор; для ускорения установите компонент «Автономный сервер»'
+                    Write-RunLog 'ibcmd.exe не найден (искал в 1c-ibcmd\bin, рядом с 1cv8.exe и в каталогах 1cv8) — сборка обработок идёт через Конфигуратор; для ускорения положите портативный bin в ci\1c-ibcmd\bin или установите компонент «Сервер 1С:Предприятия 8» без сервиса'
                 }
             }
             elseif ($ib.Reason) {
@@ -9859,7 +9859,7 @@ for ($procIndex = 0; $procIndex -lt $kitProcessings.Count; $procIndex++) {
                     $nextBuild = Get-ProcessingBuildArgs $nextProcessing
                     $nextCache = [string](Get-Setting $nextBuild 'CachePath' '')
                     $nextCanIbcmd = $false
-                    if ($useIbcmdMetaIb -and $v8 -and (Get-Command Get-GateIbcmdPath -ErrorAction SilentlyContinue) -and (Get-GateIbcmdPath -V8Exe $v8 -ExplicitPath $ibcmdExe)) {
+                    if ($useIbcmdMetaIb -and $v8 -and (Get-Command Get-GateIbcmdPath -ErrorAction SilentlyContinue) -and (Get-GateIbcmdPath -V8Exe $v8 -ExplicitPath $ibcmdExe -RootDir $Root)) {
                         if ($nextBuild.UseEmptyIb) {
                             $nextCanIbcmd = $true
                         }
