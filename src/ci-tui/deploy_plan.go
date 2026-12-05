@@ -20,14 +20,17 @@ type deployNode struct {
 }
 
 type deployPlanFields struct {
-	Phase           string       `json:"phase"`
-	Nodes           []deployNode `json:"nodes"`
-	ElapsedSeconds  float64      `json:"elapsedSeconds"`
-	DowntimeSeconds float64      `json:"downtimeSeconds"`
-	DowntimeActive  bool         `json:"downtimeActive"`
-	ETASeconds      float64      `json:"etaSeconds"`
-	ETAUnknown      int          `json:"etaUnknown"`
-	WaitKind        string       `json:"waitKind"`
+	Phase               string       `json:"phase"`
+	Nodes               []deployNode `json:"nodes"`
+	ElapsedSeconds      float64      `json:"elapsedSeconds"`
+	WorkSeconds         *float64     `json:"workSeconds"`
+	OperatorWaitSeconds *float64     `json:"operatorWaitSeconds"`
+	SessionWaitSeconds  *float64     `json:"sessionWaitSeconds"`
+	DowntimeSeconds     float64      `json:"downtimeSeconds"`
+	DowntimeActive      bool         `json:"downtimeActive"`
+	ETASeconds          float64      `json:"etaSeconds"`
+	ETAUnknown          int          `json:"etaUnknown"`
+	WaitKind            string       `json:"waitKind"`
 }
 
 type deployPlan struct {
@@ -241,62 +244,6 @@ func deployDuration(seconds float64) string {
 	return strings.Join(parts, " ")
 }
 
-// Время закрытого входа входит в общее время. Текущий статус под цифрами
-// показывает, продолжает ли гейт держать блокировку.
-func (p deployPlan) clockLines(width int, age float64, hints bool) []string {
-	const elapsedLabel, downtimeLabel = "С начала", "Простой базы"
-	const elapsedHint, downtimeHint = "с ожиданиями", "из них без входа"
-	row := func(label, value, hint string, ink lipgloss.Style) []string {
-		var lines []string
-		if lipgloss.Width(label+" "+value) <= width {
-			lines = append(lines, ink.Render(label)+" "+ink.Bold(true).Render(value))
-		} else {
-			lines = append(lines, strings.Split(wrapBlock(label, width, ink), "\n")...)
-			lines = append(lines, strings.Split(wrapBlock(value, width, ink.Bold(true)), "\n")...)
-		}
-		if hints {
-			lines = append(lines, strings.Split(wrapBlock(hint, width, styleMuted), "\n")...)
-		}
-		return lines
-	}
-	elapsed := deployDuration(p.ElapsedSeconds + age)
-	if !p.DowntimeActive && p.DowntimeSeconds <= 0 {
-		return row(elapsedLabel, elapsed, elapsedHint, styleText)
-	}
-
-	downtime := p.DowntimeSeconds
-	ink := styleText
-	if p.DowntimeActive {
-		ink = styleWarn
-		if p.interrupted.IsZero() && p.Phase != "finished" {
-			downtime += age
-		}
-	}
-	locked := deployDuration(downtime)
-	const gap = "  "
-	left := max(lipgloss.Width(elapsedLabel), lipgloss.Width(elapsed))
-	right := max(lipgloss.Width(downtimeLabel), lipgloss.Width(locked))
-	if hints {
-		left = max(left, lipgloss.Width(elapsedHint))
-		right = max(right, lipgloss.Width(downtimeHint))
-	}
-	if left+len(gap)+right <= width {
-		column := func(label string) string {
-			return label + strings.Repeat(" ", left-lipgloss.Width(label)) + gap
-		}
-		lines := []string{
-			styleText.Render(column(elapsedLabel)) + ink.Render(downtimeLabel),
-			styleBold.Render(column(elapsed)) + ink.Bold(true).Render(locked),
-		}
-		if hints {
-			lines = append(lines, styleMuted.Render(column(elapsedHint)+downtimeHint))
-		}
-		return lines
-	}
-	// Длинные показания в узком окне ставим друг под другом.
-	return append(row(elapsedLabel, elapsed, elapsedHint, styleText), row(downtimeLabel, locked, downtimeHint, ink)...)
-}
-
 func (m model) viewDeployPlan(width, height int) string {
 	p := m.deploy
 	age := 0.0
@@ -310,11 +257,8 @@ func (m model) viewDeployPlan(width, height int) string {
 		lines = append(lines, strings.Split(wrapBlock(s, width, style), "\n")...)
 	}
 	add(styleSection, p.heading())
-	var meter []string
 	if p.Phase == "discovery" {
 		add(styleDim, "Состав уточняется")
-	} else if p.total > 0 {
-		meter = p.progressLines(width)
 	}
 	clockAt := len(lines)
 	if label := p.entryStatus(); label != "" {
@@ -336,24 +280,18 @@ func (m model) viewDeployPlan(width, height int) string {
 		}
 	}
 
-	clocks := p.clockLines(width, age, true)
+	timing := p.timeLines(width, age, false)
 	budget := height
 	if len(p.Nodes) > 0 {
 		budget-- // резервируем строку текущего этапа
 	}
-	if m.width < minWidthForSteps && len(lines)+len(meter)+len(clocks) > budget {
-		meter = nil // над журналом показываем полосу вместе с легендой, только если они помещаются
+	if etaAt+len(timing) > budget {
+		timing = p.timeLines(width, age, true)
 	}
-	if len(lines)+len(meter)+len(clocks) > budget {
-		clocks = p.clockLines(width, age, false)
-	}
-	if len(lines)+len(meter)+len(clocks) > budget {
+	if len(lines)+len(timing) > budget {
 		lines = lines[:etaAt]
 	}
-	if len(lines)+len(meter)+len(clocks) > budget {
-		meter = nil
-	}
-	lines = slices.Insert(lines, clockAt, append(meter, clocks...)...)
+	lines = slices.Insert(lines, clockAt, timing...)
 
 	// Длинный план показывает активный этап. Переносим и раскрашиваем лишь видимую часть списка.
 	room := height - len(lines)
