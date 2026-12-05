@@ -91,7 +91,7 @@ function New-Sandbox {
     $dir = Join-Path $workRoot $Name
     foreach ($sub in @('bin', 'tools', 'inbox', 'fake')) { New-Item -ItemType Directory -Path (Join-Path $dir $sub) -Force | Out-Null }
     # ** Хлебников С.Ю. 20261123 Песочница содержит полный комплект удалённой приёмки.
-    foreach ($script in @('common.ps1', 'run.ps1', 'ui.ps1', 'deploy-pipeline.ps1', 'stats.ps1', 'report.ps1', 'deploy.ps1', 'settings.ps1', 'nightly.ps1', 'unittests.ps1', 'unittests-cli.ps1', 'update.ps1', 'publish.ps1', 'operation-report.ps1', 'github.ps1', 'operations.ps1', 'delivery.ps1', 'delivery-parcel.ps1', 'delivery-designer.ps1', 'delivery-git.ps1', 'delivery-worker.ps1', 'cluster-target.ps1', 'canary-users.ps1', 'locks.ps1', 'post-update.ps1', 'timeline.ps1', 'selfcheck-compare.ps1')) {
+    foreach ($script in @('common.ps1', 'meta-ib.ps1', 'run.ps1', 'ui.ps1', 'deploy-pipeline.ps1', 'stats.ps1', 'report.ps1', 'deploy.ps1', 'settings.ps1', 'nightly.ps1', 'unittests.ps1', 'unittests-cli.ps1', 'update.ps1', 'publish.ps1', 'operation-report.ps1', 'github.ps1', 'operations.ps1', 'delivery.ps1', 'delivery-parcel.ps1', 'delivery-designer.ps1', 'delivery-git.ps1', 'delivery-worker.ps1', 'cluster-target.ps1', 'canary-users.ps1', 'locks.ps1', 'post-update.ps1', 'timeline.ps1', 'selfcheck-compare.ps1')) {
         [System.IO.File]::Copy((Join-Path $ciRoot $script), (Join-Path $dir $script), $true)
     }
     # Объединение поставок (раздел 5.26): merge1c.exe рядом с fake1c.exe (собирает CI).
@@ -8199,6 +8199,205 @@ if ($env:CI_FAKE_HTTP) {
             $timelineText = [System.IO.File]::ReadAllText((Join-Path $tlRun 'timeline.txt'), $utf8)
             Check ($timelineText.Contains('Модульные тесты: самые долгие (unittests.timings.txt):') -and $timelineText.Contains('[FAIL] ОМ_Пример.Долгий [Сервер]') -and $timelineText.Contains('(12345 мс)')) 'в timeline.txt не попал топ модульных тестов'
         }
+    },
+    @{
+        Name = 'gate-meta-ib-epf-and-fallback'
+        Text = 'meta-ib.ps1: Test-EpfXmlHasUnresolvedRefs, Sync-GateMetaIb (create/up-to-date/update/busy), export/import с фоллбэком и install.ps1 -Unattended без ibcmd'
+        Run = {
+            param($Name)
+            . (Join-Path $ciRoot 'common.ps1')
+            . (Join-Path $ciRoot 'meta-ib.ps1')
+
+            $dir = Join-Path $workRoot $Name
+            if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+            New-Item -ItemType Directory -Path $dir -Force | Out-Null
+
+            # 1) Test-EpfXmlHasUnresolvedRefs: TypeId, DataPath с GUID и чистый XML.
+            $xmlRoot = Join-Path $dir 'xml-checks'
+            New-Item -ItemType Directory -Path (Join-Path $xmlRoot 'bad-typeid\Ext'), (Join-Path $xmlRoot 'bad-dp\Forms\Ф1\Ext'), (Join-Path $xmlRoot 'clean\Forms\Ф1\Ext') -Force | Out-Null
+            $badTypeXml = Join-Path $xmlRoot 'bad-typeid.xml'
+            [System.IO.File]::WriteAllText($badTypeXml, '<MetaDataObject><DataProcessor><Attributes><Attribute><Type><v8:TypeId>11111111-2222-3333-4444-555566667777</v8:TypeId></Type></Attribute></Attributes></DataProcessor></MetaDataObject>', $utf8Bom)
+            [System.IO.File]::WriteAllText((Join-Path $xmlRoot 'bad-typeid\Ext\ObjectModule.bsl'), '// stub', $utf8Bom)
+            Check (Test-EpfXmlHasUnresolvedRefs -Path $badTypeXml) 'не обнаружен <v8:TypeId> в корневом XML'
+            Check (Test-EpfXmlHasUnresolvedRefs -Path $xmlRoot) 'не обнаружен <v8:TypeId> в каталоге выгрузки'
+
+            $badDpRoot = Join-Path $xmlRoot 'bad-dp'
+            [System.IO.File]::WriteAllText((Join-Path $badDpRoot 'Forms\Ф1\Ext\Form.xml'), '<Form><Attributes><Attribute><Type><v8:Type>cfg:CatalogRef.Номенклатура</v8:Type></Type></Attribute></Attributes><Items><InputField><DataPath>0/1:12345678-1234-1234-1234-1234567890ab</DataPath></InputField></Items></Form>', $utf8Bom)
+            Check (Test-EpfXmlHasUnresolvedRefs -Path $badDpRoot) 'не обнаружен <DataPath> с UUID во вложенной форме'
+
+            $cleanRoot = Join-Path $xmlRoot 'clean'
+            [System.IO.File]::WriteAllText((Join-Path $cleanRoot 'Clean.xml'), '<MetaDataObject><DataProcessor/></MetaDataObject>', $utf8Bom)
+            [System.IO.File]::WriteAllText((Join-Path $cleanRoot 'Forms\Ф1\Ext\Form.xml'), '<Form><Attributes><Attribute><Type><v8:Type>cfg:CatalogRef.Номенклатура</v8:Type></Type></Attribute></Attributes><Items><InputField><DataPath>Объект.Номенклатура</DataPath></InputField></Items></Form>', $utf8Bom)
+            Check (-not (Test-EpfXmlHasUnresolvedRefs -Path $cleanRoot)) 'ложное срабатывание Test-EpfXmlHasUnresolvedRefs на чистом XML'
+
+            # 2) Sync-GateMetaIb (created -> up-to-date -> updated по версии и по needsRefresh -> busy) и Invoke-IbcmdExportEpf/ImportEpf с моками.
+            $root = Join-Path $dir 'gate-root'
+            $binDir = Join-Path $root 'bin'
+            New-Item -ItemType Directory -Path $root, $binDir -Force | Out-Null
+            $fakeV8 = Join-Path $binDir '1cv8.exe'
+            $fakeIbcmd = Join-Path $binDir 'ibcmd.exe'
+            [System.IO.File]::WriteAllBytes($fakeV8, [byte[]]@(0x4D, 0x5A))
+            [System.IO.File]::WriteAllBytes($fakeIbcmd, [byte[]]@(0x4D, 0x5A))
+
+            $origDumpFn = ${function:Invoke-GateDumpMainCf}
+            $origIbcmdFn = ${function:Invoke-GateIbcmd}
+            try {
+                $script:MockMetaState = [pscustomobject]@{
+                    DumpCalls  = 0
+                    IbcmdCalls = New-Object System.Collections.Generic.List[string]
+                    ExportMode = 'clean'
+                    ImportMode = 'ok'
+                }
+                function Invoke-GateDumpMainCf {
+                    param([string]$V8Exe, [string[]]$ConnectionArgs, [string]$OutCfPath, [string]$LogPath, [int]$TimeoutSec = 600)
+                    $script:MockMetaState.DumpCalls++
+                    New-Item -ItemType Directory -Path (Split-Path -Parent $OutCfPath) -Force | Out-Null
+                    New-Item -ItemType Directory -Path (Split-Path -Parent $LogPath) -Force | Out-Null
+                    [System.IO.File]::WriteAllBytes($OutCfPath, [byte[]]@(1, 2, 3, 4))
+                    [System.IO.File]::WriteAllText($LogPath, 'DumpCfg ok', $utf8Bom)
+                    return [pscustomobject]@{ ExitCode = 0; TimedOut = $false; Seconds = 1 }
+                }
+                function Invoke-GateIbcmd {
+                    param([string]$IbcmdExe, [string[]]$Arguments, [int]$TimeoutSec = 300, [string]$LogPath = '')
+                    $argsList = @($Arguments)
+                    $cmdKey = ($argsList | Select-Object -First 2) -join ' '
+                    $script:MockMetaState.IbcmdCalls.Add($cmdKey)
+                    if ($cmdKey -eq 'infobase create') {
+                        $dbArg = @($argsList | Where-Object { $_ -like '--database-path=*' } | Select-Object -First 1)
+                        $dataArg = @($argsList | Where-Object { $_ -like '--data=*' } | Select-Object -First 1)
+                        if ($dbArg) {
+                            $dbPath = $dbArg.Substring('--database-path='.Length)
+                            New-Item -ItemType Directory -Path $dbPath -Force | Out-Null
+                            [System.IO.File]::WriteAllBytes((Join-Path $dbPath '1Cv8.1CD'), [byte[]]@(1, 2, 3))
+                        }
+                        if ($dataArg) {
+                            $dPath = $dataArg.Substring('--data='.Length)
+                            New-Item -ItemType Directory -Path $dPath -Force | Out-Null
+                        }
+                        return [pscustomobject]@{ ExitCode = 0; TimedOut = $false; Seconds = 1; Log = $LogPath; Lines = @('ok'); Text = 'ok' }
+                    }
+                    if ($cmdKey -eq 'config load') {
+                        return [pscustomobject]@{ ExitCode = 0; TimedOut = $false; Seconds = 1; Log = $LogPath; Lines = @('ok'); Text = 'ok' }
+                    }
+                    if ($cmdKey -eq 'config export') {
+                        $outDir = $argsList[-1]
+                        New-Item -ItemType Directory -Path (Join-Path $outDir 'Ext') -Force | Out-Null
+                        if ($script:MockMetaState.ExportMode -eq 'unresolved') {
+                            [System.IO.File]::WriteAllText((Join-Path $outDir 'FS-0010.xml'), '<MetaDataObject><DataProcessor><Attributes><Attribute><Type><v8:TypeId>aaaa-bbbb</v8:TypeId></Type></Attribute></Attributes></DataProcessor></MetaDataObject>', $utf8Bom)
+                        }
+                        else {
+                            [System.IO.File]::WriteAllText((Join-Path $outDir 'FS-0010.xml'), '<MetaDataObject><DataProcessor><Attributes><Attribute><Type><v8:Type>cfg:CatalogRef.Номенклатура</v8:Type></Type></Attribute></Attributes></DataProcessor></MetaDataObject>', $utf8Bom)
+                        }
+                        return [pscustomobject]@{ ExitCode = 0; TimedOut = $false; Seconds = 1; Log = $LogPath; Lines = @('ok'); Text = 'ok' }
+                    }
+                    if ($cmdKey -eq 'config import') {
+                        $outArg = @($argsList | Where-Object { $_ -like '--out=*' } | Select-Object -First 1)
+                        $outFile = if ($outArg) { $outArg.Substring('--out='.Length) } else { '' }
+                        if ($script:MockMetaState.ImportMode -eq 'unknown') {
+                            $err = 'Ошибка при загрузке из XML: Неизвестное имя типа - DocumentRef.АГБ_ЦеныПоставщиков'
+                            return [pscustomobject]@{ ExitCode = 1; TimedOut = $false; Seconds = 1; Log = $LogPath; Lines = @($err); Text = $err }
+                        }
+                        if ($outFile) {
+                            New-Item -ItemType Directory -Path (Split-Path -Parent $outFile) -Force | Out-Null
+                            [System.IO.File]::WriteAllBytes($outFile, [byte[]]@(0x50, 0x4B, 0x03, 0x04))
+                        }
+                        return [pscustomobject]@{ ExitCode = 0; TimedOut = $false; Seconds = 1; Log = $LogPath; Lines = @('ok'); Text = 'ok' }
+                    }
+                    throw "unexpected ibcmd call: $cmdKey"
+                }
+
+                $s1 = Sync-GateMetaIb -RootDir $root -V8Exe $fakeV8 -ConnectionArgs @('/F"stub"') -ConfigVersion '2.5.17.10'
+                Check ($s1.Ready -and $s1.Action -eq 'created') ("ожидался created, получено: {0}/{1}" -f $s1.Ready, $s1.Action)
+                Check ($script:MockMetaState.DumpCalls -eq 1) 'ожидался 1 DumpCfg при создании'
+                $st1 = Read-GateMetaIbState $root
+                Check ($st1.configVersion -eq '2.5.17.10' -and -not $st1.needsRefresh) 'состояние после create неверное'
+
+                $s2 = Sync-GateMetaIb -RootDir $root -V8Exe $fakeV8 -ConnectionArgs @('/F"stub"') -ConfigVersion '2.5.17.10'
+                Check ($s2.Ready -and $s2.Action -eq 'up-to-date') ("ожидался up-to-date, получено: {0}/{1}" -f $s2.Ready, $s2.Action)
+                Check ($script:MockMetaState.DumpCalls -eq 1) 'повторный вызов той же версии не должен пересобирать базу'
+
+                $s3 = Sync-GateMetaIb -RootDir $root -V8Exe $fakeV8 -ConnectionArgs @('/F"stub"') -ConfigVersion '2.5.17.11'
+                Check ($s3.Ready -and $s3.Action -eq 'updated') ("ожидался updated по смене версии, получено: {0}" -f $s3.Action)
+                Check ($script:MockMetaState.DumpCalls -eq 2) 'при смене версии должен обновиться DumpCfg'
+
+                Set-GateMetaIbNeedsRefresh -RootDir $root -Reason 'test'
+                Check ((Read-GateMetaIbState $root).needsRefresh) 'не выставился needsRefresh'
+                $s4 = Sync-GateMetaIb -RootDir $root -V8Exe $fakeV8 -ConnectionArgs @('/F"stub"') -ConfigVersion '2.5.17.11'
+                Check ($s4.Ready -and $s4.Action -eq 'updated') ("ожидался updated по needsRefresh, получено: {0}" -f $s4.Action)
+                Check (-not (Read-GateMetaIbState $root).needsRefresh) 'после updated флаг needsRefresh должен сброситься'
+
+                # Export clean + unresolved fallback
+                $epfStub = Join-Path $dir 'sample.epf'
+                [System.IO.File]::WriteAllBytes($epfStub, [byte[]]@(1, 2, 3))
+                $expDir1 = Join-Path $dir 'exp-clean'
+                $ex1 = Invoke-IbcmdExportEpf -RootDir $root -V8Exe $fakeV8 -File $epfStub -OutDir $expDir1 -LogPath (Join-Path $dir 'exp1.log')
+                Check ($ex1.Ok -and -not $ex1.NeedsFallback -and -not $ex1.UnresolvedRefs) 'чистая выгрузка через ibcmd должна проходить'
+
+                $script:MockMetaState.ExportMode = 'unresolved'
+                $expDir2 = Join-Path $dir 'exp-bad'
+                $ex2 = Invoke-IbcmdExportEpf -RootDir $root -V8Exe $fakeV8 -File $epfStub -OutDir $expDir2 -LogPath (Join-Path $dir 'exp2.log')
+                Check (-not $ex2.Ok -and $ex2.NeedsFallback -and $ex2.UnresolvedRefs -and $ex2.NeedsSync) 'unresolved-refs в export не переключил на фоллбэк'
+                Check ((Read-GateMetaIbState $root).needsRefresh) 'unresolved-refs должен взводить needsRefresh'
+                Check (@(Get-ChildItem -LiteralPath $expDir2 -Force -ErrorAction SilentlyContinue).Count -eq 0) 'после unresolved-refs каталог выгрузки должен очищаться'
+
+                # Сбрасываем needsRefresh и проверяем Import: ok -> unknown -> busy.
+                $null = Sync-GateMetaIb -RootDir $root -V8Exe $fakeV8 -ConnectionArgs @('/F"stub"') -ConfigVersion '2.5.17.11' -Force
+                $srcXml = Join-Path $cleanRoot 'Clean.xml'
+                $outEpfOk = Join-Path $dir 'built-ok.epf'
+                $im1 = Invoke-IbcmdImportEpf -RootDir $root -V8Exe $fakeV8 -XmlPath $srcXml -OutFile $outEpfOk -LogPath (Join-Path $dir 'imp1.log')
+                Check ($im1.Ok -and -not $im1.NeedsFallback -and (Test-Path -LiteralPath $outEpfOk)) 'чистая сборка через ibcmd должна создавать epf'
+
+                $script:MockMetaState.ImportMode = 'unknown'
+                $outEpfBad = Join-Path $dir 'built-bad.epf'
+                $im2 = Invoke-IbcmdImportEpf -RootDir $root -V8Exe $fakeV8 -XmlPath $srcXml -OutFile $outEpfBad -LogPath (Join-Path $dir 'imp2.log')
+                Check (-not $im2.Ok -and $im2.NeedsFallback -and $im2.UnknownType -and $im2.NeedsSync -and -not (Test-Path -LiteralPath $outEpfBad)) 'UnknownType при сборке не отдал фоллбэк'
+                Check ((Read-GateMetaIbState $root).needsRefresh) 'UnknownType должен взводить needsRefresh'
+
+                # Сбросим needsRefresh и проверим блокировку lock-файла (busy).
+                $null = Sync-GateMetaIb -RootDir $root -V8Exe $fakeV8 -ConnectionArgs @('/F"stub"') -ConfigVersion '2.5.17.11' -Force
+                $mPaths = Get-GateMetaIbPaths $root
+                $lockStream = [System.IO.File]::Open($mPaths.LockFile, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+                try {
+                    $sBusy = Sync-GateMetaIb -RootDir $root -V8Exe $fakeV8 -ConnectionArgs @('/F"stub"') -ConfigVersion '2.5.17.11' -Force
+                    Check (-not $sBusy.Ready -and $sBusy.Action -eq 'busy') ("ожидался busy под lock, получено: {0}" -f $sBusy.Action)
+                    $script:MockMetaState.ImportMode = 'ok'
+                    $imBusy = Invoke-IbcmdImportEpf -RootDir $root -V8Exe $fakeV8 -XmlPath $srcXml -OutFile (Join-Path $dir 'built-busy.epf') -LogPath (Join-Path $dir 'imp3.log')
+                    Check (-not $imBusy.Ok -and $imBusy.Reason -eq 'busy' -and $imBusy.NeedsFallback -and -not $imBusy.NeedsSync) ("ожидался busy фоллбэк при сборке, получено: {0}" -f $imBusy.Reason)
+                }
+                finally {
+                    $lockStream.Dispose()
+                }
+            }
+            finally {
+                Set-Item -Path 'function:Invoke-GateDumpMainCf' -Value $origDumpFn
+                Set-Item -Path 'function:Invoke-GateIbcmd' -Value $origIbcmdFn
+            }
+
+            # 3) install.ps1 -Unattended без ibcmd.exe завершается чисто.
+            $repoRoot = Split-Path -Parent $ciRoot
+            $srcInstall = Join-Path $repoRoot 'install.ps1'
+            if (Test-Path -LiteralPath $srcInstall -PathType Leaf) {
+                $bundle = Join-Path $dir 'bundle'
+                $bundleCi = Join-Path $bundle 'ci'
+                $instTarget = Join-Path $dir 'installed'
+                New-Item -ItemType Directory -Path $bundleCi -Force | Out-Null
+                [System.IO.File]::Copy($srcInstall, (Join-Path $bundle 'install.ps1'), $true)
+                foreach ($f in @('common.ps1', 'meta-ib.ps1', 'run.ps1', 'deploy.ps1', 'check.ps1', 'config.example.psd1')) {
+                    if (Test-Path -LiteralPath (Join-Path $ciRoot $f) -PathType Leaf) {
+                        [System.IO.File]::Copy((Join-Path $ciRoot $f), (Join-Path $bundleCi $f), $true)
+                    }
+                }
+                $origUserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+                try {
+                    $instOut = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $bundle 'install.ps1') -Target $instTarget -Unattended 2>&1
+                    Check ($LASTEXITCODE -eq 0) ("install.ps1 -Unattended без ibcmd упал (код {0}): {1}" -f $LASTEXITCODE, (@($instOut) -join ' | '))
+                    Check (Test-Path -LiteralPath (Join-Path $instTarget 'meta-ib.ps1') -PathType Leaf) 'install.ps1 не скопировал meta-ib.ps1'
+                }
+                finally {
+                    try { [Environment]::SetEnvironmentVariable('Path', $origUserPath, 'User') } catch { }
+                }
+            }
+        }
     }
 )
 
@@ -8247,6 +8446,7 @@ function Split-TestsBalanced {
         'gate-before-reason' = 52
         'gate-unittests-gone-empty' = 51
         'gate-fast-epf-empty-ib-and-actions-cache' = 51
+        'gate-meta-ib-epf-and-fallback' = 25
         'deploy-optional-file-core' = 50
         'deploy-optional-file-modes' = 50
         'git-pending-snapshot' = 50
