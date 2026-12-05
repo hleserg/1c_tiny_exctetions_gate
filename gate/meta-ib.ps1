@@ -16,12 +16,59 @@ param(
 )
 
 function Get-GateIbcmdPath {
-    param([string]$V8Exe)
-    if ([string]::IsNullOrWhiteSpace($V8Exe)) { return '' }
-    $binDir = Split-Path -Parent $V8Exe
-    if (-not $binDir) { return '' }
-    $candidate = Join-Path $binDir 'ibcmd.exe'
-    if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+    param(
+        [string]$V8Exe = '',
+        [string]$ExplicitPath = ''
+    )
+    if (-not [string]::IsNullOrWhiteSpace($ExplicitPath) -and (Test-Path -LiteralPath $ExplicitPath -PathType Leaf)) {
+        return $ExplicitPath
+    }
+    $majorMinor = ''
+    $searchRoots = New-Object System.Collections.Generic.List[string]
+    if (-not [string]::IsNullOrWhiteSpace($V8Exe)) {
+        $binDir = Split-Path -Parent $V8Exe
+        if ($binDir) {
+            $candidate = Join-Path $binDir 'ibcmd.exe'
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+            $verDir = Split-Path -Parent $binDir
+            if ($verDir) {
+                $verLeaf = Split-Path -Leaf $verDir
+                if ($verLeaf -match '^(\d+\.\d+)\.') { $majorMinor = $Matches[1] }
+                $parent1c = Split-Path -Parent $verDir
+                if ($parent1c -and (Test-Path -LiteralPath $parent1c -PathType Container)) {
+                    $searchRoots.Add($parent1c)
+                }
+            }
+        }
+    }
+    if ($majorMinor) {
+        foreach ($pf in @($env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+            if (-not $pf) { continue }
+            $p1c = Join-Path $pf '1cv8'
+            if ((Test-Path -LiteralPath $p1c -PathType Container) -and ($searchRoots -notcontains $p1c)) {
+                $searchRoots.Add($p1c)
+            }
+        }
+        $candidates = New-Object System.Collections.Generic.List[object]
+        foreach ($rootDir in $searchRoots) {
+            foreach ($dir in @(Get-ChildItem -LiteralPath $rootDir -Directory -ErrorAction SilentlyContinue)) {
+                if ($dir.Name -notmatch ('^' + [regex]::Escape($majorMinor) + '\.\d+(?:\.\d+)?$')) { continue }
+                $exe = Join-Path (Join-Path $dir.FullName 'bin') 'ibcmd.exe'
+                if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { continue }
+                $ver = $null
+                try { $ver = [version]$dir.Name } catch { $ver = [version]'0.0.0.0' }
+                $candidates.Add([pscustomobject]@{ Ver = $ver; Path = $exe })
+            }
+        }
+        if ($candidates.Count -gt 0) {
+            $best = $candidates | Sort-Object Ver -Descending | Select-Object -First 1
+            return [string]$best.Path
+        }
+    }
+    $cmd = Get-Command 'ibcmd.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -ne $cmd -and $cmd.Path -and (Test-Path -LiteralPath $cmd.Path -PathType Leaf)) {
+        return [string]$cmd.Path
+    }
     return ''
 }
 
@@ -288,9 +335,10 @@ function Invoke-IbcmdExportEpf {
         [string]$OutDir,
         [string]$LogPath = '',
         [int]$TimeoutSec = 180,
-        [switch]$UseEmptyIb
+        [switch]$UseEmptyIb,
+        [string]$IbcmdExe = ''
     )
-    $ibcmd = Get-GateIbcmdPath $V8Exe
+    $ibcmd = Get-GateIbcmdPath -V8Exe $V8Exe -ExplicitPath $IbcmdExe
     if (-not $ibcmd) {
         return [pscustomobject]@{ Ok = $false; Reason = 'no-ibcmd'; NeedsFallback = $true; UnresolvedRefs = $false; NeedsSync = $false; ExitCode = -1; TimedOut = $false; Seconds = 0; Log = $LogPath; Lines = @(); Text = '' }
     }
@@ -352,9 +400,10 @@ function Invoke-IbcmdImportEpf {
         [string]$OutFile,
         [string]$LogPath = '',
         [int]$TimeoutSec = 180,
-        [switch]$UseEmptyIb
+        [switch]$UseEmptyIb,
+        [string]$IbcmdExe = ''
     )
-    $ibcmd = Get-GateIbcmdPath $V8Exe
+    $ibcmd = Get-GateIbcmdPath -V8Exe $V8Exe -ExplicitPath $IbcmdExe
     if (-not $ibcmd) {
         return [pscustomobject]@{ Ok = $false; Reason = 'no-ibcmd'; NeedsFallback = $true; UnknownType = $false; NeedsSync = $false; ExitCode = -1; TimedOut = $false; Seconds = 0; Log = $LogPath; Lines = @(); Text = '' }
     }
@@ -443,9 +492,10 @@ function Sync-GateMetaIb {
         [string[]]$ConnectionArgs,
         [string]$ConfigVersion = '',
         [int]$TimeoutSec = 600,
-        [switch]$Force
+        [switch]$Force,
+        [string]$IbcmdExe = ''
     )
-    $ibcmd = Get-GateIbcmdPath $V8Exe
+    $ibcmd = Get-GateIbcmdPath -V8Exe $V8Exe -ExplicitPath $IbcmdExe
     if (-not $ibcmd -or -not $V8Exe -or -not (Test-Path -LiteralPath $V8Exe -PathType Leaf)) {
         return [pscustomobject]@{ Ready = $false; Action = 'unavailable'; Reason = 'no-ibcmd-or-v8'; DbDir = ''; DataDir = '' }
     }
@@ -568,7 +618,8 @@ function Test-GateMetaIbConfigRunnable {
     if (-not $binDir) { return $false }
     $v8Exe = Join-Path $binDir '1cv8.exe'
     if (-not (Test-Path -LiteralPath $v8Exe -PathType Leaf)) { return $false }
-    if (-not (Get-GateIbcmdPath $v8Exe)) { return $false }
+    $explicitIbcmd = if ($Config.ContainsKey('IbcmdExe')) { [string]$Config['IbcmdExe'] } else { '' }
+    if (-not (Get-GateIbcmdPath -V8Exe $v8Exe -ExplicitPath $explicitIbcmd)) { return $false }
     $fileBase = if ($Config.ContainsKey('File')) { [string]$Config['File'] } else { '' }
     if ($fileBase) { return (Test-Path -LiteralPath $fileBase) }
     $server = if ($Config.ContainsKey('Server')) { [string]$Config['Server'] } else { '' }
@@ -606,7 +657,8 @@ function Sync-GateMetaIbFromConfig {
         $pass = Get-GateAdminPassword -Config $cfg -Server ([string]$cfg['Server']) -Base ([string]$cfg['Base']) -User $user -PassFile $passFile
         if ($pass) { $conn.Add(('/P"{0}"' -f $pass)) }
     }
-    return (Sync-GateMetaIb -RootDir $RootDir -V8Exe $v8Exe -ConnectionArgs $conn.ToArray() -ConfigVersion $ConfigVersion -Force:$Force)
+    $explicitIbcmd = if ($cfg.ContainsKey('IbcmdExe')) { [string]$cfg['IbcmdExe'] } else { '' }
+    return (Sync-GateMetaIb -RootDir $RootDir -V8Exe $v8Exe -ConnectionArgs $conn.ToArray() -ConfigVersion $ConfigVersion -Force:$Force -IbcmdExe $explicitIbcmd)
 }
 
 function Start-GateMetaIbBackgroundSync {

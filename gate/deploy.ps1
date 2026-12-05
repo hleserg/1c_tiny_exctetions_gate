@@ -1308,6 +1308,8 @@ $retainedVendorProcessings = @{}
 $newProcessingNotifyEmail = [string](Get-Setting $cfg 'NewProcessingNotifyEmail' '')
 $newProcessingNotifyUser = [string](Get-Setting $cfg 'NewProcessingNotifyUser' '')
 $script:UseIbcmdMetaIb = [bool](Get-Setting $cfg 'UseIbcmdMetaIb' $true)
+$script:IbcmdExe = [string](Get-Setting $cfg 'IbcmdExe' '')
+$script:IbcmdMissingLogged = $false
 $script:MetaIbNeedsSync = $false
 $script:MetaIbConfigVersion = ''
 # ** Хлебников С.Ю. 20261124 конец
@@ -2506,17 +2508,34 @@ function New-ExportProcessingsTask {
                     }
                 }
             }
-            if ($ActionRegister -and $ActionRegister -cmatch '^[\p{L}_][\p{L}\p{Nd}_]*$' -and @($ActionIds).Count -gt 0) {
+            if ($ActionRegister -and $ActionRegister -cmatch '^[\p{L}_][\p{L}\p{Nd}_]*$') {
                 try {
-                    $qText = "ВЫБРАТЬ ПЕРВЫЕ 1 Выполненные.Действие ИЗ РегистрСведений.$ActionRegister КАК Выполненные ГДЕ Выполненные.Действие = &Действие"
-                    foreach ($aid in $ActionIds) {
-                        if (-not $aid) { continue }
-                        $aq = & $member $connection 'NewObject' @('Query', $qText)
-                        $null = & $member $aq 'SetParameter' @('Действие', $aid)
-                        $ares = & $member $aq 'Execute' @()
-                        if (-not (& $member $ares 'IsEmpty' @())) { $actionDone[$aid] = $true }
+                    if (@($ActionIds).Count -gt 0) {
+                        $qText = "ВЫБРАТЬ ПЕРВЫЕ 1 Выполненные.Действие ИЗ РегистрСведений.$ActionRegister КАК Выполненные ГДЕ Выполненные.Действие = &Действие"
+                        foreach ($aid in $ActionIds) {
+                            if (-not $aid) { continue }
+                            $aq = & $member $connection 'NewObject' @('Query', $qText)
+                            $null = & $member $aq 'SetParameter' @('Действие', $aid)
+                            $ares = & $member $aq 'Execute' @()
+                            if (-not (& $member $ares 'IsEmpty' @())) { $actionDone[$aid] = $true }
+                        }
+                        $actionDoneOk = $true
                     }
-                    $actionDoneOk = $true
+                    else {
+                        $regMeta = & $member $connection 'Metadata'
+                        $regColl = & $member $regMeta 'InformationRegisters'
+                        if ($null -ne (& $member $regColl 'Find' @($ActionRegister))) {
+                            $qText = "ВЫБРАТЬ РАЗЛИЧНЫЕ Выполненные.Действие КАК Действие ИЗ РегистрСведений.$ActionRegister КАК Выполненные"
+                            $aq = & $member $connection 'NewObject' @('Query', $qText)
+                            $ares = & $member $aq 'Execute' @()
+                            $arows = & $member $ares 'Select' @()
+                            while (& $member $arows 'Next' @()) {
+                                $aid = [string](& $member $arows 'Действие')
+                                if ($aid) { $actionDone[$aid] = $true }
+                            }
+                        }
+                        $actionDoneOk = $true
+                    }
                 }
                 catch {
                     $actionDoneOk = $false
@@ -3112,13 +3131,19 @@ function Get-ProcessingDump {
     New-Item -ItemType Directory -Path $Dir -Force | Out-Null
     if ($script:UseIbcmdMetaIb -and $script:V8 -and (Get-Command Invoke-IbcmdExportEpf -ErrorAction SilentlyContinue)) {
         $ibLog = Join-Path $script:RunDir ("ibcmd_epfdump_{0}.log" -f (Split-Path -Leaf $Dir))
-        $ibExport = Invoke-IbcmdExportEpf -RootDir $Root -V8Exe $script:V8 -File $File -OutDir $Dir -LogPath $ibLog -TimeoutSec $timeoutLoadSec
+        $ibExport = Invoke-IbcmdExportEpf -RootDir $Root -V8Exe $script:V8 -IbcmdExe $script:IbcmdExe -File $File -OutDir $Dir -LogPath $ibLog -TimeoutSec $timeoutLoadSec
         if ($ibExport.Ok) {
             Write-RunLog ("{0}: выгружено через ibcmd (meta-ib, {1} с)" -f $Title, $ibExport.Seconds)
             return $Dir
         }
         if ($ibExport.NeedsSync) { $script:MetaIbNeedsSync = $true }
-        if ($ibExport.Reason -and $ibExport.Reason -ne 'no-ibcmd') {
+        if ($ibExport.Reason -eq 'no-ibcmd') {
+            if (-not $script:IbcmdMissingLogged) {
+                $script:IbcmdMissingLogged = $true
+                Write-RunLog 'ibcmd.exe не найден (искал рядом с 1cv8.exe и в каталогах 1cv8) — разборка/сборка обработок идёт через Конфигуратор; для ускорения установите компонент «Автономный сервер»'
+            }
+        }
+        elseif ($ibExport.Reason) {
             Write-RunLog ("{0}: ibcmd не смог выгрузить ({1}), переключаюсь на Конфигуратор" -f $Title, $ibExport.Reason)
         }
         if (Test-Path -LiteralPath $Dir) { Remove-Item -LiteralPath $Dir -Recurse -Force }
@@ -3938,10 +3963,10 @@ function Update-SelfCheckEpf {
         $ibLog = Join-Path $script:RunDir 'ibcmd_build_tool_ВыполнитьПослеОбновления.log'
         $useEmptySelfCheck = -not (Test-EpfXmlNeedsConfigMetadata -Xml $xml)
         $ib = if ($useEmptySelfCheck) {
-            Invoke-IbcmdImportEpf -RootDir $Root -V8Exe $script:V8 -XmlPath $xml -OutFile $newFile -LogPath $ibLog -TimeoutSec $timeoutLoadSec -UseEmptyIb
+            Invoke-IbcmdImportEpf -RootDir $Root -V8Exe $script:V8 -IbcmdExe $script:IbcmdExe -XmlPath $xml -OutFile $newFile -LogPath $ibLog -TimeoutSec $timeoutLoadSec -UseEmptyIb
         }
         else {
-            Invoke-IbcmdImportEpf -RootDir $Root -V8Exe $script:V8 -XmlPath $xml -OutFile $newFile -LogPath $ibLog -TimeoutSec $timeoutLoadSec
+            Invoke-IbcmdImportEpf -RootDir $Root -V8Exe $script:V8 -IbcmdExe $script:IbcmdExe -XmlPath $xml -OutFile $newFile -LogPath $ibLog -TimeoutSec $timeoutLoadSec
         }
         if ($ib.Ok -and (Test-Path -LiteralPath $newFile -PathType Leaf)) {
             Write-RunLog ("Собрать обработку самопроверки из поставки: собрано через ibcmd ({0} с)" -f $ib.Seconds)
@@ -3949,7 +3974,13 @@ function Update-SelfCheckEpf {
         }
         else {
             if ($ib.NeedsSync) { $script:MetaIbNeedsSync = $true }
-            if ($ib.Reason -and $ib.Reason -ne 'no-ibcmd') {
+            if ($ib.Reason -eq 'no-ibcmd') {
+                if (-not $script:IbcmdMissingLogged) {
+                    $script:IbcmdMissingLogged = $true
+                    Write-RunLog 'ibcmd.exe не найден (искал рядом с 1cv8.exe и в каталогах 1cv8) — разборка/сборка обработок идёт через Конфигуратор; для ускорения установите компонент «Автономный сервер»'
+                }
+            }
+            elseif ($ib.Reason) {
                 Write-RunLog ("Собрать обработку самопроверки из поставки: ibcmd не смог собрать ({0}), переключаюсь на Конфигуратор" -f $ib.Reason)
             }
         }
@@ -4825,7 +4856,7 @@ function Get-TempSnapshot {
     # Выгрузить из temp расширения, которые ведутся в git, и (WithProcessings) все элементы справочника обработок
     # в рабочую папку git\<репозиторий>\work. Files: путь в репозитории -> файл на диске; Missing: чего в temp нет;
     # Prefixes: что выгрузилось (у обработок - вся processings/); Processings и Folders - элементы справочника и их папки.
-    param($Setup, [string[]]$Extensions, [switch]$WithProcessings)
+    param($Setup, [string[]]$Extensions, [switch]$WithProcessings, [switch]$WithActionDone)
     $files = @{}
     $missing = New-Object System.Collections.Generic.List[string]
     $prefixes = New-Object System.Collections.Generic.List[string]
@@ -4847,13 +4878,17 @@ function Get-TempSnapshot {
         $folders = @{}
         $skipped = @()
         $extItems = @{}
+        $actionDone = @{}
+        $actionDoneOk = $false
         if ($names.Count -gt 0) {
             Write-Line ("Выгружено расширений из {0}: {1} из {2}" -f $script:TempBase, $exported, $names.Count)
         }
         $extLoaded = $false
+        $actionsRegister = if ($WithActionDone) { [string](Get-Setting $cfg 'ActionsRegister' '') } else { '' }
         if ($WithProcessings) {
             $taken = Add-GitProcessingSnapshot -Files $files -BaseName $script:TempBase -User $script:TempUser -Password $script:TempPassword `
-                -Root (Join-Path $Setup.Work 'processings') -EpfDir (Join-Path $script:RunDir 'epf') -Source 'temp' -WithExtensionStates:($names.Count -gt 0)
+                -Root (Join-Path $Setup.Work 'processings') -EpfDir (Join-Path $script:RunDir 'epf') -Source 'temp' `
+                -WithExtensionStates:($names.Count -gt 0) -ReadActionRegister $actionsRegister
             $items = $taken.Items
             $folders = $taken.Folders
             $skipped = @($taken.Skipped)
@@ -4862,12 +4897,19 @@ function Get-TempSnapshot {
                 $extItems = $taken.Extensions
                 $extLoaded = $true
             }
+            if ($taken.ActionDoneOk -and $null -ne $taken.ActionDone) {
+                $actionDone = $taken.ActionDone
+                $actionDoneOk = $true
+            }
         }
         if ($names.Count -gt 0 -and -not $extLoaded) {
             $extStates = Get-ExtensionStates -BaseName $script:TempBase -User $script:TempUser -Password $script:TempPassword
             if ($extStates.Ok -and $null -ne $extStates.Items) { $extItems = $extStates.Items }
         }
-        return [pscustomobject]@{ Files = $files; Missing = $missing.ToArray(); Prefixes = $prefixes.ToArray(); Extensions = $extItems; Processings = $items; Folders = $folders; Skipped = $skipped }
+        return [pscustomobject]@{
+            Files = $files; Missing = $missing.ToArray(); Prefixes = $prefixes.ToArray(); Extensions = $extItems
+            Processings = $items; Folders = $folders; Skipped = $skipped; ActionDone = $actionDone; ActionDoneOk = $actionDoneOk
+        }
     }
     finally {
         if ($script:UiChannelDir) { Send-UiEvent @{ kind = 'snapshot-extensions'; done = 0; total = 0 } }
@@ -4877,9 +4919,9 @@ function Get-TempSnapshot {
 function Add-GitProcessingSnapshot {
     # Все элементы справочника обработок базы (внешнее соединение, только чтение) - выгрузкой в файлы в папку Root
     # (конфигуратор temp) и manifest.json; в Files - пути processings/... Возвращает Items и Folders.
-    param([hashtable]$Files, [string]$BaseName, [string]$User, [string]$Password, [string]$Root, [string]$EpfDir, [string]$Source, [switch]$WithExtensionStates)
+    param([hashtable]$Files, [string]$BaseName, [string]$User, [string]$Password, [string]$Root, [string]$EpfDir, [string]$Source, [switch]$WithExtensionStates, [string]$ReadActionRegister = '')
     if (Test-Path -LiteralPath $EpfDir) { Remove-Item -LiteralPath $EpfDir -Recurse -Force }
-    $export = Export-Processings -BaseName $BaseName -User $User -Password $Password -Dir $EpfDir -All -ForGit -WithExtensionStates:$WithExtensionStates
+    $export = Export-Processings -BaseName $BaseName -User $User -Password $Password -Dir $EpfDir -All -ForGit -WithExtensionStates:$WithExtensionStates -ReadActionRegister $ReadActionRegister
     if (-not $export.Ok) { throw ("обработки {0} не выгрузил: {1}" -f $BaseName, $export.Error) }
     $items = @($export.Items)
     $folders = Get-GitProcessingFolders $items
@@ -4932,7 +4974,10 @@ function Add-GitProcessingSnapshot {
     [System.IO.File]::WriteAllText($manifest, (Get-GitProcessingManifest -Items $items -Folders $folders), (New-Object System.Text.UTF8Encoding($false)))
     $Files['processings/manifest.json'] = $manifest
     Write-RunLog ("git: обработок {0} в справочнике {1}, с файлом {2}, выгружено конфигуратором {3}, остальные - с прошлого раза" -f $BaseName, $items.Count, $kept.Count, $dumpedCount)
-    return [pscustomobject]@{ Items = $items; Folders = $folders; Skipped = $skipped; Extensions = $export.Extensions; ExtensionsOk = [bool]$export.ExtensionsOk }
+    return [pscustomobject]@{
+        Items = $items; Folders = $folders; Skipped = $skipped; Extensions = $export.Extensions
+        ExtensionsOk = [bool]$export.ExtensionsOk; ActionDone = $export.ActionDone; ActionDoneOk = [bool]$export.ActionDoneOk
+    }
 }
 
 function Read-GitJsonFile {
@@ -6592,11 +6637,12 @@ function Invoke-GitImport {
     if (-not $known) { $knownName = ('{0} ({1})' -f $Setup.Branch, (Get-GitShort $head.Sha)) }
     $tracked = Get-GitFolders $knownFiles
     $withProcessings = $tracked.HasProcessings -or (Get-GitFolders $headFiles).HasProcessings
+    $hasHeadActions = @($headFiles.Keys | Where-Object { ([string]$_) -match '^actions/[^/]+\.bsl$' }).Count -gt 0
     Write-UiSection ("ЗАГРУЗКА ИЗ GIT: {0} → {1}" -f $Setup.Branch, $script:TempBase)
     Write-Line ("Проверяю, не правили ли {0} после прошлой загрузки: выгружаю и сравниваю с коммитом {1}" -f $script:TempBase, $knownName) 'DarkGray'
     Write-OperationEvent $script:GateOperation 'step' @{stage='snapshot';title='Выгрузка тестовой базы для сравнения';step=2;total=5}
     Initialize-GitBinaryShas -Setup $Setup -FileSets @($knownFiles, $headFiles)
-    $snapshot = Get-TempSnapshot -Setup $Setup -Extensions $tracked.Extensions -WithProcessings:$withProcessings
+    $snapshot = Get-TempSnapshot -Setup $Setup -Extensions $tracked.Extensions -WithProcessings:$withProcessings -WithActionDone:$hasHeadActions
     Write-OperationEvent $script:GateOperation 'step' @{stage='compare';title='Сравнение выгрузки с Git';step=3;total=5}
     if (Restore-GitRegistrationVersions $Setup $State $snapshot $headFiles $head.Sha) { Save-GitState $Setup $State }
     $reviewed = Get-GitOpenCardSnapshotBase $Setup $State $openSnapshot $head.Sha $snapshot $knownFiles $headFiles
@@ -6662,7 +6708,7 @@ function Invoke-GitImport {
     }
     if ($drift.Count -gt 0) {
         Write-Line ("В {0} есть правки, которых нет в git (коммит {1}):" -f $script:TempBase, $knownName) 'Yellow'
-        $allDriftFiles = @(Get-GitFileLines $drift -Limit ([int]::MaxValue))
+        $allDriftFiles = [string[]](Get-GitFileLines $drift -Limit ([int]::MaxValue))
         if ($null -ne $script:DeployReport) { Add-GateOperationLine -Context $script:DeployReport -Text ($allDriftFiles -join "`n") }
         foreach ($line in (Get-GitChangeLines $drift)) { Write-Line ('  ' + $line) 'Yellow' }
         if ($allDriftFiles.Count -le 6) {
@@ -6799,7 +6845,7 @@ function Invoke-GitImport {
     }
     foreach ($id in $newActions) { $incoming.Add([pscustomobject]@{ Path = ('actions/{0}.bsl' -f $id); Kind = 'add' }) }
     Write-UiSection ("Загрузка изменит в {0} ({1}, {2})" -f $script:TempBase, $Setup.Branch, (Get-GitShort $head.Sha))
-    $allIncomingFiles = @(Get-GitFileLines $incoming -Limit ([int]::MaxValue))
+    $allIncomingFiles = [string[]](Get-GitFileLines $incoming -Limit ([int]::MaxValue))
     if ($null -ne $script:DeployReport) { Add-GateOperationLine -Context $script:DeployReport -Text ($allIncomingFiles -join "`n") }
     foreach ($line in (Get-GitChangeLines $incoming)) { Write-Line ('  ' + $line) }
     if ($allIncomingFiles.Count -le 6) {
@@ -6882,6 +6928,18 @@ function Invoke-GitImport {
         $watchFile = Join-Path $script:RunDir 'git-card-refs.txt'
         [IO.File]::WriteAllLines($watchFile, [string[]]@($retiring.Keys | Sort-Object), $Utf8Bom)
         $runArgs += @('-GitCardWatchFile', (& $quote $watchFile))
+    }
+    $actionsRegister = [string](Get-Setting $cfg 'ActionsRegister' '')
+    if ($actionFiles.Count -gt 0 -and $actionsRegister -and $snapshot.ActionDoneOk) {
+        $completedActionsPath = Join-Path $script:RunDir 'completed-actions.json'
+        $completedPayload = [ordered]@{
+            baseKey     = [string]$script:TempBase
+            register    = $actionsRegister
+            capturedUtc = [DateTime]::UtcNow.ToString('o')
+            ids         = @($snapshot.ActionDone.Keys | Sort-Object)
+        }
+        [IO.File]::WriteAllText($completedActionsPath, (ConvertTo-Json -InputObject $completedPayload -Depth 4), $Utf8Bom)
+        $runArgs += @('-CompletedActionsFile', (& $quote $completedActionsPath))
     }
     $before = @{}
     if (Test-Path -LiteralPath $runsRoot) { foreach ($dir in @(Get-ChildItem -LiteralPath $runsRoot -Directory)) { $before[$dir.Name] = $true } }

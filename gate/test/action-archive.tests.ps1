@@ -186,5 +186,139 @@
             Check ($outNoCom.Contains('Действия в комплекте (6)')) 'кейс 2c: нет заголовка «Действия в комплекте (6)»'
             Check (-not $outNoCom.Contains('Запланировано действий (6)')) 'кейс 2c: осталась ложная фраза «Запланировано действий (6)»'
         }
+    },
+    @{
+        Name = 'git-import-completed-actions-and-file-lines'
+        Text = 'GitImport передаёт выполненные действия в run.ps1 через -CompletedActionsFile без повторного COM, а длинные списки файлов (>6) не превращаются в System.Object[] и сворачиваются в кат.'
+        Run = {
+            param($Name)
+            $sb = New-GitSandbox $Name -Extra @{ ActionsRegister = 'ВыполненныеДействия'; HistoryRegister = 'ЖурналОбновлений'; PublishOperations = $true }
+            $gh = Get-FakeGh $sb
+            $com = New-ComState -TempProcessings @((New-PrintProcessing '1' $printOld))
+            $dumps = New-GitDumps
+            $boot = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{dumps=$dumps} -Com $com -Answers $gitBootstrapAnswers
+            Check-DeployCommon $boot -LocksExpected $false
+            $base = (Read-GitStateFile $sb).pendingCommit
+            $stateFile = Join-Path $sb 'git\ext\state.json'
+            $state = Read-GitStateFile $sb
+            $state.commit = $base; $state.pendingBranch = ''; $state.pendingCommit = ''; $state.pendingUrl = ''; $state.pendingNumber = 0
+            [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $state -Depth 6), $utf8Bom)
+
+            $ids = @()
+            $changes = @()
+            for ($i = 1; $i -le 8; $i++) {
+                $id = ('20261201-0{0}-Действие{0}' -f $i)
+                $ids += $id
+                $changes += [pscustomobject]@{
+                    Path  = "actions/$id.bsl"
+                    Bytes = $utf8.GetBytes("// @Действие Действие $i`n// @Зачем тест`n// @Автор Тест`n// @Задача 1`nЖурнал.Добавить(`"ok`");`n")
+                }
+            }
+            $head = New-GhCommit -Gh $gh -Parent $base -Changes $changes -Message 'Добавить 8 действий'
+            Set-GhBranch -Gh $gh -Branch 'main' -Sha $head
+
+            $com.bases.erp_temp_test.doneActions = @($ids[0..5])
+            $argsCapture = Join-Path $sb 'captured-run-args.txt'
+            $stubRun = @"
+param()
+[IO.File]::WriteAllLines('$argsCapture', `$args, [Text.UTF8Encoding]::new(`$false))
+exit 0
+"@
+            $origRun = [IO.File]::ReadAllText((Join-Path $sb 'run.ps1'), $utf8)
+            [IO.File]::WriteAllText((Join-Path $sb 'run.ps1'), $stubRun, $utf8Bom)
+
+            Reset-FakeState $sb
+            $imp = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
+            Check-DeployCommon $imp -LocksExpected $false
+            Check ($imp.ExitCode -eq 0) ("GitImport завершился с кодом {0}" -f $imp.ExitCode)
+            Check (Test-Path -LiteralPath $argsCapture) 'stub run.ps1 не получил аргументы'
+            $passedArgs = [IO.File]::ReadAllLines($argsCapture, $utf8)
+            $idxFile = [Array]::IndexOf($passedArgs, '-CompletedActionsFile')
+            Check ($idxFile -ge 0 -and ($idxFile + 1) -lt $passedArgs.Count) 'GitImport не передал -CompletedActionsFile в run.ps1'
+            $snapPath = $passedArgs[$idxFile + 1]
+            Check (Test-Path -LiteralPath $snapPath) ("файл снимка действий не найден: {0}" -f $snapPath)
+
+            $impOut = $imp.Output -join "`n"
+            Check (-not $impOut.Contains('System.Object[]')) 'в выводе GitImport обнаружен System.Object[]'
+            Check ($impOut.Contains('Список файлов (')) 'длинный список из 8 файлов не свернулся в Write-UiFold'
+            $opFiles = @(Get-ChildItem -Path (Join-Path $sb 'fake-github') -Recurse -File -Filter 'summary.md' -ErrorAction SilentlyContinue)
+            if ($opFiles.Count -gt 0) {
+                $opText = [IO.File]::ReadAllText($opFiles[0].FullName, $utf8)
+                Check (-not $opText.Contains('System.Object[]')) 'в отчёте операции остался System.Object[]'
+                Check ($opText.Contains('actions/20261201-01-Действие1.bsl')) 'в отчёте операции нет имён файлов'
+            }
+
+            # Теперь запускаем настоящий run.ps1 без COM, передавая ему снимок из GitImport.
+            [IO.File]::WriteAllText((Join-Path $sb 'run.ps1'), $origRun, $utf8Bom)
+            $source = Join-Path (Split-Path -Parent $ciRoot) 'epf'
+            $toolsSrc = New-Item -ItemType Directory -Path (Join-Path $sb 'tools\src') -Force
+            Copy-Item -LiteralPath (Join-Path $source 'ДействияПослеОбновления.xml'), (Join-Path $source 'ДействияПослеОбновления') -Destination $toolsSrc.FullName -Recurse
+            $actDir = New-Item -ItemType Directory -Path (Join-Path $sb 'kit-actions') -Force
+            foreach ($id in $ids) {
+                [IO.File]::WriteAllLines((Join-Path $actDir.FullName "$id.bsl"), @(
+                    "// @Действие $id", '// @Зачем тест', '// @Автор Тест', '// @Задача 1', 'Журнал.Добавить("ok");'
+                ), $utf8Bom)
+            }
+            Remove-Item -LiteralPath (Join-Path $sb 'fake\com.json') -Force
+            Reset-FakeState $sb
+            $rRun = Invoke-Script -Sandbox $sb -Arguments ("-ActionsDir kit-actions -CompletedActionsFile `"{0}`" -OnNotGreen Keep" -f $snapPath) -Fake @{ actions = @(@{ already = @($ids[0..5]) }) }
+            Check-Common $rRun
+            Check ($rRun.ExitCode -eq 0) ("run.ps1 со снимком действий упал: {0}" -f $rRun.ExitCode)
+            $runOut = $rRun.Output -join "`n"
+            Check ($runOut.Contains('Выполнены ранее (6)')) 'run.ps1 не показал 6 выполненных ранее из снимка'
+            Check ($runOut.Contains($ids[6]) -and $runOut.Contains($ids[7])) 'run.ps1 не показал 2 новых действия'
+            $runLogPath = Join-Path $rRun.RunDir 'run.log'
+            $runLog = [IO.File]::ReadAllText($runLogPath, $utf8)
+            Check ($runLog.Contains('Выполненные действия получены из снимка GitImport: 6')) 'в run.log нет записи о получении снимка из GitImport'
+            Check (@([IO.File]::ReadAllLines($runLogPath, $utf8) | Where-Object { $_ -match 'ibcmd\.exe не найден' }).Count -eq 1) 'подсказка об отсутствии ibcmd.exe должна записываться ровно 1 раз'
+        }
+    },
+    @{
+        Name = 'run-actions-precheck-process-timeout'
+        Text = 'Invoke-GateActionPrecheckProcess завершает зависший дочерний процесс по таймауту без блокировки и читает успешный результат через env.'
+        Run = {
+            param($Name)
+            $runLines = [IO.File]::ReadAllLines((Join-Path $ciRoot 'run.ps1'), $utf8)
+            $startIdx = -1; $endIdx = -1
+            for ($i = 0; $i -lt $runLines.Count; $i++) {
+                if ($runLines[$i] -match '^function Invoke-GateActionPrecheckProcess\s*\{') { $startIdx = $i }
+                elseif ($startIdx -ge 0 -and $runLines[$i] -match '^function Get-GateCompletedActions\s*\{') { $endIdx = $i - 1; break }
+            }
+            Check ($startIdx -ge 0 -and $endIdx -gt $startIdx) 'функция Invoke-GateActionPrecheckProcess не найдена в run.ps1'
+            $fnCode = ($runLines[$startIdx..$endIdx]) -join "`r`n"
+            . ([ScriptBlock]::Create($fnCode))
+
+            $dir = Join-Path $workRoot $Name
+            if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+            New-Item -ItemType Directory -Path $dir -Force | Out-Null
+
+            # 1) Быстрый успешный воркер проверяет передачу параметров через EnvironmentVariables.
+            $okWorker = Join-Path $dir 'ok-worker.ps1'
+            [IO.File]::WriteAllText($okWorker, @'
+$out = [Environment]::GetEnvironmentVariable('CI_GATE_ACTION_OUT', 'Process')
+$line = [Environment]::GetEnvironmentVariable('CI_GATE_ACTION_LINE', 'Process')
+$reg = [Environment]::GetEnvironmentVariable('CI_GATE_ACTION_REG', 'Process')
+$ok = ($line -eq 'Srvr="s";Ref="b";Pwd="secret";' -and $reg -eq 'РегДействий')
+[IO.File]::WriteAllText($out, (ConvertTo-Json @{ ok = $ok; ids = @('20261201-01-Тест') }), [Text.UTF8Encoding]::new($false))
+'@, $utf8Bom)
+            $resOk = Invoke-GateActionPrecheckProcess -ConnLine 'Srvr="s";Ref="b";Pwd="secret";' -Register 'РегДействий' -DesignerLib 'stub.ps1' -TimeoutSec 10 -WorkerFile $okWorker
+            Check ($resOk.Ok -and -not $resOk.TimedOut -and $resOk.Done.ContainsKey('20261201-01-Тест')) 'быстрый воркер Invoke-GateActionPrecheckProcess не вернул ожидаемый результат'
+
+            # 2) Зависший воркер (sleep 30s) должен быть убит за <= 4s.
+            $slowWorker = Join-Path $dir 'slow-worker.ps1'
+            $marker = Join-Path $dir 'slow.pid'
+            [IO.File]::WriteAllText($slowWorker, ("`[IO.File]::WriteAllText('{0}', [string]`$PID)`r`nStart-Sleep -Seconds 30" -f $marker), $utf8Bom)
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            $resSlow = Invoke-GateActionPrecheckProcess -ConnLine 'stub' -Register 'РегДействий' -DesignerLib 'stub.ps1' -TimeoutSec 1 -WorkerFile $slowWorker
+            $sw.Stop()
+            Check (-not $resSlow.Ok -and $resSlow.TimedOut) 'зависший воркер не вернул TimedOut=$true'
+            Check ($sw.Elapsed.TotalSeconds -lt 6) ("таймаут длился слишком долго: {0:F1} с" -f $sw.Elapsed.TotalSeconds)
+            if (Test-Path -LiteralPath $marker) {
+                $slowPid = [int]([IO.File]::ReadAllText($marker).Trim())
+                Start-Sleep -Milliseconds 150
+                $alive = Get-Process -Id $slowPid -ErrorAction SilentlyContinue
+                Check ($null -eq $alive) ("процесс воркера PID={0} не был завершён по таймауту" -f $slowPid)
+            }
+        }
     }
 )
