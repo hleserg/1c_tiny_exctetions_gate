@@ -515,6 +515,23 @@ function Format-UtResultLine {
     return ("{0}`t{1}`t{2}" -f $Result.Status, $Result.Key, $message)
 }
 
+function Write-UtTimings {
+    # Длительность каждого теста (из jUnit): «мс<tab>статус<tab>ключ», от самых долгих к быстрым.
+    # Отдельный файл - unittests.txt сравнивается с эталоном.
+    param([object[]]$Results, [string]$Path)
+    $lines = New-Object System.Collections.Generic.List[string]
+    $lines.Add("ms`tstatus`tkey")
+    $sorted = @($Results | Sort-Object -Property @{ Expression = { [int][Math]::Max(0, [Math]::Round(([double]$_.Seconds) * 1000)) }; Descending = $true }, @{ Expression = { [string]$_.Key }; Ascending = $true })
+    foreach ($item in $sorted) {
+        $ms = [int][Math]::Max(0, [Math]::Round(([double]$item.Seconds) * 1000))
+        $status = ([string]$item.Status) -replace '[\r\n\t]+', ' '
+        $key = ([string]$item.Key) -replace '[\r\n\t]+', ' '
+        $lines.Add(("{0}`t{1}`t{2}" -f $ms, $status, $key))
+    }
+    $utf8Bom = New-Object System.Text.UTF8Encoding($true)
+    [System.IO.File]::WriteAllLines($Path, $lines.ToArray(), $utf8Bom)
+}
+
 function Read-UtResultFile {
     # Файл результатов (эталон) -> ключ -> статус. $null - файла нет.
     param([string]$Path)
