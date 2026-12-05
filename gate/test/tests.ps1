@@ -5999,23 +5999,24 @@ exit $LASTEXITCODE
             $editPrFiles = Get-GhFiles $gh $editPrSha
             Check ($editPrFiles.ContainsKey($epfReadme) -and $editPrFiles.ContainsKey($epfTest)) 'PR удалил README.md или tests/* из дерева'
             # 2. Точный репро PR #293: промежуточная версия с README.md, переставленным <Command>, и новыми version/fileHash без loadedProcessings.
+            $modV2Ver = $modV2 + "Процедура СведенияОВнешнейОбработке()`n`tПараметрыРегистрации.Версия = `"02.12.2026.1`";`nКонецПроцедуры`n"
             $middle = New-GhCommit -Gh $gh -Parent $readmeOnly -Changes @(
-                [pscustomobject]@{Path=$epfModule; Bytes=$utf8.GetBytes($modV2)}) -Message 'Промежуточная v2'
+                [pscustomobject]@{Path=$epfModule; Bytes=$utf8.GetBytes($modV2Ver)}) -Message 'Промежуточная v2'
             $modV3 = "Процедура Печать()`n// v3`nКонецПроцедуры`n"
             $head = New-GhCommit -Gh $gh -Parent $middle -Changes @(
                 [pscustomobject]@{Path=$epfModule; Bytes=$utf8.GetBytes($modV3)}) -Message 'Новая v3'
             Set-GhBranch -Gh $gh -Branch 'main' -Sha $head
-            $com.bases.erp_temp_test.processings[0].content = $modV2
-            $com.bases.erp_temp_test.processings[0].version = '2'
+            $com.bases.erp_temp_test.processings[0].content = $modV2Ver
+            $com.bases.erp_temp_test.processings[0].version = '02.12.2026'
             $sha256 = [Security.Cryptography.SHA256]::Create()
-            try { $newDash = [BitConverter]::ToString($sha256.ComputeHash($utf8.GetBytes($modV2))) } finally { $sha256.Dispose() }
+            try { $newDash = [BitConverter]::ToString($sha256.ComputeHash($utf8.GetBytes($modV2Ver))) } finally { $sha256.Dispose() }
             $cacheFile = Join-Path $sb 'git/ext/work/processings.cache.json'
             $cacheObj = [IO.File]::ReadAllText($cacheFile, $utf8).TrimStart([char]0xFEFF) | ConvertFrom-Json
             $cacheObj.'Печать' = $cacheObj.'Печать' -replace '^[^|]+', $newDash
             [IO.File]::WriteAllText($cacheFile, (ConvertTo-Json $cacheObj), $utf8Bom)
             [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($cacheFormDesc))
             [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($cacheForm))
-            [IO.File]::WriteAllText($cacheMod, $modV2.Replace("`n", "`r`n"), $utf8)
+            [IO.File]::WriteAllText($cacheMod, $modV2Ver.Replace("`n", "`r`n"), $utf8)
             [IO.File]::WriteAllText($cacheFormDesc, $formDesc, $utf8Bom)
             [IO.File]::WriteAllText($cacheForm, $formV2Dump, $utf8Bom)
             $state = Read-GitStateFile $sb
@@ -6042,6 +6043,18 @@ exit $LASTEXITCODE
             [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $state -Depth 6), $utf8Bom)
             $realCard = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
             Check ($realCard.ExitCode -eq 0 -and (Read-GitStateFile $sb).pendingCommit -and ($realCard.Output -match 'manifest\.json')) 'реальное изменение title карточки при промежуточной версии обработки было пропущено'
+            # Контроль: ручная правка version карточки при промежуточных исходниках (отсутствующая в manifest.json и коде) обязана попасть в PR.
+            $com.bases.erp_temp_test.processings[0].title = 'Печать актов'
+            $com.bases.erp_temp_test.processings[0].version = '9.99'
+            $state = Read-GitStateFile $sb
+            $state.commit = $readmeOnly; $state.pendingBranch = ''; $state.pendingCommit = ''; $state.pendingUrl = ''; $state.pendingNumber = 0
+            [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $state -Depth 6), $utf8Bom)
+            $realVer = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
+            $verPrSha = (Read-GitStateFile $sb).pendingCommit
+            Check ($realVer.ExitCode -eq 0 -and $verPrSha -and ($realVer.Output -match 'manifest\.json')) 'ручная правка version при промежуточных исходниках была пропущена'
+            $verRows = @($utf8.GetString((Get-GhBlob $gh (Get-GhFiles $gh $verPrSha)['processings/manifest.json'])) | ConvertFrom-Json)
+            Check (@($verRows | Where-Object { $_.folder -eq 'Печать' -and $_.version -ceq '9.99' }).Count -eq 1) 'ручная версия 9.99 не сохранилась в manifest.json PR'
+            $com.bases.erp_temp_test.processings[0].version = '02.12.2026'
             # 3. После «Загрузить main всё равно» повторный Confirm-Ui «Загрузить» не показывается (кроме предупреждений).
             $com.bases.erp_temp_test.processings[0].title = 'Печать актов'
             $com.bases.erp_temp_test.processings[0].content = '// ручная правка без main'
