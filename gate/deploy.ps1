@@ -1180,6 +1180,8 @@ $excludedProcessings = @(Get-Setting $cfg 'ExcludedProcessings' @() | Where-Obje
 $deployExtensions = @($deployExtensions | Where-Object { $_ -notin $excludedExtensions })
 $vendorProcessings = @(Get-Setting $cfg 'VendorProcessings' @() | Where-Object { $_ })
 $retainedVendorProcessings = @{}
+$newProcessingNotifyEmail = [string](Get-Setting $cfg 'NewProcessingNotifyEmail' '')
+$newProcessingNotifyUser = [string](Get-Setting $cfg 'NewProcessingNotifyUser' '')
 # ** Хлебников С.Ю. 20261124 конец
 $deniedFrom = [int](Get-Setting $cfg 'DeployDeniedFrom' 22)
 $deniedTo = [int](Get-Setting $cfg 'DeployDeniedTo' 2)
@@ -1903,10 +1905,10 @@ function Export-Processings {
     # с File = ''.
     # Внешнее соединение - в фоне, со строкой хода и таймаутом (ComTimeoutSec, втрое: файлов бывает много):
     # раньше синхронный вызов вешал экран, и до кнопки остановки скрипт не доходил.
-    param([string]$BaseName, [string]$User, [string]$Password, [string]$Dir, [switch]$All, [switch]$WithDates, [switch]$ForGit)
+    param([string]$BaseName, [string]$User, [string]$Password, [string]$Dir, [switch]$All, [switch]$WithDates, [switch]$ForGit, [switch]$WithSchedules)
     New-Item -ItemType Directory -Path $Dir -Force | Out-Null
     $reader = {
-        param([string]$Line, [string]$Dir, [string]$FakeScript, [string]$FakeFile, [bool]$All, [bool]$ReadDates, [string[]]$ExcludedProcessings)
+        param([string]$Line, [string]$Dir, [string]$FakeScript, [string]$FakeFile, [bool]$All, [bool]$ReadDates, [string[]]$ExcludedProcessings, [bool]$WithSchedules)
         if ($FakeScript) { . $FakeScript; $connector = New-FakeComConnector $FakeFile }
         else { $connector = New-Object -ComObject V83.COMConnector }
         $connection = $null
@@ -1945,7 +1947,7 @@ function Export-Processings {
                 $entry = [pscustomobject]@{
                     ObjName = $objName; Title = $title; Version = $version; File = ''; Hash = ''; Kind = $kind
                     Deleted = [bool]$selection.Get(5); Use = [string]$selection.Get(6); SafeMode = [bool]$selection.Get(7); Ref = $refId
-                    Targets = @(); TargetsError = ''; CardUpdatedAt = ''; CardDateSource = ''; FileUpdatedAt = ''
+                    Targets = @(); TargetsError = ''; CardUpdatedAt = ''; CardDateSource = ''; FileUpdatedAt = ''; Schedules = @()
                 }
                 if ($All) { $found.Add($entry) }
                 # ** Хлебников С.Ю. 20261124 конец
@@ -2058,6 +2060,65 @@ function Export-Processings {
                     elseif ($targets.ContainsKey($entry.Ref)) { $entry.Targets = @($targets[$entry.Ref] | Sort-Object) }
                 }
             }
+            if ($WithSchedules -and $found.Count) {
+                $schedulesByRef = @{}
+                $comTypeSch = [type]::GetType('System.__ComObject')
+                try {
+                    $schQuery = $connection.NewObject('Query')
+                    $schQuery.Text = 'ВЫБРАТЬ К.Ссылка, К.Идентификатор, К.Представление, К.РегламентноеЗаданиеGUID ' +
+                        'ИЗ Справочник.ДополнительныеОтчетыИОбработки.Команды КАК К ' +
+                        'ГДЕ К.ВариантЗапуска = ЗНАЧЕНИЕ(Перечисление.СпособыВызоваДополнительныхОбработок.ВызовСерверногоМетода)'
+                    $schSelection = $schQuery.Execute().Select()
+                    $rjMgr = $null
+                    if ($FakeScript) { $rjMgr = $connection.ScheduledJobs }
+                    else { $rjMgr = $comTypeSch.InvokeMember('РегламентныеЗадания', 'GetProperty', $null, $connection, $null) }
+                    while ($schSelection.Next()) {
+                        $refId = [string]$connection.String($schSelection.Get(0).UUID())
+                        $cmdId = [string]$schSelection.Get(1)
+                        $cmdPres = [string]$schSelection.Get(2)
+                        $jobGuid = $schSelection.Get(3)
+                        if (-not $cmdId -or $null -eq $jobGuid) { continue }
+                        $job = $null
+                        if ($FakeScript) {
+                            if ($null -ne $rjMgr) { $job = $rjMgr.FindByUUID($jobGuid) }
+                            if ($null -ne $job) {
+                                $schedObj = $job.Schedule
+                                $schedItem = [pscustomobject]@{
+                                    commandId = $cmdId
+                                    presentation = $cmdPres
+                                    enabled = [bool]$job.Enabled
+                                    scheduleData = [string]$connection.ValueToStringInternal($schedObj)
+                                    scheduleText = [string]$connection.String($schedObj)
+                                }
+                                if (-not $schedulesByRef.ContainsKey($refId)) { $schedulesByRef[$refId] = New-Object System.Collections.Generic.List[object] }
+                                $schedulesByRef[$refId].Add($schedItem)
+                            }
+                        }
+                        else {
+                            $job = $comTypeSch.InvokeMember('НайтиПоУникальномуИдентификатору', 'InvokeMethod', $null, $rjMgr, @($jobGuid))
+                            if ($null -ne $job) {
+                                $schedObj = $comTypeSch.InvokeMember('Расписание', 'GetProperty', $null, $job, $null)
+                                $enabledVal = [bool]($comTypeSch.InvokeMember('Использование', 'GetProperty', $null, $job, $null))
+                                $schedData = [string]$connection.ValueToStringInternal($schedObj)
+                                $schedText = [string]$connection.String($schedObj)
+                                $schedItem = [pscustomobject]@{
+                                    commandId = $cmdId
+                                    presentation = $cmdPres
+                                    enabled = $enabledVal
+                                    scheduleData = $schedData
+                                    scheduleText = $schedText
+                                }
+                                if (-not $schedulesByRef.ContainsKey($refId)) { $schedulesByRef[$refId] = New-Object System.Collections.Generic.List[object] }
+                                $schedulesByRef[$refId].Add($schedItem)
+                            }
+                        }
+                    }
+                }
+                catch { }
+                foreach ($entry in $found) {
+                    if ($schedulesByRef.ContainsKey($entry.Ref)) { $entry.Schedules = @($schedulesByRef[$entry.Ref].ToArray()) }
+                }
+            }
         }
         finally {
             foreach ($comObject in @($connection, $connector)) {
@@ -2070,7 +2131,7 @@ function Export-Processings {
     }
     $progressTitle = "Читаю внешние отчёты и обработки из $BaseName"
     if ($ForGit) { $progressTitle += ' для сверки с Git' }
-    $call = Invoke-UiBackground -ProgressTitle $progressTitle -Script $reader -Arguments @((Get-ComConnectionLine $BaseName $User $Password), $Dir, $script:FakeComScript, [string]$env:CI_FAKE_COM, [bool]$All, [bool]($All -or $WithDates), $excludedProcessings) `
+    $call = Invoke-UiBackground -ProgressTitle $progressTitle -Script $reader -Arguments @((Get-ComConnectionLine $BaseName $User $Password), $Dir, $script:FakeComScript, [string]$env:CI_FAKE_COM, [bool]$All, [bool]($All -or $WithDates), $excludedProcessings, [bool]$WithSchedules) `
         -Title ("Выгрузить обработки {0}" -f $BaseName) -TimeoutSec ($comTimeoutSec * 3)
     $message = $call.Error
     if ($Password -and $message) { $message = $message.Replace($Password, '***') }
@@ -2158,7 +2219,7 @@ function Invoke-ProdProcessing {
     # именем объекта обновляется, иначе добавляется новый); прежняя версия до записи ложится в old.b64 папки
     # OutDir, без неё обработка не заменяется. File - сам .epf/.erf, TextFile - уже base64 (откат из old.b64).
     # unregepf: снять обработку - по имени объекта и ссылке элемента вместе.
-    param([string]$Mode, [string]$OutDir, [string]$File = '', [string]$TextFile = '', [string]$Name, [string]$Ref = '', [string]$Title, [string]$GuardVersion = '', [string]$ExpectedHash = '', [string]$ExpectedTargetHash = '')
+    param([string]$Mode, [string]$OutDir, [string]$File = '', [string]$TextFile = '', [string]$Name, [string]$Ref = '', [string]$Title, [string]$GuardVersion = '', [string]$ExpectedHash = '', [string]$ExpectedTargetHash = '', $NewMeta = $null)
     $null = Get-BaseInfo $deployLink $script:ProdBase $script:ProdUser $script:ProdPassword
     New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
     $parts = New-Object System.Collections.Generic.List[string]
@@ -2184,6 +2245,11 @@ function Invoke-ProdProcessing {
         elseif ($GuardVersion) { $parts.Add(("guardfile={0}|{1}" -f $GuardVersion, $newB64)) }
         else { $parts.Add(("file={0}" -f $newB64)) }
         # ** Хлебников С.Ю. 20261124 конец
+        if ($null -ne $NewMeta) {
+            $metaFile = Join-Path $OutDir 'new-meta.json'
+            [System.IO.File]::WriteAllText($metaFile, (ConvertTo-Json -InputObject $NewMeta -Depth 8 -Compress), (New-Object System.Text.UTF8Encoding($false)))
+            $parts.Add(("newmeta={0}" -f $metaFile))
+        }
     }
     if ($Ref) { $parts.Add(("ref={0}" -f $Ref)) }
     $resultFile = Join-Path $OutDir 'result.txt'
@@ -2309,6 +2375,7 @@ function Compare-Processings {
             RefAtComparison = $item.Ref; ExpectedTargetHash = 'absent'; Preselect = ($null -eq $prodItem)
             ObjName = $item.ObjName; Title = $item.Title; FileName = (Split-Path -Leaf $item.File); TempFile = $item.File
             TempHash = $item.Hash; TempVersion = $item.Version; ProdVersion = ''; ProdFile = ''; Status = 'new'; Text = 'новая'
+            Schedules = @((Get-JsonValue $item 'Schedules' @()))
         }
         if ($null -ne $prodItem) {
             $entry.ProdVersion = $prodItem.Version
@@ -7840,7 +7907,7 @@ else {
     $processingsPending = @()
     $skippedProcessings = New-Object System.Collections.Generic.List[string]
     Start-DeployPipelineStep -Id export-processings-temp
-    $tempProcExport = Export-Processings -WithDates -BaseName $script:TempBase -User $script:TempUser -Password $script:TempPassword -Dir (Join-Path $script:RunDir 'processings\temp')
+    $tempProcExport = Export-Processings -WithDates -WithSchedules -BaseName $script:TempBase -User $script:TempUser -Password $script:TempPassword -Dir (Join-Path $script:RunDir 'processings\temp')
     Complete-DeployPipelineStep -Id export-processings-temp -Status $(if ($tempProcExport.Ok) { 'done' } else { 'failed' })
     Start-DeployPipelineStep -Id export-processings-prod
     $prodProcExport = Export-Processings -WithDates -BaseName $script:ProdBase -User $script:ProdUser -Password $script:ProdPassword -Dir (Join-Path $script:RunDir 'processings\prod')
@@ -9190,7 +9257,17 @@ if (-not $failed -and $selectedProcessings.Count -gt 0) {
             $targetHash = $proc.ExpectedTargetHash
             $targetRef = $proc.RefAtComparison
         }
-        $session = Invoke-ProdProcessing -Mode 'regepf' -OutDir $procDir -File $proc.Source -TextFile $proc.SourceB64 -Name $proc.FileName -Ref $targetRef -Title $title -GuardVersion $guardVersion -ExpectedHash $expectedHash -ExpectedTargetHash $targetHash
+        $newMeta = $null
+        if ($mode -ne 'rollback' -and $targetHash -eq 'absent') {
+            $newMeta = [ordered]@{
+                schedules = @((Get-JsonValue $proc 'Schedules' @()))
+                notifyEmail = $newProcessingNotifyEmail
+                notifyUser = $newProcessingNotifyUser
+                prodBase = $script:ProdBase
+                tempBase = $script:TempBase
+            }
+        }
+        $session = Invoke-ProdProcessing -Mode 'regepf' -OutDir $procDir -File $proc.Source -TextFile $proc.SourceB64 -Name $proc.FileName -Ref $targetRef -Title $title -GuardVersion $guardVersion -ExpectedHash $expectedHash -ExpectedTargetHash $targetHash -NewMeta $newMeta
         # ** Хлебников С.Ю. 20261124 конец
         $values = $session.Values
         $proc.Ref = [string](Get-Setting $values 'ref' '')
@@ -9217,6 +9294,11 @@ if (-not $failed -and $selectedProcessings.Count -gt 0) {
         if ([string](Get-Setting $values 'check' '') -eq 'error') { $problems.Add(("не подключилась после записи: {0}" -f (Get-Setting $values 'checkerror' ''))) }
         foreach ($formError in $session.FormErrors) { $problems.Add(("форма не создаётся: {0}" -f $formError)) }
         $proc.Problems = $problems.ToArray()
+        $proc | Add-Member -NotePropertyName NeedsSetup -NotePropertyValue ([string](Get-Setting $values 'needssetup' '') -eq '1') -Force
+        $proc | Add-Member -NotePropertyName SetupReason -NotePropertyValue ([string](Get-Setting $values 'setupreason' '')) -Force
+        $proc | Add-Member -NotePropertyName SchedulesApplied -NotePropertyValue ([string](Get-Setting $values 'schedulesapplied' '')) -Force
+        $proc | Add-Member -NotePropertyName NotifyMail -NotePropertyValue ([string](Get-Setting $values 'notifymail' '')) -Force
+        $proc | Add-Member -NotePropertyName NotifyTask -NotePropertyValue ([string](Get-Setting $values 'notifytask' '')) -Force
         $what = 'обновлена'
         if ($proc.IsNew -eq 'yes') { $what = 'добавлена' }
         $oldVerText = if ($proc.OldVersion) { $proc.OldVersion } else { '-' }
@@ -9231,6 +9313,18 @@ if (-not $failed -and $selectedProcessings.Count -gt 0) {
             $shortLine = "[OK  ] {0} · {1}{2} (форм: {3})" -f $title, $what, $shortVer, $formsCount
             Write-UiStyled -Text $shortLine -Color 'Green'
             if ($null -ne $script:DeployReport) { Add-GateOperationLine -Context $script:DeployReport -Text $shortLine }
+        }
+        if ($proc.NeedsSetup) {
+            $setupBanner = "[!] НУЖНА НАСТРОЙКА: {0} - новая обработка в {1} ({2})" -f $title, $script:ProdBase, $proc.SetupReason
+            Write-Line $setupBanner 'Yellow'
+            if ($proc.SchedulesApplied) { Write-Line ("    расписание из {0}: {1}" -f $script:TempBase, $proc.SchedulesApplied) 'Yellow' }
+            Write-Line ("    настройки (ХранилищеОбщихНастроек) из {0} не переносились - открой и проверь обработку в {1}" -f $script:TempBase, $script:ProdBase) 'Yellow'
+            if ($proc.NotifyMail) { Write-Line ("    письмо 1С: {0}" -f $proc.NotifyMail) 'DarkGray' }
+            if ($proc.NotifyTask) { Write-Line ("    задача 1С: {0}" -f $proc.NotifyTask) 'DarkGray' }
+            if ($null -ne $script:DeployReport) {
+                Add-GateOperationLine -Context $script:DeployReport -Text $setupBanner
+                if ($proc.SchedulesApplied) { Add-GateOperationLine -Context $script:DeployReport -Text ("  расписание из {0}: {1}" -f $script:TempBase, $proc.SchedulesApplied) }
+            }
         }
         Complete-DeployPipelineStep -Id $objectStep
     }
@@ -9754,6 +9848,13 @@ if ($touchedProcessings.Count -gt 0) {
         $what = 'обновлена'
         if ($proc.IsNew -eq 'yes') { $what = 'добавлена новым элементом справочника' }
         [void]$html.Append(('<p>{0}</p>' -f (ConvertTo-Html ('{0}, версия {1} → {2}' -f $what, $proc.OldVersion, $proc.NewVersion))))
+        if (Get-JsonValue $proc 'NeedsSetup' $false) {
+            [void]$html.Append('<div style="border:2px solid #d35400;padding:8px 12px;margin:8px 0;background:#fef5e7">')
+            [void]$html.Append(('<p style="color:#d35400;margin:0"><b>Требуется настройка новой обработки:</b> {0}</p>' -f (ConvertTo-Html ([string](Get-JsonValue $proc 'SetupReason' '')))))
+            $apSched = [string](Get-JsonValue $proc 'SchedulesApplied' '')
+            if ($apSched) { [void]$html.Append(('<p style="margin:4px 0 0 0">Расписание перенесено из {0}: {1}</p>' -f (ConvertTo-Html $script:TempBase), (ConvertTo-Html $apSched))) }
+            [void]$html.Append('<p style="margin:4px 0 0 0">Настройки из тестовой базы не переносились — проверь карточку и настройки в рабочей базе.</p></div>')
+        }
         if (@($proc.Problems).Count -gt 0) {
             [void]$html.Append('<p style="color:#c0392b">После записи:</p><ul>')
             foreach ($problem in @($proc.Problems)) { [void]$html.Append(('<li>{0}</li>' -f (ConvertTo-Html $problem))) }
@@ -9917,6 +10018,11 @@ if ($riskAccepted) { $summary.Add(('Несмотря на гейт: ' + ($gateRi
 if ($riskReason) { $summary.Add(('Причина выпуска: ' + $riskReason)) }
 $summary.Add(('Расширения: ' + (@($selected | ForEach-Object { $_.Name }) -join ', ')))
 if ($selectedProcessings.Count -gt 0) { $summary.Add(('Внешние обработки: ' + (@($touchedProcessings | ForEach-Object { $_.ObjName }) -join ', '))) }
+foreach ($sp in @($touchedProcessings | Where-Object { (Get-JsonValue $_ 'NeedsSetup' $false) })) {
+    $line = '[!] Настроить новую обработку {0}: {1}' -f $sp.ObjName, (Get-JsonValue $sp 'SetupReason' '')
+    if (Get-JsonValue $sp 'SchedulesApplied' '') { $line += ' | расписание: ' + $sp.SchedulesApplied }
+    $summary.Add($line)
+}
 foreach ($item in $light) { $summary.Add(('[{0}] {1}: {2}' -f $item.Status, $item.Name, $item.Text)) }
 $downtimeLine = Get-ProdDowntimeText
 if ($downtimeLine) { $summary.Add($downtimeLine) }
@@ -9955,7 +10061,10 @@ $recordProcessings = @(foreach ($proc in $touchedProcessings) {
         if (@($proc.Problems).Count -gt 0) { $procStatus = 'WARN' }
         [ordered]@{ name = $proc.ObjName; title = $proc.Title; fileName = $proc.FileName; action = $proc.Action; isNew = $proc.IsNew; ref = $proc.Ref
             cardRef = [string](Get-JsonValue $proc 'RefAtComparison' ''); newHash = [string](Get-JsonValue $proc 'TempHash' '')
-            oldVersion = $proc.OldVersion; newVersion = $proc.NewVersion; backup = $backupRelative; file = $fileRelative; status = $procStatus; problems = @($proc.Problems) }
+            oldVersion = $proc.OldVersion; newVersion = $proc.NewVersion; backup = $backupRelative; file = $fileRelative; status = $procStatus; problems = @($proc.Problems)
+            needsSetup = [bool](Get-JsonValue $proc 'NeedsSetup' $false); setupReason = [string](Get-JsonValue $proc 'SetupReason' '')
+            schedulesApplied = [string](Get-JsonValue $proc 'SchedulesApplied' ''); notifyMail = [string](Get-JsonValue $proc 'NotifyMail' '')
+            notifyTask = [string](Get-JsonValue $proc 'NotifyTask' '') }
     })
 if ($null -ne $script:DeployReport) {
     Add-GateOperationLine -Context $script:DeployReport -Text ($summary -join "`n")
@@ -10054,6 +10163,16 @@ if ($riskAccepted -and $outcome -eq 'updated') {
     if ($riskReason) { Write-Line ("  причина выпуска: {0}" -f $riskReason) 'Red' }
     if ($null -ne $script:DeployReport) { Add-GateOperationLine -Context $script:DeployReport -Text ($gateRedItems -join "`n") }
     foreach ($item in @($gateRedItems | Select-Object -First 15)) { Write-Line ("  [КРАСН] {0}" -f $item) 'Red' }
+}
+$setupNeeded = @($touchedProcessings | Where-Object { (Get-JsonValue $_ 'NeedsSetup' $false) })
+if ($setupNeeded.Count -gt 0 -and $outcome -notin @('rolledBack', 'rollbackFailed')) {
+    Write-Host ''
+    Write-Line ("ВНИМАНИЕ — НОВЫЕ ОБРАБОТКИ ТРЕБУЮТ НАСТРОЙКИ И ПРОВЕРКИ В {0}:" -f $script:ProdBase) 'Yellow'
+    foreach ($sp in $setupNeeded) {
+        Write-Line ("  [!] {0} ({1}): {2}" -f $sp.Title, $sp.ObjName, (Get-JsonValue $sp 'SetupReason' '')) 'Yellow'
+        if (Get-JsonValue $sp 'SchedulesApplied' '') { Write-Line ("      расписание из {0}: {1}" -f $script:TempBase, $sp.SchedulesApplied) 'Yellow' }
+        Write-Line ("      настройки из {0} не переносились; проверь карточку в {1} (почта: {2}, задача: {3})" -f $script:TempBase, $script:ProdBase, (Get-NonEmpty (Get-JsonValue $sp 'NotifyMail' '') '-'), (Get-NonEmpty (Get-JsonValue $sp 'NotifyTask' '') '-')) 'Yellow'
+    }
 }
 
 # После отката: то же состояние - в temp, чтобы temp и рабочая не разошлись. Берутся те же резервные копии,
