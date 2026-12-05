@@ -1366,9 +1366,9 @@ if ($plainLoginTimeoutSec -lt 0) { $plainLoginTimeoutSec = 0 }
 $comTimeoutSec = [int](Get-Setting $cfg 'ComTimeoutSec' 300)
 # Сколько ждать один сеанс записи внешней обработки в справочник (regepf, unregepf).
 $processingTimeoutSec = [int](Get-Setting $cfg 'ProcessingTimeoutSec' 600)
-# За сколько дней читать журнал регистрации при сверке дат обработок (0 - пропускать UnloadEventLog, читать только регистр БСП).
-$processingEventLogDays = [int](Get-Setting $cfg 'ProcessingEventLogDays' 30)
-if ($processingEventLogDays -lt 0) { $processingEventLogDays = 0 }
+# Глубина ЖР при сверке дат обработок: auto (дней с последнего обновления рабочей базы, без истории 5), число дней или 0 (не читать ЖР).
+$processingEventLogDaysSetting = Get-Setting $cfg 'ProcessingEventLogDays' 'auto'
+$script:LastLoggedEventLogDays = $null
 # Способ получения разницы обработок в отчёте: git (через GitHub compare / ссылку, без 32 выгрузок), off (только версии/хэши) или designer (прежние выгрузки).
 $deployReportProcessingDiffRaw = Get-Setting $cfg 'DeployReportProcessingDiff' 'git'
 $deployReportProcessingDiff = if ($deployReportProcessingDiffRaw -is [bool]) {
@@ -1943,6 +1943,43 @@ function Get-DeployHistory {
     return $list.ToArray()
 }
 
+function Resolve-ProcessingEventLogDays {
+    # Авто-глубина ЖР: сколько дней рабочая база не обновлялась (минимум 1, без истории 5, верхний порог 90).
+    $raw = [string]$processingEventLogDaysSetting
+    $parsed = 0
+    if ($raw -and [int]::TryParse($raw.Trim(), [ref]$parsed)) {
+        return $(if ($parsed -le 0) { 0 } else { $parsed })
+    }
+    $targetVar = Get-Variable -Name deployTarget -ErrorAction SilentlyContinue
+    $targetId = if ($null -ne $targetVar -and $null -ne $targetVar.Value) { [string]$targetVar.Value.Identity } else { '' }
+    $lastAt = $null
+    foreach ($rec in @(Get-DeployHistory)) {
+        if ([string](Get-JsonValue $rec 'mode' '') -eq 'rollback') { continue }
+        $recTarget = [string](Get-JsonValue $rec 'target' '')
+        if ($targetId -and $recTarget -and $recTarget -cne $targetId) { continue }
+        $timeText = [string](Get-JsonValue $rec 'time' '')
+        if ($timeText) {
+            try { $lastAt = [datetime]::Parse($timeText, [System.Globalization.CultureInfo]::InvariantCulture); break } catch { }
+        }
+        $rid = [string](Get-JsonValue $rec 'runId' '')
+        if ($rid -match '^\d{8}-\d{6}$') {
+            try { $lastAt = [datetime]::ParseExact($rid, 'yyyyMMdd-HHmmss', $null); break } catch { }
+        }
+    }
+    $days = 5
+    $reason = 'история обновлений не найдена'
+    if ($null -ne $lastAt) {
+        $daysSince = ([datetime]::Today - $lastAt.Date).Days
+        $days = [Math]::Min(90, [Math]::Max(1, $daysSince))
+        $reason = "последнее обновление $($lastAt.ToString('yyyy-MM-dd'))"
+    }
+    if ($script:LastLoggedEventLogDays -ne $days) {
+        $script:LastLoggedEventLogDays = $days
+        Write-RunLog ("ЖР обработок: глубина {0} дн. ({1})" -f $days, $reason)
+    }
+    return $days
+}
+
 function Get-DeployModeText {
     param($Record)
     $mode = [string](Get-JsonValue $Record 'mode' '')
@@ -2110,8 +2147,11 @@ function New-ExportProcessingsTask {
         [string]$CacheDir = '',
         [string]$ReadActionRegister = '',
         [string[]]$ActionIds = @(),
-        [int]$EventLogDays = $processingEventLogDays
+        [int]$EventLogDays = -1
     )
+    if ($EventLogDays -lt 0) {
+        $EventLogDays = if (($All -or $WithDates) -and -not $HashesOnly -and -not $SkipProcessings) { Resolve-ProcessingEventLogDays } else { 0 }
+    }
     if (-not $HashesOnly -and -not $SkipProcessings) { New-Item -ItemType Directory -Path $Dir -Force | Out-Null }
     if ($CacheDir -and -not $HashesOnly -and -not $SkipProcessings) { New-Item -ItemType Directory -Path $CacheDir -Force | Out-Null }
     $reader = {
@@ -2561,7 +2601,7 @@ function Export-Processings {
         [string]$BaseName, [string]$User, [string]$Password, [string]$Dir,
         [switch]$All, [switch]$WithDates, [switch]$ForGit, [switch]$WithSchedules, [switch]$WithExtensionStates,
         [switch]$HashesOnly, [switch]$SkipProcessings, [string]$CacheDir = '',
-        [string]$ReadActionRegister = '', [string[]]$ActionIds = @(), [int]$EventLogDays = $processingEventLogDays
+        [string]$ReadActionRegister = '', [string[]]$ActionIds = @(), [int]$EventLogDays = -1
     )
     $desc = New-ExportProcessingsTask @PSBoundParameters
     $call = Invoke-UiBackground -ProgressTitle $desc.ProgressTitle -Script $desc.Task.Script -Arguments $desc.Task.Arguments `
@@ -2572,6 +2612,11 @@ function Export-Processings {
 function Export-ProcessingsPair {
     # Параллельное чтение temp и рабочей баз через COM за один интервал ожидания.
     param([hashtable]$TempParams, [hashtable]$ProdParams, [string]$ProgressTitle = '')
+    if (-not $TempParams.ContainsKey('EventLogDays') -and -not $ProdParams.ContainsKey('EventLogDays')) {
+        $autoDays = Resolve-ProcessingEventLogDays
+        $TempParams = $TempParams.Clone(); $TempParams['EventLogDays'] = $autoDays
+        $ProdParams = $ProdParams.Clone(); $ProdParams['EventLogDays'] = $autoDays
+    }
     $tDesc = New-ExportProcessingsTask @TempParams
     $pDesc = New-ExportProcessingsTask @ProdParams
     if (-not $ProgressTitle) { $ProgressTitle = ("Читаю расширения и обработки {0} и {1}" -f $tDesc.BaseName, $pDesc.BaseName) }

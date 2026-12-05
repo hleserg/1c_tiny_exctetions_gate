@@ -209,5 +209,47 @@
             $runLog = [System.IO.File]::ReadAllText((Join-Path (Get-DeployRecord $sb).Dir 'run.log'), $utf8)
             Check ($runLog.Contains('[CheckIgnore]')) 'проигнорированная строка должна остаться в run.log'
         }
+    },
+    @{
+        Name = 'deploy-perf-eventlog-auto-days'
+        Text = 'ProcessingEventLogDays=auto: без истории обновлений берёт 5 дней, при прошлом обновлении 3 дня назад ставит глубину 3 дн.'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name -Config $deployConfig.Clone()
+            $com = New-ComState -TempHash 'h2' -ProdHash 'h1' -TempProcessings @((New-PrintProcessing '2' 'печать v2')) -ProdProcessings @((New-PrintProcessing '1' 'печать v1'))
+            $r1 = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Fake @{ regepf = @(@{ status = 'done'; objversion = '2'; oldversion = '1' }) } -Com $com -Answers @(
+                @{ Kind = 'one'; Header = 'Обновление erp_base'; Item = '^Обновить все' },
+                @{ Kind = 'many'; Header = 'внешние обработки'; Indexes = @(0) },
+                $deployRiskAnswer, $deployNameAnswer)
+            Check-DeployCommon $r1
+            Check ($r1.ExitCode -eq 0) ("первый запуск: код {0}, ждали 0" -f $r1.ExitCode)
+            $rec1 = Get-DeployRecord $sb
+            $log1 = [System.IO.File]::ReadAllText((Join-Path $rec1.Dir 'run.log'), $utf8)
+            Check ($log1.Contains('ЖР обработок: глубина 5 дн.')) ("без истории ожидалась глубина 5 дн.; run.log:`n" + $log1)
+
+            Remove-Item -LiteralPath $rec1.Dir -Recurse -Force
+            Start-Sleep -Seconds 2
+            Reset-FakeState $sb
+            $ago = (Get-Date).AddDays(-3)
+            $agoId = $ago.ToString('yyyyMMdd-HHmmss')
+            $agoDir = Join-Path $sb ('deploy\' + $agoId)
+            New-Item -ItemType Directory -Path $agoDir -Force | Out-Null
+            $agoRec = @{
+                runId = $agoId; time = $ago.ToString('yyyy-MM-ddTHH:mm:ss'); base = 'erp_base'; tempBase = 'erp_temp_test'
+                target = $script:ProdTargetId; mode = '1'; outcome = 'updated'; rollbackOf = ''; user = ''; gate = $null
+                riskAccepted = $false; risks = @(); extensions = @(); processings = @(); light = @(); article = ''
+            }
+            [System.IO.File]::WriteAllText((Join-Path $agoDir 'deploy.json'), ($agoRec | ConvertTo-Json -Depth 4), $utf8)
+            $com2 = New-ComState -TempHash 'h3' -ProdHash 'h2' -TempProcessings @((New-PrintProcessing '3' 'печать v3')) -ProdProcessings @((New-PrintProcessing '2' 'печать v2'))
+            $r2 = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Fake @{ regepf = @(@{ status = 'done'; objversion = '3'; oldversion = '2' }) } -Com $com2 -Answers @(
+                @{ Kind = 'one'; Header = 'Обновление erp_base'; Item = '^Обновить все' },
+                @{ Kind = 'many'; Header = 'внешние обработки'; Indexes = @(0) },
+                $deployRiskAnswer, $deployNameAnswer)
+            Check-DeployCommon $r2
+            Check ($r2.ExitCode -eq 0) ("второй запуск: код {0}, ждали 0" -f $r2.ExitCode)
+            $rec2 = Get-DeployRecord $sb
+            $log2 = [System.IO.File]::ReadAllText((Join-Path $rec2.Dir 'run.log'), $utf8)
+            Check ($log2.Contains('ЖР обработок: глубина 3 дн.')) ("при давности 3 дн. ожидалась глубина 3 дн.; run.log:`n" + $log2)
+        }
     }
 )
