@@ -187,7 +187,7 @@ function Invoke-Script {
     # Запускает скрипт гейта в песочнице, как ci.exe: вывод читается построчно, на вопросы @@ui отвечают правила.
     # Com - состояние подставного COM (test\fakecom.ps1) для deploy.ps1; $null - без него. Состояние после
     # прогона и строки com.log - в ответе (ComState, ComLog); повторный запуск с $null продолжает то же состояние.
-    param([string]$Sandbox, [string]$Script = 'run.ps1', [string]$Arguments = '', [hashtable]$Fake = @{}, $Answers = @(), $Com = $null, [string]$StopAtProgress = '', [string]$StopAfterFile = '')
+    param([string]$Sandbox, [string]$Script = 'run.ps1', [string]$Arguments = '', [hashtable]$Fake = @{}, $Answers = @(), $Com = $null, [string]$StopAtProgress = '', [string]$StopAfterFile = '', [switch]$WaitForMenuNote)
     $channel = Join-Path $Sandbox 'chan'
     New-Item -ItemType Directory -Path $channel -Force | Out-Null
     $scenarioFile = Join-Path $Sandbox 'fake\scenario.json'
@@ -226,6 +226,7 @@ function Invoke-Script {
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
     $stopWatch = $null
     $timedOut = $false
+    $pendingMenu = $null
     while ($true) {
         $read = $process.StandardOutput.ReadLineAsync()
         while (-not $read.Wait(50)) {
@@ -242,6 +243,17 @@ function Invoke-Script {
             (-not $StopAfterFile -or [IO.File]::Exists((Join-Path $Sandbox $StopAfterFile)))) {
             $stopWatch = [Diagnostics.Stopwatch]::StartNew()
             [IO.File]::WriteAllText((Join-Path $channel 'stop'), 'stop')
+        }
+        if ($WaitForMenuNote -and $message.kind -eq 'one' -and $message.header -like 'Гейт расширений:*') {
+            # Имитируем оператора, который остался в первом меню и хочет воспользоваться предложением.
+            $WaitForMenuNote = $false
+            $pendingMenu = $message
+            [IO.File]::WriteAllText((Join-Path $channel 'menu-visible'), '1')
+            continue
+        }
+        if ($message.kind -eq 'menu-note' -and $null -ne $pendingMenu -and $pendingMenu.id -eq $message.id) {
+            $message = $pendingMenu
+            $pendingMenu = $null
         }
         if (@('one', 'many', 'confirm', 'text', 'view') -notcontains [string]$message.kind) { continue }
         $questions.Add(('{0}: {1}' -f $message.kind, $message.header))
@@ -7476,16 +7488,69 @@ $card.use = 'Отключена'
     },
     @{
         Name = 'menu-startup-update'
-        Text = 'при запуске ci предлагается новая версия; отказ оставляет обычное меню и не ставит комплект'
+        Text = 'главное меню доступно до ответа GitHub; обновление предлагается без перехвата ввода и устанавливается только после согласия'
         Run = {
             param($Name)
-            $sb = New-Sandbox $Name -Config @{ UpdateRepo = 'owner/repo'; GitHubTokenPassFile = 'secrets\github.txt' }
+            $sb = New-Sandbox $Name -Config @{ UpdateRepo = 'owner/repo'; GitHubTokenPassFile = 'secrets\github.txt'; RunFilesRepo = 'owner/private'; PublishOperations = $true }
+            Disable-TestOperationSender $sb
             $null = New-FakeGateRelease -Sandbox $sb -Name $Name
+            # Сервер отвечает только после первого меню. Синхронный запуск здесь воспроизводимо проигрывает.
+            $updatePath = Join-Path $sb 'update.ps1'
+            $original = [IO.File]::ReadAllText($updatePath)
+            $barrier = @'
+if ($env:CI_FAKE_HTTP) {
+            [IO.File]::WriteAllText((Join-Path $Root 'chan\query-started'), '1')
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            while (-not [IO.File]::Exists((Join-Path $Root 'chan\menu-visible'))) {
+                if ($watch.Elapsed.TotalSeconds -ge 10) {
+                    [IO.File]::WriteAllText((Join-Path $Root 'chan\query-expired'), '1')
+                    throw 'Гейт ждёт ответ GitHub до первого меню.'
+                }
+                Start-Sleep -Milliseconds 20
+            }
+'@
+            [IO.File]::WriteAllText($updatePath, $original.Replace('if ($env:CI_FAKE_HTTP) {', $barrier), $utf8Bom)
             $r = Invoke-Script -Sandbox $sb -Arguments '-CheckUpdate' -Answers @(
-                @{ Kind = 'confirm'; Header = 'Доступен гейт'; Yes = $false },
+                @{ Kind = 'one'; Header = 'Гейт расширений'; Item = '^Выход$'; BeforeAnswer = {
+                    $watch = [Diagnostics.Stopwatch]::StartNew()
+                    while (-not [IO.File]::Exists((Join-Path $sb 'chan\query-started')) -and $watch.Elapsed.TotalSeconds -lt 8) { Start-Sleep -Milliseconds 20 }
+                } })
+            Check ($r.ExitCode -eq 0 -and $r.Questions.Count -eq 1 -and [IO.File]::Exists((Join-Path $sb 'chan\query-started')) -and
+                -not [IO.File]::Exists((Join-Path $sb 'chan\query-expired'))) 'выход в первом меню дождался сети или прервался'
+            $menuUpdate = @{ Kind = 'one'; Header = 'Гейт расширений'; Item = '^Обновить гейт из GitHub' }
+            $r = Invoke-Script -Sandbox $sb -Arguments '-CheckUpdate' -WaitForMenuNote -Answers @(
+                $menuUpdate, @{ Kind = 'one'; Header = 'Доступен гейт'; Item = '^Позже' },
                 @{ Kind = 'one'; Header = 'Гейт расширений'; Item = '^Выход$' })
-            Check ($r.UnusedAnswers -eq 0 -and $r.Unexpected.Count -eq 0) ('неверный порядок вопросов: ' + ($r.Unexpected -join ' | '))
+            Check ($r.ExitCode -eq 0 -and $r.UnusedAnswers -eq 0 -and $r.Unexpected.Count -eq 0) ('неверный порядок вопросов: ' + ($r.Unexpected -join ' | '))
+            Check (@($r.Output | Where-Object { $_ -match '"menu-note"' -and $_ -match '20991231\.000000' }).Count -eq 1) 'уведомление не пришло в открытое меню'
+            $events = @(Read-TestEntryEvents $sb 'update-gate')
+            Check (@($events | Where-Object { $_.event -eq 'finish' -and $_.status -eq 'available' }).Count -eq 1) 'у фоновой проверки нет итога available'
+            Check (@($events | Where-Object { $_.event -eq 'finish' -and $_.status -eq 'cancelled' }).Count -ge 1) 'отказ от предложения не попал в журнал'
             Check (-not (Test-Path -LiteralPath (Join-Path $sb 'installed-marker.txt'))) 'комплект установлен после отказа'
+            $req = Join-Path $sb 'fake-http\requests.log'
+            if ([IO.File]::Exists($req)) { [IO.File]::Delete($req) }
+            $r = Invoke-Script -Sandbox $sb -Arguments '-CheckUpdate' -WaitForMenuNote -Answers @(
+                $menuUpdate, @{ Kind = 'one'; Header = 'Доступен гейт'; Item = '^Обновить до 20991231' },
+                @{ Kind = 'one'; Header = 'Гейт обновлён'; Item = '^Закрыть ci' })
+            Check ($r.ExitCode -eq 0 -and $r.UnusedAnswers -eq 0 -and $r.Unexpected.Count -eq 0) 'не пройден путь подтверждения и перезапуска'
+            Check (Test-Path -LiteralPath (Join-Path $sb 'installed-marker.txt')) 'явное согласие не установило предложенную версию'
+            if ([IO.File]::Exists($req)) { Check (@([IO.File]::ReadAllLines($req) -match 'releases\?per_page').Count -eq 1) 'предложенный релиз запросили повторно' }
+
+            # Между обнаружением версии и нажатием m оператор сменил профиль в отдельном сеансе.
+            [IO.File]::Delete((Join-Path $sb 'installed-marker.txt'))
+            $cfgPath = Join-Path $sb 'config.psd1'
+            $cfgOriginal = [IO.File]::ReadAllText($cfgPath)
+            $r = Invoke-Script -Sandbox $sb -Arguments '-CheckUpdate' -WaitForMenuNote -Answers @(
+                @{ Kind = 'one'; Header = 'Гейт расширений'; Item = '^Обновить гейт'; BeforeAnswer = {
+                    [IO.File]::WriteAllText($cfgPath, $cfgOriginal.Replace('owner/repo', 'owner/changed'), $utf8Bom)
+                } },
+                @{ Kind = 'one'; Header = 'Результат - выше'; Index = 0 },
+                @{ Kind = 'one'; Header = 'Гейт расширений'; Item = '^Выход$' })
+            Check ($r.ExitCode -eq 0 -and $r.UnusedAnswers -eq 0 -and $r.Unexpected.Count -eq 0 -and ($r.Output -join ' ') -match 'Предложение обновления устарело') 'смена профиля не остановила ранее найденный релиз'
+            Check (-not [IO.File]::Exists((Join-Path $sb 'installed-marker.txt'))) 'после смены профиля установлен прежний комплект'
+            $r = Invoke-Script -Sandbox $sb -Arguments '-CheckUpdate' -WaitForMenuNote -Answers @(
+                @{ Kind = 'one'; Header = 'Гейт расширений'; Item = '^Выход$' })
+            Check ($r.ExitCode -eq 0 -and $r.Questions.Count -eq 1 -and @($r.Output | Where-Object { $_ -match '"menu-note"' -and $_ -match 'Не удалось проверить' }).Count -eq 1) 'ошибка сети прервала меню или не была показана'
             $off = New-Sandbox ($Name + '-off') -Config @{ CheckUpdatesOnStartup = $false; UpdateRepo = 'owner/repo'; GitHubTokenPassFile = 'secrets\github.txt' }
             $release = New-FakeGateRelease -Sandbox $off -Name ($Name + '-off')
             $r = Invoke-Script -Sandbox $off -Arguments '-CheckUpdate' -Answers @(
@@ -7520,6 +7585,12 @@ $card.use = 'Отключена'
             Check ($r.Unexpected.Count -eq 0) ("неожиданные вопросы: " + ($r.Unexpected -join ' | '))
             Check ($r.UnusedAnswers -eq 0) ("тест ждал вопросов, а их не было: {0}" -f $r.UnusedAnswers)
             Check (@($r.Output | Where-Object { $_ -match '^Остановлено: |ParserError' }).Count -eq 0) 'скрипт упал'
+            $events = @($r.Output | Where-Object { $_.StartsWith('@@ui:') } | ForEach-Object { $_.Substring(5) | ConvertFrom-Json })
+            $installSteps = @($events | Where-Object { $_.kind -eq 'progress' -and $_.title -eq 'Обновление гейта' })
+            Check ((@($installSteps | ForEach-Object { $_.done }) -join ',') -eq '0,1,2,3') 'на экране должны смениться четыре этапа установки'
+            Check (@($installSteps | Where-Object { $_.total -ne 4 -or -not $_.detail }).Count -eq 0) 'у каждого этапа есть название и общее количество'
+            $lastStep = [array]::IndexOf($events, ($installSteps | Select-Object -Last 1))
+            Check ($lastStep -ge 0 -and @($events | Select-Object -Skip ($lastStep + 1) | Where-Object { $_.kind -eq 'progress-end' }).Count -gt 0) 'после установки индикатор должен исчезнуть'
             Check (Test-Path -LiteralPath (Join-Path $sb 'installed-marker.txt')) 'установщик комплекта не запускался'
             $closes = & $getCloses $r
             Check ($closes.Count -eq 1) ("событий close для ci.exe {0}, ждали 1" -f $closes.Count)

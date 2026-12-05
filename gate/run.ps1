@@ -5010,8 +5010,9 @@ if ($showMainMenu -and (Test-OperationEnabled $cfg)) { Start-OperationSender $cf
 if (-not ($Tests -or $SelfCheckGroup)) { Invoke-RunPublish -Pending } # ** Хлебников С.Ю. 20261120 служебные запуски не публикуются
 
 function Invoke-MenuUpdate {
-    param([switch]$Startup)
-    $updateArgs = @{ Startup = $Startup.IsPresent; Config = $configPath }
+    param($MenuOffer = $null)
+    $updateArgs = @{ Config = $configPath }
+    if ($MenuOffer) { $updateArgs['MenuOffer'] = $MenuOffer }
     if ($UiChannel) { $updateArgs['UiChannel'] = $UiChannel }
     & (Join-Path $Root 'update.ps1') @updateArgs
     $updateCode = $LASTEXITCODE
@@ -5032,10 +5033,40 @@ function Invoke-MenuUpdate {
     }
 }
 
+function Write-MenuUpdateNote {
+    param($State, [int]$QuestionId)
+    if (-not $State.Checked) {
+        try {
+            if (-not $State.Worker) {
+                # Собственный runspace читает каталог. Результат с адресом комплекта остаётся в памяти гейта.
+                $State.Worker = [PowerShell]::Create()
+                $null = $State.Worker.AddCommand((Join-Path $Root 'update.ps1')).AddParameter('Config', $configPath).AddParameter('Startup').AddParameter('ProbeOnly')
+                $State.Task = $State.Worker.BeginInvoke()
+            }
+            if (-not $State.Task.IsCompleted) { return $false }
+            $result = @($State.Worker.EndInvoke($State.Task))
+            if ($State.Worker.HadErrors -or $result.Count -ne 1) { throw 'Проверка релизов не завершилась.' }
+            $State.Offer = $result[0].Offer
+            if ($State.Offer) {
+                $State.Note = 'Доступна версия {0}. Нажмите m, чтобы обновить гейт.' -f $State.Offer.Release.Version
+            }
+        } catch { $State.Note = 'Не удалось проверить обновления. Нажмите m, чтобы повторить проверку.' }
+        if ($State.Worker) { $State.Worker.Dispose(); $State.Worker = $null }
+        $State.Checked = $true
+    }
+    if ($State.Note) { Send-UiEvent @{ kind = 'menu-note'; id = $QuestionId; detail = $State.Note } }
+    if (-not $State.Offer) { $State.Note = '' }
+    return $true
+}
+
 # Меню - при запуске без ключей (ключ -UiChannel от ci.exe не в счёт).
 if ($showMainMenu) {
     $choice = ''
-    if ($CheckUpdate -and $UiChannel -and (Get-Setting $cfg 'CheckUpdatesOnStartup' $true) -and [string](Get-Setting $cfg 'UpdateRepo' '')) { Invoke-MenuUpdate -Startup }
+    $startupCheck = @{ Checked = $false; Worker = $null; Task = $null; Offer = $null; Note = '' }
+    $menuIdle = $null
+    if ($CheckUpdate -and $UiChannel -and (Get-Setting $cfg 'CheckUpdatesOnStartup' $true) -and [string](Get-Setting $cfg 'UpdateRepo' '')) {
+        $menuIdle = { param($questionId) Write-MenuUpdateNote $startupCheck $questionId }
+    }
     # Слоты меню: порядок строк - порядок пунктов на экране, у пункта - группа и своя клавиша. Клавиша не зависит от
     # того, какие условные пункты сейчас показаны (inbox пуст, прогон зелёный, подготовки нет): «d» - всегда
     # «Обновить рабочую базу». Новый пункт меню - новая строка здесь (клавиши - из 1-9, a-z, без повторов).
@@ -5050,6 +5081,7 @@ if ($showMainMenu) {
         @('cmpext', 'Сравнить и забрать', 'g'), @('cmpepf', 'Сравнить и забрать', 'h'), @('pullext', 'Сравнить и забрать', 'i'),
         @('pullepf', 'Сравнить и забрать', 'j'), @('gitprod', 'Сравнить и забрать', 'k'),
         @('settings', 'Гейт', 'l'), @('update', 'Гейт', 'm'), @('stats', 'Гейт', 'n'), @('comcheck', 'Гейт', 'o'), @('exit', 'Гейт', 'p'))
+    try {
     while ($true) {
         # inbox - заново на каждом круге меню: «Подтянуть из рабочей» кладёт туда новое.
         $inboxList = New-Object System.Collections.Generic.List[object]
@@ -5199,7 +5231,7 @@ if ($showMainMenu) {
             $slotNames = @($menuSlots | ForEach-Object { $_[0] })
             throw ('у пункта меню нет слота в $menuSlots: {0}' -f (@($menu | Where-Object { $slotNames -notcontains $_.Key } | ForEach-Object { $_.Key }) -join ', '))
         }
-        $picked = Select-UiOne -Header ("Гейт расширений: {0} на {1}" -f $script:Base, $script:Server) -Items @($menuShown | ForEach-Object { $_.Label }) -Notes $notes -Sections $menuSections.ToArray() -Keys $menuKeys.ToArray() -Hints @($menuShown | ForEach-Object { [string]$_.Hint })
+        $picked = Select-UiOne -MainMenu -OnIdle $menuIdle -Header ("Гейт расширений: {0} на {1}" -f $script:Base, $script:Server) -Items @($menuShown | ForEach-Object { $_.Label }) -Notes $notes -Sections $menuSections.ToArray() -Keys $menuKeys.ToArray() -Hints @($menuShown | ForEach-Object { [string]$_.Hint })
         if ($picked -lt 0) { $choice = 'exit' } else { $choice = $menuShown[$picked].Key }
         if ($choice -eq 'exit') { Write-Host 'Выход.'; Send-UiClose; exit 0 }
         # Экран ci.exe - с чистого листа: шаги и вердикт прошлого действия не должны висеть над следующим.
@@ -5335,8 +5367,11 @@ if ($showMainMenu) {
             # update.ps1: релизы GitHub, выбрать, поставить. Код 10 - поставлен: скрипты и ci.exe на диске уже новые,
             # а работают прежние. Меню здесь больше не открывается: в ci.exe - перезапустить его или закрыть (событие
             # close, новый ci.exe - в этом же окне), в консоли - выйти.
-            Invoke-MenuUpdate
-            Wait-UiAcknowledge
+            $menuIdle = $null
+            $offer = $startupCheck.Offer
+            $startupCheck.Offer = $null
+            Invoke-MenuUpdate -MenuOffer $offer
+            if (-not $offer -or $LASTEXITCODE -ne 0) { Wait-UiAcknowledge }
             continue
         }
         if ($choice -eq 'settings') {
@@ -5387,6 +5422,11 @@ if ($showMainMenu) {
             }
         }
         # ** Хлебников С.Ю. 20261124 конец
+    }
+    } finally {
+        if ($startupCheck.Worker) {
+            try { $startupCheck.Worker.Stop() } finally { $startupCheck.Worker.Dispose() }
+        }
     }
 
     if ($choice -eq 'kit') {

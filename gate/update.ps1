@@ -17,6 +17,8 @@ param(
     [string]$Tag = '',
     [switch]$Latest,
     [switch]$Startup,
+    [switch]$ProbeOnly,
+    $MenuOffer = $null,
     [switch]$List,
     [string]$Config = '',
     [string]$UiChannel = ''
@@ -292,10 +294,21 @@ function Get-FileSha256 {
     return (-join @($hash | ForEach-Object { $_.ToString('x2') }))
 }
 
+# Порядок в журнале включает поиск релизов. Полоса установки начинается после согласия оператора.
+function Write-UpdateInstallStep {
+    param([string]$Title, [int]$Completed, [Diagnostics.Stopwatch]$Watch)
+    if ($UiChannel) {
+        Send-UiEvent @{ kind='progress'; title='Обновление гейта'; detail=$Title;
+            done=$Completed; total=4; elapsed=[int]$Watch.Elapsed.TotalSeconds }
+    }
+    Write-OperationEvent $updateOperation 'step' @{title=$Title;step=($Completed + 2);total=5}
+}
+
 function Install-GateRelease {
     # Скачать комплект релиза, проверить, распаковать в updates\<тег> и поставить его install.ps1 в эту папку.
     param($Release, [string]$Token)
-    Write-OperationEvent $updateOperation 'step' @{title='Скачивание комплекта';step=2;total=5}
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    Write-UpdateInstallStep 'Скачивание комплекта' 0 $watch
     $updates = Join-Path $Root 'updates'
     $dir = Join-Path $updates $Release.Tag
     if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
@@ -304,14 +317,14 @@ function Install-GateRelease {
     Write-UiStyled -Text ("Скачиваю {0} ({1:N1} МБ)..." -f $Release.AssetName, ($Release.Size / 1MB)) -Color 'DarkGray'
     try { $null = Invoke-UpdateHttp -Url $Release.AssetUrl -Accept 'application/octet-stream' -Token $Token -OutFile $zip }
     catch { throw ("Скачивание {0} прервано. Проверьте доступ к файлу релиза и право записи в {1}, затем повторите обновление. {2}" -f $Release.AssetName, $dir, $_.Exception.Message) }
-    Write-OperationEvent $updateOperation 'step' @{title='Проверка комплекта';step=3;total=5}
+    Write-UpdateInstallStep 'Проверка комплекта' 1 $watch
     if ($Release.Digest -match '^sha256:([0-9a-fA-F]{64})$') {
         $expected = $Matches[1].ToLowerInvariant()
         $actual = Get-FileSha256 $zip
         if ($actual -ne $expected) { throw ("Контрольная сумма SHA-256 файла {0} не совпала. Получено {1}, в релизе {2}. Установщик не запускался. Скачайте комплект повторно через обновление гейта. Если суммы снова различаются, передайте их автору релиза." -f $Release.AssetName, $actual, $expected) }
         Write-UiStyled -Text 'Контрольная сумма совпала.' -Color 'Green'
     }
-    Write-OperationEvent $updateOperation 'step' @{title='Распаковка комплекта';step=4;total=5}
+    Write-UpdateInstallStep 'Распаковка комплекта' 2 $watch
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $unpacked = Join-Path $dir 'kit'
     try { [System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $unpacked, [System.Text.Encoding]::UTF8) }
@@ -323,7 +336,7 @@ function Install-GateRelease {
     # Во время скачивания или распаковки оператор мог нажать «Стоп». Файлы установленной версии пока целы.
     Test-UiStop
     # Работающий ci.exe заменить нельзя, а переименовать - можно: новый ляжет рядом, старый уйдёт при следующем обновлении.
-    Write-OperationEvent $updateOperation 'step' @{title='Установка комплекта';step=5;total=5}
+    Write-UpdateInstallStep 'Установка комплекта' 3 $watch
     $exe = Join-Path $Root 'ci.exe'
     if (Test-Path -LiteralPath $exe) {
         $old = Join-Path $Root 'ci.exe.old'
@@ -368,7 +381,7 @@ try {
     $updateOperation = Start-GateOperation $cfg $configPath 'update-gate'
     $script:UiOperation = $updateOperation
     Write-OperationEvent $updateOperation 'step' @{title='Поиск релизов гейта';step=1;total=5}
-    if (-not ($Startup -or $List)) { $updateReport = Start-GateOperationReport -Operation 'update-gate' -Config $configPath }
+    if (-not ($Startup -or $ProbeOnly -or $List)) { $updateReport = Start-GateOperationReport -Operation 'update-gate' -Config $configPath }
     $installed = Get-InstalledVersion
     if ($installed) { $installedText = $installed }
     $repo = [string](Get-UpdateSetting $cfg 'UpdateRepo' '')
@@ -376,16 +389,45 @@ try {
     $api = [string](Get-UpdateSetting $cfg 'UpdateApi' 'https://api.github.com')
     $prefix = [string](Get-UpdateSetting $cfg 'UpdateTagPrefix' 'gate-')
     $token = Get-UpdateToken ([string](Get-UpdateSetting $cfg 'GitHubTokenPassFile' ''))
-    try { $catalog = Get-GateReleases -Api $api -Repo $repo -Prefix $prefix -Token $token }
-    catch { throw ("Не удалось получить список релизов {0}. Проверьте доступ к API GitHub и значения UpdateRepo и UpdateApi. Причина: {1}" -f $repo, $_.Exception.Message) }
+    if ($MenuOffer) {
+        # Предложение принадлежит этому профилю и установке. Загружать можно только Release Asset того же API.
+        $assetPrefix = $api.TrimEnd('/') + '/repos/' + $repo + '/releases/assets/'
+        $release = $MenuOffer.Release
+        if ($MenuOffer.Installed -cne $installed -or $MenuOffer.Repo -cne $repo -or $MenuOffer.Api -cne $api -or
+            $release.Version -cnotmatch '^\d{8}\.\d{6}\z' -or $release.Version -le $installed -or
+            $release.Tag -cne ($prefix + $release.Version) -or $release.Tag -cne [IO.Path]::GetFileName($release.Tag) -or
+            $release.AssetName -cnotmatch '^ci-gate_[\w.-]+\.zip\z' -or $release.AssetUrl -cnotmatch ('^' + [regex]::Escape($assetPrefix) + '[0-9]+\z')) {
+            throw 'Предложение обновления устарело или не соответствует профилю. Откройте список релизов заново.'
+        }
+        $targetVersion = $release.Version
+        $decision = Read-UiChoice -Header ('Доступен гейт {0}. Обновить сейчас?' -f $release.Version) -Keys @('1','2','3') -Labels @(
+            ('Обновить до {0}' -f $release.Version), 'Посмотреть изменения и выбрать релиз', 'Позже') -DefaultKey '3' -CancelKey '3'
+        if ($decision -eq '3') { exit 0 }
+        if ($decision -eq '1') { $catalog = @{ Releases = @($release); Warning = '' } }
+        else { $MenuOffer = $null }
+    }
+    if (-not $MenuOffer) {
+        try { $catalog = Get-GateReleases -Api $api -Repo $repo -Prefix $prefix -Token $token }
+        catch { throw ("Не удалось получить список релизов {0}. Проверьте доступ к API GitHub и значения UpdateRepo и UpdateApi. Причина: {1}" -f $repo, $_.Exception.Message) }
+    }
     $releases = $catalog.Releases
     if ($catalog.Warning) { Write-UiStyled -Text $catalog.Warning -Color 'Yellow' }
     if ($releases.Count -eq 0) { throw ("В {0} нет подходящего релиза с тегом {1}* и файлом ci-gate_*.zip. Сверьте UpdateRepo и UpdateTagPrefix с опубликованным комплектом." -f $repo, $prefix) }
     $newest = $releases[0]
+    if ($ProbeOnly) {
+        $offer = $null
+        $updateOutcome = 'unchanged'
+        if ($installed -and $newest.Version -gt $installed) {
+            $offer = @{ Installed = $installed; Repo = $repo; Api = $api; Release = $newest }
+            $updateOutcome = 'available'
+        }
+        return [pscustomobject]@{ Offer = $offer }
+    }
     if (-not $Startup) { Write-UiSection 'ОБНОВЛЕНИЕ ГЕЙТА' }
     Write-UiStyled -Text ("Гейт: установлен {0}, последний в {1} - {2}" -f $installedText, $repo, $newest.Version) -Color $(if ($installed -and $newest.Version -gt $installed) { 'Yellow' } else { 'Green' })
 
-    if ($Startup) {
+    if ($MenuOffer) { $chosen = $newest }
+    elseif ($Startup) {
         if ($installed -and $newest.Version -gt $installed) {
             $updateReport = Start-GateOperationReport -Operation 'update-gate' -Config $configPath -Launch $startupLaunch
             $targetVersion = $newest.Version
@@ -439,7 +481,8 @@ try {
         $targetVersion = $chosen.Version
         Add-GateOperationLine -Context $updateReport -Text ('Установка гейта: {0} → {1}.' -f $installedText, $targetVersion)
         Test-UiStop
-        Install-GateRelease -Release $chosen -Token $token
+        try { Install-GateRelease -Release $chosen -Token $token }
+        finally { if ($UiChannel) { Send-UiEvent @{ kind='progress-end' } } }
         $updateOutcome = 'updated'
         $updateResult = 'Гейт обновлён до {0}. Работает ещё прежний: новый - после перезапуска ci.' -f $chosen.Version
         Write-UiSection 'Обновление гейта' 'ok'
@@ -452,8 +495,9 @@ catch {
     if ($Startup -and $null -eq $updateReport) { $updateReport = Start-GateOperationReport -Operation 'update-gate' -Config $configPath -Launch $startupLaunch }
     if ($reason -ne 'остановлено из интерфейса ci.exe') { $updateOutcome = 'failed' }
     $updateResult = 'Обновление гейта прервано. {0}' -f $reason
-    Write-UiStyled -Text $updateResult -Color 'Red'
     $exitCode = 1
+    if ($ProbeOnly) { throw $updateResult }
+    Write-UiStyled -Text $updateResult -Color 'Red'
 }
 finally {
     if ($UiStopState.Stopping) { $updateOutcome = 'cancelled' }

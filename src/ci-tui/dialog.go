@@ -254,6 +254,9 @@ func (d *dialog) resize(width, height int) {
 // visibleRows - сколько пунктов списка влезает в окно.
 func (d *dialog) visibleRows() int {
 	rows := d.height - 10 - len(d.ev.Notes)
+	if d.ev.Kind == "one" && d.ev.Detail != "" {
+		rows -= len(wrapWords(d.ev.Detail, d.innerWidth()))
+	}
 	if rows < 3 {
 		rows = 3
 	}
@@ -385,15 +388,9 @@ func (d *dialog) Update(msg tea.Msg) tea.Cmd {
 				}
 			}
 		}
-		if d.cursor < d.offset {
-			d.offset = d.cursor
-		}
+		d.keepCursorVisible()
 		if d.armed != d.cursor {
 			d.armed = -1
-		}
-		// Заголовки групп занимают строки: окно считает windowEnd, а не число пунктов.
-		for d.offset < d.cursor && d.cursor >= d.windowEnd(d.offset) {
-			d.offset++
 		}
 	case "confirm":
 		switch s {
@@ -442,6 +439,15 @@ func (d *dialog) Update(msg tea.Msg) tea.Cmd {
 		}
 	}
 	return nil
+}
+
+func (d *dialog) keepCursorVisible() {
+	if d.cursor < d.offset {
+		d.offset = d.cursor
+	}
+	for d.offset < d.cursor && d.cursor >= d.windowEnd(d.offset) {
+		d.offset++
+	}
 }
 
 // toggle - поставить или снять отметку пункта i (пробел, щелчок мышью).
@@ -611,6 +617,9 @@ func (d *dialog) View() string {
 	}
 	b.WriteString(styleDialogTitle.Width(inner).Render(header))
 	b.WriteString("\n")
+	if d.ev.Kind == "one" && d.ev.Detail != "" {
+		b.WriteString(wrapBlock(d.ev.Detail, inner, styleAccent) + "\n")
+	}
 	if d.planNote != "" {
 		b.WriteString(wrapBlock(d.planNote, inner, styleDim) + "\n")
 	}
