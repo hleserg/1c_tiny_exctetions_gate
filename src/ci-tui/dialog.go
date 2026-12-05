@@ -227,6 +227,9 @@ func (d *dialog) sessionList() bool {
 
 func (d *dialog) resize(width, height int) {
 	d.width = width
+	if !d.docked() {
+		height-- // Последняя строка экрана отведена версии гейта.
+	}
 	if d.planNote != "" {
 		height -= len(wrapWords(d.planNote, d.innerWidth()))
 	}

@@ -247,12 +247,14 @@ type arcadeGame struct {
 	phase arcadePhase
 
 	// Триггеры пасхалки.
-	konamiIdx       int
-	konamiTTL       int
-	comboBreakTicks int
-	clickZone       string
-	clickCount      int
-	lastClick       time.Time
+	konamiIdx        int
+	konamiTTL        int
+	comboBreakTicks  int
+	runStarted       time.Time
+	resumeOnProgress bool
+	clickZone        string
+	clickCount       int
+	lastClick        time.Time
 
 	// Размеры арены и кеш кнопок для мыши.
 	arenaW   int
@@ -455,6 +457,7 @@ func (g *arcadeGame) yieldToGate() {
 
 // onGateVerdict - пока игра открыта, гейт вынес вердикт: ставим на паузу и показываем баннер.
 func (g *arcadeGame) onGateVerdict(verdict string) {
+	g.endKonamiRun()
 	if !g.open {
 		return
 	}
@@ -471,6 +474,7 @@ func (g *arcadeGame) onGateVerdict(verdict string) {
 
 // onGateExit - скрипт завершился, пока игра открыта.
 func (g *arcadeGame) onGateExit(code int, verdict string) {
+	g.endKonamiRun()
 	if !g.open {
 		return
 	}
@@ -501,8 +505,8 @@ func (g *arcadeGame) tickUI() {
 	}
 }
 
-// comboFooterHint - подсказка комбо в стиле файтингов на месте версии в правом нижнем углу.
-// Пустая строка — показывается штатная версия «ci ...».
+// comboFooterHint - подсказка комбо в стиле файтингов рядом с номером версии.
+// Пустая строка скрывает подсказку.
 func (g *arcadeGame) comboFooterHint() string {
 	switch g.konamiIdx {
 	case 1:
@@ -532,6 +536,9 @@ func (g *arcadeGame) comboFooterHint() string {
 
 // feedKonami - отслеживает Konami-код (↑↑↓↓←→←→ba / иф). Возвращает true при завершении кода.
 func (g *arcadeGame) feedKonami(msg tea.KeyMsg) bool {
+	if !g.acceptsKonami(time.Now()) {
+		return false
+	}
 	token := normalizeKonamiKey(msg)
 	if token == "" {
 		if g.konamiIdx >= 3 {

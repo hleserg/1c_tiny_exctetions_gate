@@ -139,6 +139,7 @@ func main() {
 		os.Exit(1)
 	}
 	if fm, ok := final.(model); ok {
+		fm.siteArcade.close()
 		if fm.running && fm.eng != nil {
 			// Вышли, пока скрипт работает (не должно быть: q при работе - остановка). Просим остановиться.
 			_ = fm.eng.requestStop()
