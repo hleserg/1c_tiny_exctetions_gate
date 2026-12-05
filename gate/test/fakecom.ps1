@@ -445,6 +445,27 @@ function New-FakeComConnection {
                 $result | Add-Member ScriptMethod IsEmpty { return $this.Empty }
                 return $result
             }
+            if ($this.Text -match 'ИЗ РегистрСведений\.(\w+) КАК Выполненные') {
+                $done = @((Get-FakeComList $baseState 'doneActions') | ForEach-Object { [string]$_ } | Select-Object -Unique)
+                $result = [pscustomobject]@{ Items = $done }
+                $result | Add-Member ScriptMethod IsEmpty { return ($this.Items.Count -eq 0) }
+                $result | Add-Member ScriptMethod Select {
+                    $rows = [pscustomobject]@{ Items = $this.Items; Index = -1; Действие = '' }
+                    $rows | Add-Member ScriptMethod Next {
+                        $this.Index++
+                        if ($this.Index -ge $this.Items.Count) { return $false }
+                        $this.Действие = [string]$this.Items[$this.Index]
+                        return $true
+                    }
+                    $rows | Add-Member ScriptMethod Get {
+                        param([int]$Index)
+                        if ($Index -eq 0) { return $this.Действие }
+                        return $null
+                    }
+                    return $rows
+                }
+                return $result
+            }
             if ($this.Text -match 'ИЗ Справочник\.(\w+)\.(\w+) КАК Состав') {
                 $catalog = $Matches[1]
                 $table = $Matches[2]

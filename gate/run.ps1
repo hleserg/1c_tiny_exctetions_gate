@@ -191,6 +191,7 @@ $script:ProcessingBuild = $null
 $script:BackgroundCheckQueue = New-Object System.Collections.Generic.List[hashtable]
 $script:CheckedStateTask = $null
 $script:EmptyBuildIbPath = $null
+$script:EmptyBuildIbUnavailable = $false
 $script:KnownExtensionHashes = @{}
 $script:RunPlanExpected = [ordered]@{}
 # Регулярное выражение замечаний проверки конфигурации по модулям тестовых расширений (Get-UtCheckIgnorePattern).
@@ -5443,6 +5444,7 @@ elseif ($FromStep) { throw '-FromStep - только вместе с -Resume.' }
 $checkOnly = @(Get-Setting $cfg 'CheckOnly' @() | Where-Object { $_ })
 if ($FullCheckConfig) { $checkOnly = @() }
 $fastEpfBuild = [bool](Get-Setting $cfg 'FastEpfBuild' $true)
+$cacheProcessingBuilds = [bool](Get-Setting $cfg 'CacheProcessingBuilds' $true)
 $fullCheckRemindRuns = [int](Get-Setting $cfg 'FullCheckRemindRuns' 10)
 $partialExtLoad = [bool](Get-Setting $cfg 'PartialExtLoad' $true)
 $parallelCheckCanApply = [bool](Get-Setting $cfg 'ParallelCheckCanApply' $false)
@@ -5712,7 +5714,7 @@ function Invoke-Designer {
 
 # ** Хлебников С.Ю. 20261202 Локальная пустая файловая база для быстрой сборки EPF/ERF (~1 с вместо ~45-60 с на сервере).
 function Get-EmptyBuildIb {
-    if (-not $fastEpfBuild) { return '' }
+    if (-not $fastEpfBuild -or $script:EmptyBuildIbUnavailable) { return '' }
     if ($null -ne $script:EmptyBuildIbPath) { return [string]$script:EmptyBuildIbPath }
     $ibDir = Resolve-RootPath 'tools\empty-ib'
     if ((Test-Path -LiteralPath (Join-Path $ibDir '1Cv8.1CD')) -or (Test-Path -LiteralPath (Join-Path $ibDir 'fake1c-created.txt'))) {
@@ -5740,6 +5742,8 @@ function Get-EmptyBuildIb {
 function Test-EpfXmlNeedsConfigMetadata {
     # ** Хлебников С.Ю. 20261202 Если XML выгрузки обработки ссылается на типы основной конфигурации (cfg:), сборка
     # должна идти через основную базу; иначе обработка гарантированно собирается в локальной пустой базе за ~1 с.
+    # Игнорируем объявление пространства имён xmlns:cfg= и собственный тип внешней обработки/отчёта
+    # (cfg:ExternalDataProcessorObject.* / cfg:ExternalReportObject.*), присутствующие в каждой форме.
     param([string]$Xml)
     if (-not $Xml -or -not (Test-Path -LiteralPath $Xml -PathType Leaf)) { return $true }
     $files = @(Get-Item -LiteralPath $Xml)
@@ -5749,7 +5753,10 @@ function Test-EpfXmlNeedsConfigMetadata {
     }
     foreach ($file in $files) {
         try {
-            if ([System.IO.File]::ReadAllText($file.FullName, [System.Text.Encoding]::UTF8).Contains('cfg:')) { return $true }
+            $text = [System.IO.File]::ReadAllText($file.FullName, [System.Text.Encoding]::UTF8)
+            if ($text.Contains('cfg:') -and [regex]::IsMatch($text, 'cfg:(?!ExternalDataProcessorObject\.|ExternalReportObject\.)[A-Za-z0-9_.\p{IsCyrillic}]+')) {
+                return $true
+            }
         }
         catch { return $true }
     }
@@ -5760,15 +5767,27 @@ function Invoke-EmptyIbDesigner {
     param([string[]]$Command, [string]$LogName, [int]$TimeoutSec, [string]$Title = '')
     $ibDir = Get-EmptyBuildIb
     if (-not $ibDir) { return $null }
-    $logPath = Join-Path $RunDir $LogName
+    # Отдельный файл лога, чтобы откат на основной конфигуратор не затирал причину отказа локальной базы.
+    $emptyLogName = if ($LogName -match '\.log$') { $LogName -replace '\.log$', '.empty.log' } else { $LogName + '.empty.log' }
+    $logPath = Join-Path $RunDir $emptyLogName
     $argList = @('DESIGNER', ('/F"{0}"' -f $ibDir), '/DisableStartupDialogs', '/DisableStartupMessages') + $Command + @('/Out', ('"{0}"' -f $logPath))
     $result = Invoke-V8 -Exe $v8 -Arguments $argList -TimeoutSec $TimeoutSec -Title $Title
+    $lines = @(Read-V8Log $logPath)
+    if ($result.ExitCode -ne 0) {
+        $reason = (@($lines | Where-Object { $_ }) | Select-Object -First 2) -join ' | '
+        if ($reason) { Write-RunLog ("Локальная база сборки вернула код {0}: {1}" -f $result.ExitCode, $reason) }
+        else { Write-RunLog ("Локальная база сборки вернула код {0} (лог пуст: {1})" -f $result.ExitCode, $emptyLogName) }
+        if ($reason -match 'лиценз|ключ защиты|HASP|не обнаружен ключ') {
+            $script:EmptyBuildIbUnavailable = $true
+            Write-RunLog 'Локальная база сборки отключена на текущий прогон (нет локальной клиентской лицензии 1С)'
+        }
+    }
     return [pscustomobject]@{
         ExitCode = $result.ExitCode
         TimedOut = $result.TimedOut
         Seconds  = $result.Seconds
         Log      = $logPath
-        Lines    = @(Read-V8Log $logPath)
+        Lines    = $lines
     }
 }
 # ** Хлебников С.Ю. 20261202 конец
@@ -5938,6 +5957,111 @@ function New-GateActionsSource {
     return (Join-Path $Target 'ДействияПослеОбновления.xml')
 }
 
+function Get-GateCompletedActions {
+    param([string]$Register)
+    if (-not $Register -or $Register -cnotmatch '^[\p{L}_][\p{L}\p{Nd}_]*$') { return $null }
+    $fakeFile = [string]$env:CI_FAKE_COM
+    $v8Info = (Get-Item -LiteralPath $v8).VersionInfo
+    $isReal1c = [bool]($v8Info.CompanyName -or $v8Info.ProductName)
+    if ($fakeFile) {
+        if ($isReal1c) { throw ("Задан CI_FAKE_COM (подставной COM для тестов), но V8Bin указывает на настоящую 1С: {0}" -f $v8) }
+        try {
+            $fakeComPath = Join-Path $Root 'test\fakecom.ps1'
+            if (-not (Test-Path -LiteralPath $fakeComPath)) { return $null }
+            . $fakeComPath
+            $connector = New-FakeComConnector $fakeFile
+            $line = 'Srvr="{0}";Ref="{1}";' -f $script:Server, $baseKey
+            $connection = $connector.Connect($line)
+            $registers = $connection.Metadata.InformationRegisters
+            if ($null -eq $registers.Find($Register)) { return @{} }
+            $text = "ВЫБРАТЬ РАЗЛИЧНЫЕ Выполненные.Действие КАК Действие ИЗ РегистрСведений.$Register КАК Выполненные"
+            $query = $connection.NewObject('Query', $text)
+            $rows = $query.Execute().Select()
+            $done = @{}
+            while ($rows.Next()) {
+                $actionId = [string]$rows.Действие
+                if ($actionId) { $done[$actionId] = $true }
+            }
+            return $done
+        }
+        catch {
+            Write-RunLog ("Не удалось прочитать выполненные действия через подставной COM: {0}" -f $_.Exception.Message)
+            return $null
+        }
+    }
+    if (-not $isReal1c -or -not [string]::IsNullOrEmpty($script:FileBase) -or
+        [string]::IsNullOrEmpty($script:Server) -or [string]::IsNullOrEmpty($script:Base)) {
+        return $null
+    }
+    $connLine = 'Srvr="{0}";Ref="{1}";' -f $script:Server, $script:Base
+    if ($adminUser) { $connLine += 'Usr="{0}";' -f $adminUser.Replace('"', '""') }
+    if ($adminPassword) { $connLine += 'Pwd="{0}";' -f $adminPassword.Replace('"', '""') }
+    if ($script:UnlockCode) { $connLine += 'UC="{0}";' -f $script:UnlockCode.Replace('"', '""') }
+    $runspace = $null
+    $ps = $null
+    try {
+        $runspace = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace()
+        $runspace.ApartmentState = [System.Threading.ApartmentState]::STA
+        $runspace.Open()
+        $ps = [System.Management.Automation.PowerShell]::Create()
+        $ps.Runspace = $runspace
+        $workerScript = @'
+param($Line, $RegisterName, $DesignerLib)
+$ErrorActionPreference = 'Stop'
+. $DesignerLib
+$connector = New-Object -ComObject V83.COMConnector
+$connection = $null
+try {
+    $connection = $connector.Connect($Line)
+    $metadata = Get-WorkerMember $connection 'Metadata'
+    $registers = Get-WorkerMember $metadata 'InformationRegisters'
+    if ($null -eq (Get-WorkerMember $registers 'Find' @($RegisterName))) { return @{} }
+    $done = @{}
+    $text = "ВЫБРАТЬ РАЗЛИЧНЫЕ Выполненные.Действие КАК Действие ИЗ РегистрСведений.$RegisterName КАК Выполненные"
+    $query = Get-WorkerMember $connection 'NewObject' @('Query', $text)
+    $result = Get-WorkerMember $query 'Execute' @()
+    $rows = Get-WorkerMember $result 'Select' @()
+    while (Get-WorkerMember $rows 'Next' @()) {
+        $actionId = [string](Get-WorkerMember $rows 'Действие')
+        if ($actionId) { $done[$actionId] = $true }
+    }
+    return $done
+} finally {
+    foreach ($obj in @($connection, $connector)) {
+        if ($null -ne $obj -and [Runtime.InteropServices.Marshal]::IsComObject($obj)) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($obj) }
+    }
+}
+'@
+        $null = $ps.AddScript($workerScript).AddArgument($connLine).AddArgument($Register).AddArgument((Join-Path $Root 'delivery-designer.ps1'))
+        $async = $ps.BeginInvoke()
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        while (-not $async.IsCompleted -and $watch.Elapsed.TotalSeconds -lt 20) {
+            Test-UiStop
+            Start-Sleep -Milliseconds 100
+        }
+        if (-not $async.IsCompleted) {
+            $ps.Stop()
+            Write-RunLog 'Чтение выполненных действий перед стартом не ответило за 20 с.'
+            return $null
+        }
+        $out = $ps.EndInvoke($async)
+        if ($ps.HadErrors -or $null -eq $out -or $out.Count -eq 0 -or $out[-1] -isnot [hashtable]) {
+            if ($ps.HadErrors) { Write-RunLog ('Чтение выполненных действий перед стартом: ' + ($ps.Streams.Error -join '; ')) }
+            return $null
+        }
+        return $out[-1]
+    }
+    catch [OperationCanceledException] { throw }
+    catch {
+        Write-RunLog ("Чтение выполненных действий перед стартом не удалось: {0}" -f (Get-MaskedLine $_.Exception.Message))
+        return $null
+    }
+    finally {
+        if ($null -ne $ps) { $ps.Dispose() }
+        if ($null -ne $runspace) { $runspace.Dispose() }
+    }
+}
+
 function Initialize-GateActions {
     # Какие действия выполнять в этом прогоне и сборка обработки. Нужна ли обработка вообще: есть действия или
     # прогон грузит расширения, а регистр истории задан. Не собралась при действиях - шаг потом будет красным.
@@ -5961,19 +6085,53 @@ function Initialize-GateActions {
     # Продолжение берёт этап действий готовым из прежнего прогона: собирать обработку незачем.
     if ($null -ne $script:ResumeRun -and $script:ResumeRun.Reused.ContainsKey('actions')) { return }
     if ($script:GateActions.Count -gt 0) {
-        Write-RunLog ("Действия после обновления ({0}): {1}" -f $dir, $script:GateActions.Count)
-        foreach ($action in $script:GateActions) { Write-RunLog ("  {0}  {1}" -f $action.Id, $action.Title) }
-        Write-UiSection 'ДЕЙСТВИЯ ПОСЛЕ ОБНОВЛЕНИЯ'
-        if ($script:GateActions.Count -le 5) {
+        $actionsRegister = [string](Get-Setting $cfg 'ActionsRegister' '')
+        $doneActionsMap = Get-GateCompletedActions -Register $actionsRegister
+        if ($null -ne $doneActionsMap) {
+            $pending = @($script:GateActions | Where-Object { -not $doneActionsMap.ContainsKey($_.Id) })
+            $already = @($script:GateActions | Where-Object { $doneActionsMap.ContainsKey($_.Id) })
+            Write-RunLog ("Действия после обновления ({0}): всего {1}, новых {2}, выполнены ранее {3}" -f $dir, $script:GateActions.Count, $pending.Count, $already.Count)
             foreach ($action in $script:GateActions) {
-                $actLine = if ($action.Title) { "  • {0} · {1}" -f $action.Id, $action.Title } else { "  • {0}" -f $action.Id }
-                Write-UiStyled -Text $actLine -Color 'Gray'
+                $mark = if ($doneActionsMap.ContainsKey($action.Id)) { '[уже]' } else { '[нов]' }
+                Write-RunLog ("  {0} {1}  {2}" -f $mark, $action.Id, $action.Title)
+            }
+            Write-UiSection 'ДЕЙСТВИЯ ПОСЛЕ ОБНОВЛЕНИЯ'
+            $alreadyLines = @($already | ForEach-Object { if ($_.Title) { "= {0} · {1}" -f $_.Id, $_.Title } else { "= {0}" -f $_.Id } })
+            if ($pending.Count -eq 0) {
+                Write-UiFold -Title ("Новых действий нет (в комплекте {0}, все выполнены ранее)" -f $script:GateActions.Count) -Summary 'будут пропущены' -Lines $alreadyLines -Style 'dim' -ConsoleLimit 0
+            }
+            else {
+                if ($pending.Count -le 5) {
+                    foreach ($action in $pending) {
+                        $actLine = if ($action.Title) { "  + {0} · {1}" -f $action.Id, $action.Title } else { "  + {0}" -f $action.Id }
+                        Write-UiStyled -Text $actLine -Color 'Cyan'
+                    }
+                }
+                else {
+                    $pendingSummary = "{0} … {1}" -f $pending[0].Id, $pending[-1].Id
+                    $pendingLines = @($pending | ForEach-Object { if ($_.Title) { "+ {0} · {1}" -f $_.Id, $_.Title } else { "+ {0}" -f $_.Id } })
+                    Write-UiFold -Title ("Запланировано новых действий ({0})" -f $pending.Count) -Summary $pendingSummary -Lines $pendingLines -Style 'accent' -ConsoleLimit 5
+                }
+                if ($already.Count -gt 0) {
+                    Write-UiFold -Title ("Выполнены ранее ({0})" -f $already.Count) -Summary 'будут пропущены' -Lines $alreadyLines -Style 'dim' -ConsoleLimit 0
+                }
             }
         }
         else {
-            $actSummary = "{0} … {1}" -f $script:GateActions[0].Id, $script:GateActions[-1].Id
-            $actLines = @($script:GateActions | ForEach-Object { if ($_.Title) { "{0} · {1}" -f $_.Id, $_.Title } else { [string]$_.Id } })
-            Write-UiFold -Title ("Запланировано действий ({0})" -f $script:GateActions.Count) -Summary $actSummary -Lines $actLines -Style 'accent' -ConsoleLimit 5
+            Write-RunLog ("Действия после обновления ({0}): {1}" -f $dir, $script:GateActions.Count)
+            foreach ($action in $script:GateActions) { Write-RunLog ("  {0}  {1}" -f $action.Id, $action.Title) }
+            Write-UiSection 'ДЕЙСТВИЯ ПОСЛЕ ОБНОВЛЕНИЯ'
+            if ($script:GateActions.Count -le 5) {
+                foreach ($action in $script:GateActions) {
+                    $actLine = if ($action.Title) { "  • {0} · {1}" -f $action.Id, $action.Title } else { "  • {0}" -f $action.Id }
+                    Write-UiStyled -Text $actLine -Color 'Gray'
+                }
+            }
+            else {
+                $actSummary = "{0} … {1}" -f $script:GateActions[0].Id, $script:GateActions[-1].Id
+                $actLines = @($script:GateActions | ForEach-Object { if ($_.Title) { "{0} · {1}" -f $_.Id, $_.Title } else { [string]$_.Id } })
+                Write-UiFold -Title ("Действия в комплекте ({0})" -f $script:GateActions.Count) -Summary $actSummary -Lines $actLines -Style 'accent' -ConsoleLimit 5
+            }
         }
     }
     $bad = @($script:GateActions | Where-Object { $_.Problems.Count -gt 0 })
@@ -7723,12 +7881,89 @@ function Get-ProcessingDirectory {
     return (Join-Path $processingsDir $name)
 }
 
+function Get-ProcessingBuildCachePath {
+    # Безопасный кэш собранных внешних обработок/отчётов в tools\cache\epf-<hash16><.epf|.erf>.
+    # Ключ зависит от побайтового SHA-256 всех файлов исходников, пути платформы 1С, а для cfg:-обработок —
+    # дополнительно от контекста базы и загружаемых в этом прогоне расширений.
+    param($Processing, [bool]$UseEmptyIb)
+    if (-not $cacheProcessingBuilds -or -not $Processing.Xml -or -not (Test-Path -LiteralPath $Processing.Xml -PathType Leaf)) { return '' }
+    try {
+        $srcHash = Get-ToolSourceHash $Processing.Xml
+        if (-not $srcHash) { return '' }
+        $parts = New-Object System.Collections.Generic.List[string]
+        $parts.Add('epf-v1')
+        $parts.Add([string]$v8)
+        $parts.Add($srcHash)
+        if ($UseEmptyIb) {
+            $parts.Add('nocfg')
+        }
+        else {
+            $parts.Add('cfg')
+            $parts.Add([string]$baseKey)
+            foreach ($baseMeta in @((Join-Path $baselineDir 'selfcheck.last.txt'), (Join-Path (Join-Path $baselineDir 'dump') 'dump-hash.txt'))) {
+                if (Test-Path -LiteralPath $baseMeta -PathType Leaf) {
+                    $fi = Get-Item -LiteralPath $baseMeta
+                    $parts.Add(('{0}:{1}:{2}' -f $fi.Name, $fi.Length, $fi.LastWriteTimeUtc.Ticks))
+                }
+            }
+            foreach ($ki in @($kitItems)) {
+                $kName = [string](Get-UiField $ki 'Name' '')
+                $kPath = [string](Get-UiField $ki 'Path' '')
+                if (-not $kName) { continue }
+                if ($kPath -and (Test-Path -LiteralPath $kPath -PathType Leaf)) {
+                    $kFi = Get-Item -LiteralPath $kPath
+                    $parts.Add(('ext:{0}:{1}:{2}' -f $kName, $kFi.Length, $kFi.LastWriteTimeUtc.Ticks))
+                }
+                elseif ($kPath -and (Test-Path -LiteralPath $kPath -PathType Container)) {
+                    $kXml = Join-Path $kPath 'Configuration.xml'
+                    $kHash = if (Test-Path -LiteralPath $kXml -PathType Leaf) { Get-ToolSourceHash $kXml } else { '' }
+                    $parts.Add(('extdir:{0}:{1}' -f $kName, $kHash))
+                }
+                else {
+                    $parts.Add('ext:' + $kName)
+                }
+            }
+        }
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $keyBytes = [System.Text.Encoding]::UTF8.GetBytes(($parts.ToArray() -join '|'))
+            $keyHex = [System.BitConverter]::ToString($sha.ComputeHash($keyBytes)).Replace('-', '').ToLowerInvariant()
+        }
+        finally { $sha.Dispose() }
+        $ext = [System.IO.Path]::GetExtension([string]$Processing.FileName)
+        if (-not $ext) { $ext = '.epf' }
+        return (Join-Path (Resolve-RootPath 'tools\cache') ('epf-' + $keyHex.Substring(0, 16) + $ext.ToLowerInvariant()))
+    }
+    catch { return '' }
+}
+
+function Save-ProcessingBuildCache {
+    param([string]$SourceFile, [string]$CachePath)
+    if (-not $CachePath -or -not $SourceFile -or -not (Test-Path -LiteralPath $SourceFile -PathType Leaf)) { return }
+    try {
+        $cacheDir = Split-Path -Parent $CachePath
+        if (-not (Test-Path -LiteralPath $cacheDir)) { New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null }
+        $tmp = $CachePath + '.tmp.' + $PID
+        [System.IO.File]::Copy($SourceFile, $tmp, $true)
+        Move-Item -LiteralPath $tmp -Destination $CachePath -Force
+        # Ограничиваем объём кэша 120 последними собранными обработками.
+        $cachedFiles = @(Get-ChildItem -LiteralPath $cacheDir -Filter 'epf-*' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc -Descending)
+        if ($cachedFiles.Count -gt 120) {
+            foreach ($old in @($cachedFiles | Select-Object -Skip 120)) {
+                Remove-Item -LiteralPath $old.FullName -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+    catch { }
+}
+
 function Get-ProcessingBuildArgs {
     param($Processing)
     $dir = Get-ProcessingDirectory $Processing
     New-Item -ItemType Directory -Path $dir -Force | Out-Null
     $file = Join-Path $dir $Processing.FileName
     $useEmpty = ($fastEpfBuild -and -not (Test-EpfXmlNeedsConfigMetadata -Xml $Processing.Xml))
+    $cachePath = Get-ProcessingBuildCachePath -Processing $Processing -UseEmptyIb $useEmpty
     return @{
         Command    = @('/LoadExternalDataProcessorOrReportFromFiles', ('"{0}"' -f $Processing.Xml), ('"{0}"' -f $file))
         LogName    = ("build_{0}.log" -f (Split-Path -Leaf $dir))
@@ -7736,6 +7971,7 @@ function Get-ProcessingBuildArgs {
         Title      = ("Собрать {0} из файлов" -f $Processing.Name)
         UseEmptyIb = $useEmpty
         OutputFile = $file
+        CachePath  = $cachePath
     }
 }
 
@@ -7835,19 +8071,33 @@ function Complete-ProcessingBuild {
     param([hashtable]$BuildArgs)
     $build = $script:ProcessingBuild
     $outFile = [string](Get-Setting $BuildArgs 'OutputFile' '')
+    $cachePath = [string](Get-Setting $BuildArgs 'CachePath' '')
     if ($null -eq $build) {
+        if ($cachePath -and $outFile -and (Test-Path -LiteralPath $cachePath -PathType Leaf)) {
+            [System.IO.File]::Copy($cachePath, $outFile, $true)
+            try { (Get-Item -LiteralPath $cachePath).LastWriteTimeUtc = [DateTime]::UtcNow } catch { }
+            Write-RunLog ("{0}: взята из кэша {1}" -f $BuildArgs.Title, $cachePath)
+            return [pscustomobject]@{ ExitCode = 0; TimedOut = $false; Seconds = 0; Log = ''; Lines = @() }
+        }
         $useEmpty = [bool](Get-Setting $BuildArgs 'UseEmptyIb' $false)
         $designerArgs = @{ Command = $BuildArgs.Command; LogName = $BuildArgs.LogName; TimeoutSec = $BuildArgs.TimeoutSec; Title = $BuildArgs.Title }
+        $built = $null
         if ($useEmpty) {
             $fast = Invoke-EmptyIbDesigner @designerArgs
             if ($null -ne $fast) {
                 if (-not (Test-EmptyIbBuildNeedsFallback -ExitCode $fast.ExitCode -TimedOut $fast.TimedOut -Lines $fast.Lines -OutputFile $outFile)) {
-                    return $fast
+                    $built = $fast
                 }
-                Write-RunLog ("{0}: сборка в локальной базе не удалась, повторяю через основную базу" -f $BuildArgs.Title)
+                else {
+                    Write-RunLog ("{0}: сборка в локальной базе не удалась, повторяю через основную базу" -f $BuildArgs.Title)
+                }
             }
         }
-        return (Invoke-Designer @designerArgs)
+        if ($null -eq $built) { $built = Invoke-Designer @designerArgs }
+        if ($built.ExitCode -eq 0 -and -not $built.TimedOut -and $outFile -and (Test-Path -LiteralPath $outFile -PathType Leaf)) {
+            Save-ProcessingBuildCache -SourceFile $outFile -CachePath $cachePath
+        }
+        return $built
     }
     $wait = [System.Diagnostics.Stopwatch]::StartNew()
     $finished = Wait-UiProcess -Process $build.Process -Watch $build.Watch -TimeoutSec $build.TimeoutSec -Title $build.Title -Expected $build.Expected
@@ -7865,15 +8115,26 @@ function Complete-ProcessingBuild {
     $lines = @(Read-V8Log $build.Log)
     if ($usedEmptyIb -and (Test-EmptyIbBuildNeedsFallback -ExitCode $code -TimedOut $timedOut -Lines $lines -OutputFile $outFile)) {
         Write-RunLog ("{0}: фоновая сборка в локальной базе не удалась, повторяю через основную базу" -f $build.Title)
-        return (Invoke-Designer -Command $BuildArgs.Command -LogName $BuildArgs.LogName -TimeoutSec $BuildArgs.TimeoutSec -Title $BuildArgs.Title)
+        $fallback = Invoke-Designer -Command $BuildArgs.Command -LogName $BuildArgs.LogName -TimeoutSec $BuildArgs.TimeoutSec -Title $BuildArgs.Title
+        if ($fallback.ExitCode -eq 0 -and -not $fallback.TimedOut -and $outFile -and (Test-Path -LiteralPath $outFile -PathType Leaf)) {
+            Save-ProcessingBuildCache -SourceFile $outFile -CachePath $cachePath
+        }
+        return $fallback
     }
     if (-not $timedOut -and $code -ne 0 -and (Test-DesignerBusy $lines)) {
         Write-RunLog ("{0}: конфигуратор был занят, повтор после записи карточки" -f $build.Title)
-        return (Invoke-Designer -Command $BuildArgs.Command -LogName $BuildArgs.LogName -TimeoutSec $BuildArgs.TimeoutSec -Title $BuildArgs.Title)
+        $retried = Invoke-Designer -Command $BuildArgs.Command -LogName $BuildArgs.LogName -TimeoutSec $BuildArgs.TimeoutSec -Title $BuildArgs.Title
+        if ($retried.ExitCode -eq 0 -and -not $retried.TimedOut -and $outFile -and (Test-Path -LiteralPath $outFile -PathType Leaf)) {
+            Save-ProcessingBuildCache -SourceFile $outFile -CachePath $cachePath
+        }
+        return $retried
     }
     $status = 'FAIL'
     if ($timedOut) { $status = 'TIMEOUT' } elseif ($code -eq 0) { $status = 'OK' }
     Add-StatFact -Title $build.Title -Seconds $seconds -Status $status
+    if ($code -eq 0 -and -not $timedOut -and $outFile -and (Test-Path -LiteralPath $outFile -PathType Leaf)) {
+        Save-ProcessingBuildCache -SourceFile $outFile -CachePath $cachePath
+    }
     return [pscustomobject]@{ ExitCode = $code; TimedOut = $timedOut; Seconds = [int]$seconds; Log = $build.Log; Lines = $lines }
 }
 
@@ -9174,7 +9435,10 @@ for ($procIndex = 0; $procIndex -lt $kitProcessings.Count; $procIndex++) {
             if ($nextProcessing.Kind -eq 'epfdir') {
                 try {
                     $nextBuild = Get-ProcessingBuildArgs $nextProcessing
-                    $script:ProcessingBuild = Start-DesignerBackground @nextBuild
+                    $nextCache = [string](Get-Setting $nextBuild 'CachePath' '')
+                    if (-not ($nextCache -and (Test-Path -LiteralPath $nextCache -PathType Leaf))) {
+                        $script:ProcessingBuild = Start-DesignerBackground -Command $nextBuild.Command -LogName $nextBuild.LogName -TimeoutSec $nextBuild.TimeoutSec -Title $nextBuild.Title -UseEmptyIb ([bool]$nextBuild.UseEmptyIb)
+                    }
                 }
                 catch {
                     Write-RunLog ("Сборка {0} начнётся по очереди: {1}" -f $nextProcessing.Name, $_.Exception.Message)
