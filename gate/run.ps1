@@ -266,6 +266,7 @@ trap {
 
 $Root = $PSScriptRoot
 . (Join-Path $Root 'common.ps1')
+. (Join-Path $Root 'meta-ib.ps1')
 . (Join-Path $Root 'cluster-target.ps1')
 . (Join-Path $Root 'operation-report.ps1')
 . (Join-Path $Root 'operations.ps1')
@@ -5485,6 +5486,9 @@ elseif ($FromStep) { throw '-FromStep - только вместе с -Resume.' }
 $checkOnly = @(Get-Setting $cfg 'CheckOnly' @() | Where-Object { $_ })
 if ($FullCheckConfig) { $checkOnly = @() }
 $fastEpfBuild = [bool](Get-Setting $cfg 'FastEpfBuild' $true)
+$useIbcmdMetaIb = [bool](Get-Setting $cfg 'UseIbcmdMetaIb' $true)
+$script:MetaIbNeedsSync = $false
+$script:DetectedConfigVersion = ''
 $cacheProcessingBuilds = [bool](Get-Setting $cfg 'CacheProcessingBuilds' $true)
 $fullCheckRemindRuns = [int](Get-Setting $cfg 'FullCheckRemindRuns' 10)
 $partialExtLoad = [bool](Get-Setting $cfg 'PartialExtLoad' $true)
@@ -5867,7 +5871,11 @@ function Update-GateTools {
         $buildCmd = @('/LoadExternalDataProcessorOrReportFromFiles', ('"{0}"' -f $xml), ('"{0}"' -f $newFile))
         $logName = 'build_tool_{0}.log' -f [System.IO.Path]::GetFileNameWithoutExtension($tool.Xml)
         $buildTitle = "Собрать обработку {0} из поставки" -f $tool.Title
-        $result = Invoke-EmptyIbDesigner -Command $buildCmd -LogName $logName -TimeoutSec $timeoutLoadSec -Title $buildTitle
+        $allowEmptyTool = ($fastEpfBuild -and -not (Test-EpfXmlNeedsConfigMetadata -Xml $xml))
+        $result = Invoke-FastEpfBuild -XmlPath $xml -OutFile $newFile -LogName $logName -TimeoutSec $timeoutLoadSec -Title $buildTitle -AllowEmptyIb:$allowEmptyTool
+        if ($null -eq $result) {
+            $result = Invoke-EmptyIbDesigner -Command $buildCmd -LogName $logName -TimeoutSec $timeoutLoadSec -Title $buildTitle
+        }
         if ($null -eq $result -or $result.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $newFile)) {
             if (Test-Path -LiteralPath $newFile) { Remove-Item -LiteralPath $newFile -Force -ErrorAction SilentlyContinue }
             $result = Invoke-Designer -Command $buildCmd -LogName $logName -TimeoutSec $timeoutLoadSec -Title $buildTitle
@@ -6207,7 +6215,11 @@ function Initialize-GateActions {
         }
         else {
             $buildCmd = @('/LoadExternalDataProcessorOrReportFromFiles', ('"{0}"' -f $xml), ('"{0}"' -f $epf))
-            $result = Invoke-EmptyIbDesigner -Command $buildCmd -LogName 'actions_build.log' -TimeoutSec $timeoutLoadSec -Title 'Собрать обработку действий после обновления'
+            $allowEmptyActions = ($fastEpfBuild -and -not (Test-EpfXmlNeedsConfigMetadata -Xml $xml))
+            $result = Invoke-FastEpfBuild -XmlPath $xml -OutFile $epf -LogName 'actions_build.log' -TimeoutSec $timeoutLoadSec -Title 'Собрать обработку действий после обновления' -AllowEmptyIb:$allowEmptyActions
+            if ($null -eq $result) {
+                $result = Invoke-EmptyIbDesigner -Command $buildCmd -LogName 'actions_build.log' -TimeoutSec $timeoutLoadSec -Title 'Собрать обработку действий после обновления'
+            }
             if ($null -eq $result -or $result.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $epf)) {
                 if (Test-Path -LiteralPath $epf) { Remove-Item -LiteralPath $epf -Force -ErrorAction SilentlyContinue }
                 $result = Invoke-Designer -Command $buildCmd -LogName 'actions_build.log' -TimeoutSec $timeoutLoadSec -Title 'Собрать обработку действий после обновления'
@@ -8193,6 +8205,7 @@ function Get-ProcessingBuildArgs {
         TimeoutSec = $timeoutLoadSec
         Title      = ("Собрать {0} из файлов" -f $Processing.Name)
         UseEmptyIb = $useEmpty
+        XmlPath    = $Processing.Xml
         OutputFile = $file
         CachePath  = $cachePath
     }
@@ -8290,11 +8303,48 @@ function Test-EmptyIbBuildNeedsFallback {
     return ($text -match 'метадан|конфигурац|Тип не определен|Неизвестный тип|информационн\w+ баз|1Cv8\.1CD|Каталог базы|не обнаружен|Не удалось загрузить|Ошибка при загрузке|cfg:')
 }
 
+function Invoke-FastEpfBuild {
+    param(
+        [string]$XmlPath,
+        [string]$OutFile,
+        [string]$LogName,
+        [int]$TimeoutSec,
+        [string]$Title,
+        [switch]$AllowEmptyIb
+    )
+    $useMeta = [bool](Get-Variable -Name 'useIbcmdMetaIb' -Scope Script -ErrorAction SilentlyContinue | ForEach-Object { $_.Value })
+    $v8Path = [string](Get-Variable -Name 'v8' -Scope Script -ErrorAction SilentlyContinue | ForEach-Object { $_.Value })
+    if (-not $v8Path) { $v8Path = [string](Get-Variable -Name 'v8' -ErrorAction SilentlyContinue | ForEach-Object { $_.Value }) }
+    if ($useMeta -and $v8Path -and $XmlPath -and (Get-Command Invoke-IbcmdImportEpf -ErrorAction SilentlyContinue)) {
+        $ibLog = Join-Path $RunDir ('ibcmd_' + $LogName)
+        if ($AllowEmptyIb) {
+            $ibEmpty = Invoke-IbcmdImportEpf -RootDir $Root -V8Exe $v8Path -XmlPath $XmlPath -OutFile $OutFile -LogPath $ibLog -TimeoutSec $TimeoutSec -UseEmptyIb
+            if ($ibEmpty.Ok -and (Test-Path -LiteralPath $OutFile -PathType Leaf)) {
+                Write-RunLog ("{0}: собрано через ibcmd (empty-ib, {1} с)" -f $Title, $ibEmpty.Seconds)
+                return [pscustomobject]@{ ExitCode = 0; TimedOut = $false; Seconds = $ibEmpty.Seconds; Log = $ibEmpty.Log; Lines = $ibEmpty.Lines }
+            }
+        }
+        else {
+            $ib = Invoke-IbcmdImportEpf -RootDir $Root -V8Exe $v8Path -XmlPath $XmlPath -OutFile $OutFile -LogPath $ibLog -TimeoutSec $TimeoutSec
+            if ($ib.Ok -and (Test-Path -LiteralPath $OutFile -PathType Leaf)) {
+                Write-RunLog ("{0}: собрано через ibcmd (meta-ib, {1} с)" -f $Title, $ib.Seconds)
+                return [pscustomobject]@{ ExitCode = 0; TimedOut = $false; Seconds = $ib.Seconds; Log = $ib.Log; Lines = $ib.Lines }
+            }
+            if ($ib.NeedsSync) { $script:MetaIbNeedsSync = $true }
+            if ($ib.Reason -and $ib.Reason -ne 'no-ibcmd') {
+                Write-RunLog ("{0}: ibcmd не смог собрать ({1}), переключаюсь на Конфигуратор" -f $Title, $ib.Reason)
+            }
+        }
+    }
+    return $null
+}
+
 function Complete-ProcessingBuild {
     param([hashtable]$BuildArgs)
     $build = $script:ProcessingBuild
     $outFile = [string](Get-Setting $BuildArgs 'OutputFile' '')
     $cachePath = [string](Get-Setting $BuildArgs 'CachePath' '')
+    $xmlPath = [string](Get-Setting $BuildArgs 'XmlPath' '')
     if ($null -eq $build) {
         if ($cachePath -and $outFile -and (Test-Path -LiteralPath $cachePath -PathType Leaf)) {
             [System.IO.File]::Copy($cachePath, $outFile, $true)
@@ -8305,7 +8355,10 @@ function Complete-ProcessingBuild {
         $useEmpty = [bool](Get-Setting $BuildArgs 'UseEmptyIb' $false)
         $designerArgs = @{ Command = $BuildArgs.Command; LogName = $BuildArgs.LogName; TimeoutSec = $BuildArgs.TimeoutSec; Title = $BuildArgs.Title }
         $built = $null
-        if ($useEmpty) {
+        if ($xmlPath -and $outFile) {
+            $built = Invoke-FastEpfBuild -XmlPath $xmlPath -OutFile $outFile -LogName $BuildArgs.LogName -TimeoutSec $BuildArgs.TimeoutSec -Title $BuildArgs.Title -AllowEmptyIb:$useEmpty
+        }
+        if ($null -eq $built -and $useEmpty) {
             $fast = Invoke-EmptyIbDesigner @designerArgs
             if ($null -ne $fast) {
                 if (-not (Test-EmptyIbBuildNeedsFallback -ExitCode $fast.ExitCode -TimedOut $fast.TimedOut -Lines $fast.Lines -OutputFile $outFile)) {
@@ -9412,6 +9465,15 @@ elseif ($kitItems.Count -gt 0) {
     if (-not (Test-Path -LiteralPath $beforeInfoPath)) { $beforeInfoPath = Join-Path $RunDir 'selfcheck-before\w1-try1\info.txt' }
     $extensionsBefore = Get-ExtensionNamesBefore $beforeInfoPath
     $script:KnownExtensionHashes = Get-ExtensionHashesFromInfo $beforeInfoPath
+    if (Test-Path -LiteralPath $beforeInfoPath -PathType Leaf) {
+        foreach ($infoLine in @(Get-Content -LiteralPath $beforeInfoPath -Encoding UTF8 -ErrorAction SilentlyContinue)) {
+            if ($infoLine -match '^\s*config=(.+)$') {
+                $rawCfgVer = $Matches[1].Trim()
+                if ($rawCfgVer -match '(\S+)$') { $script:DetectedConfigVersion = $Matches[1].Trim() }
+                break
+            }
+        }
+    }
 
     New-Item -ItemType Directory -Path $referenceSnapshotDir -Force | Out-Null
     foreach ($file in @($selfCheckReferenceFile, $selfCheckReferenceInfoFile, $selfCheckLastFile, $selfCheckSnapshotsFile, $selfCheckExchangeFile, $coverageReferenceFile, $exchangeRulesStateFile, $exchangeRulesFindingsFile, $unitBaselineFile)) {
@@ -9668,7 +9730,20 @@ for ($procIndex = 0; $procIndex -lt $kitProcessings.Count; $procIndex++) {
                 try {
                     $nextBuild = Get-ProcessingBuildArgs $nextProcessing
                     $nextCache = [string](Get-Setting $nextBuild 'CachePath' '')
-                    if (-not ($nextCache -and (Test-Path -LiteralPath $nextCache -PathType Leaf))) {
+                    $nextCanIbcmd = $false
+                    if ($useIbcmdMetaIb -and $v8 -and (Get-Command Get-GateIbcmdPath -ErrorAction SilentlyContinue) -and (Get-GateIbcmdPath $v8)) {
+                        if ($nextBuild.UseEmptyIb) {
+                            $nextCanIbcmd = $true
+                        }
+                        else {
+                            $mPaths = Get-GateMetaIbPaths $Root
+                            $mState = Read-GateMetaIbState $Root
+                            if ((Test-Path -LiteralPath $mPaths.DbFile -PathType Leaf) -and -not (Test-GateMetaIbLocked $Root) -and -not ($null -ne $mState -and $mState.needsRefresh)) {
+                                $nextCanIbcmd = $true
+                            }
+                        }
+                    }
+                    if (-not ($nextCache -and (Test-Path -LiteralPath $nextCache -PathType Leaf)) -and -not $nextCanIbcmd) {
                         $script:ProcessingBuild = Start-DesignerBackground -Command $nextBuild.Command -LogName $nextBuild.LogName -TimeoutSec $nextBuild.TimeoutSec -Title $nextBuild.Title -UseEmptyIb ([bool]$nextBuild.UseEmptyIb)
                     }
                 }
@@ -10611,6 +10686,27 @@ if ($decision -ne 'rolledBack' -and $decision -ne 'rollbackFailed') {
 }
 finally {
     try { Stop-ProcessingBuild } finally { try { Stop-CheckedStateSnapshot } finally { Clear-TestBaseLocks } }
+}
+if ($useIbcmdMetaIb -and (Get-Command Start-GateMetaIbBackgroundSync -ErrorAction SilentlyContinue)) {
+    try {
+        if (-not $script:DetectedConfigVersion) {
+            foreach ($infoRel in @('selfcheck-before\try1\info.txt', 'selfcheck-before\w1-try1\info.txt', 'selfcheck-after\try1\info.txt', 'selfcheck-after\w1-try1\info.txt')) {
+                $infoFile = Join-Path $RunDir $infoRel
+                if (-not (Test-Path -LiteralPath $infoFile -PathType Leaf)) { continue }
+                foreach ($infoLine in @(Get-Content -LiteralPath $infoFile -Encoding UTF8 -ErrorAction SilentlyContinue)) {
+                    if ($infoLine -match '^\s*config=(.+)$') {
+                        $rawCfgVer = $Matches[1].Trim()
+                        if ($rawCfgVer -match '(\S+)$') { $script:DetectedConfigVersion = $Matches[1].Trim(); break }
+                    }
+                }
+                if ($script:DetectedConfigVersion) { break }
+            }
+        }
+        $null = Start-GateMetaIbBackgroundSync -RootDir $Root -ConfigPath $Config -ConfigVersion $script:DetectedConfigVersion
+    }
+    catch {
+        Write-RunLog ("Фоновое обновление meta-ib не запущено: {0}" -f $_.Exception.Message)
+    }
 }
 Invoke-RunPublish -Stage 'final'
 $runOutcome = 'completed'
