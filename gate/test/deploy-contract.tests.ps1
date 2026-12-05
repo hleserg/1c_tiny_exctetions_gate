@@ -855,19 +855,19 @@ function New-ActionsKit {
             $article = Get-Calls $r @('ENTERPRISE', 'kbarticle')
             $plain = Get-Calls $r @('ENTERPRISE', 'canary-plain')
             $coded = Get-Calls $r @('ENTERPRISE', 'canary.txt')
-            $dumps = Get-Calls $r @('/DumpConfigToFiles', 'fake\erp_base', '-Extension Адаптация')
+            $mirrorCfg = Join-Path $sb 'deploy\mirror\erp_base\Адаптация\Configuration.xml'
+            $mirrorHash = Join-Path $sb 'deploy\mirror\erp_base\Адаптация\hash.txt'
             Check ($article.Count -eq 1) ("статей в базу знаний: {0}, ждали одну" -f $article.Count)
             Check ($plain.Count -eq 1) ("входов без кода разрешения: {0}, ждали один" -f $plain.Count)
             Check ($coded.Count -eq 1 -and $coded[0].Line.Contains('/UC')) 'канареечный вход при закрытой базе шёл без кода разрешения'
             if ($plain.Count -eq 1) { Check (-not $plain[0].Line.Contains('/UC')) 'вход «без кода» запущен с ключом /UC' }
-            if ($writes.Count -gt 0 -and $article.Count -eq 1 -and $plain.Count -eq 1 -and $dumps.Count -gt 0) {
+            if ($writes.Count -gt 0 -and $article.Count -eq 1 -and $plain.Count -eq 1) {
                 $opened = & $clock ($writes[-1].Split("`t")[0])
                 Check ($opened -le (& $clock $plain[0].Time)) 'вход без кода разрешения шёл до снятия блокировок'
                 Check ((& $clock $plain[0].Time) -le (& $clock $article[0].Time)) 'статья в базу знаний записана раньше входа без кода разрешения'
                 Check ($opened -le (& $clock $article[0].Time)) 'статья в базу знаний записана при закрытой базе'
-                Check ($opened -le (& $clock $dumps[-1].Time)) 'выгрузка рабочей после обновления шла при закрытой базе'
             }
-            else { Check ($dumps.Count -gt 0) 'рабочая после обновления в файлы не выгружалась' }
+            Check ((Test-Path -LiteralPath $mirrorCfg) -and (Test-Path -LiteralPath $mirrorHash)) 'зеркало рабочей базы после обновления не сохранилось'
             Check (@($r.Output | Where-Object { $_ -match 'Простой erp_base: \d+ мин \d\d с' }).Count -gt 0) 'нет строки о простое рабочей'
             Check (@($r.Output | Where-Object { $_ -match '\[OK\] Вход без кода разрешения: вошёл' }).Count -gt 0) 'нет строки о входе без кода разрешения'
             $record = Get-DeployRecord $sb
@@ -1327,7 +1327,7 @@ function New-ActionsKit {
             $record = Get-DeployRecord $sb
             Check ($null -ne $record -and $record.outcome -eq 'actionsFailed') ("итог {0}, ждали actionsFailed" -f $(if ($null -ne $record) { $record.outcome } else { '<нет>' }))
             $savedHashAfterFail = if (Test-Path -LiteralPath $hashFile) { ([System.IO.File]::ReadAllText($hashFile)).Trim() } else { '<нет файла>' }
-            Check ($savedHashAfterFail -eq 'h1') ("при actionsFailed hash.txt не обновился: {0}" -f $savedHashAfterFail)
+            Check ($savedHashAfterFail -eq 'h2') ("при actionsFailed hash.txt должен фиксировать установленный newHash h2: {0}" -f $savedHashAfterFail)
             if ($null -ne $record) {
                 $extRow = @($record.extensions | Where-Object { $_.name -eq 'Адаптация' } | Select-Object -First 1)
                 Check ($extRow.Count -eq 1 -and [string]$extRow[0].newHash -eq 'h2') 'в deploy.json не записан newHash применённого расширения'

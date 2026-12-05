@@ -386,50 +386,174 @@ function Resolve-DesignerBusy {
     # ** Хлебников С.Ю. 20261123 конец
 }
 
-function Invoke-Designer {
-    # Пакетный конфигуратор указанной базы. Лог - в папке запуска. База открыта в другом конфигураторе -
-    # вопрос (Resolve-DesignerBusy) и повтор той же команды.
-    param([string]$BaseName, [string[]]$Command, [string]$LogName, [int]$TimeoutSec, [string]$Title = '')
+function Invoke-V8Group {
+    # Параллельный запуск нескольких процессов 1cv8/1cv8c с общей полосой хода, таймаутом и мгновенной остановкой по q.
+    param([hashtable[]]$Tasks, [string]$ProgressTitle = '')
+    Test-UiStop
+    $plan = 0.0
+    $maxTimeout = 60
+    foreach ($task in @($Tasks)) {
+        $p = [double](Get-StatPlan ([string]$task.Title))
+        if ($p -gt $plan) { $plan = $p }
+        if ([int]$task.TimeoutSec -gt $maxTimeout) { $maxTimeout = [int]$task.TimeoutSec }
+        $argLine = @($task.Arguments) -join ' '
+        Write-RunLog ("> {0} {1}" -f (Split-Path -Leaf ([string]$task.Exe)), (Get-MaskedLine $argLine))
+        if ($task.Title) {
+            Write-Host ("  ...  {0}: начато в {1}, жду не дольше {2} мин" -f $task.Title, (Get-Date -Format 'HH:mm:ss'), [int]([int]$task.TimeoutSec / 60)) -ForegroundColor DarkGray
+        }
+    }
+    if (-not $ProgressTitle -and @($Tasks).Count -gt 0) { $ProgressTitle = [string]$Tasks[0].Title }
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    $slots = New-Object System.Collections.Generic.List[object]
+    try {
+        foreach ($task in @($Tasks)) {
+            $argLine = @($task.Arguments) -join ' '
+            $proc = Start-Process -FilePath ([string]$task.Exe) -ArgumentList $argLine -PassThru
+            Register-UiProcess $proc
+            $null = $proc.Handle
+            $slots.Add([pscustomobject]@{
+                Title = [string]$task.Title; TimeoutSec = [int]$task.TimeoutSec
+                Process = $proc; Done = $false; TimedOut = $false; ExitCode = $null; Seconds = 0; RawSeconds = 0.0
+            })
+        }
+        while ($true) {
+            Test-UiStop
+            $allDone = $true
+            $nowElapsed = $watch.Elapsed.TotalSeconds
+            foreach ($slot in $slots) {
+                if ($slot.Done) { continue }
+                if ($slot.Process.HasExited) {
+                    $slot.Process.WaitForExit()
+                    $slot.ExitCode = $slot.Process.ExitCode
+                    $slot.RawSeconds = $nowElapsed
+                    $slot.Seconds = [int]$nowElapsed
+                    $slot.Done = $true
+                }
+                elseif ($nowElapsed -ge $slot.TimeoutSec) {
+                    $slot.TimedOut = $true
+                    $slot.RawSeconds = $nowElapsed
+                    $slot.Seconds = [int]$nowElapsed
+                    try { Stop-Process -Id $slot.Process.Id -Force -ErrorAction Stop } catch { }
+                    $slot.Done = $true
+                }
+                else { $allDone = $false }
+            }
+            if ($allDone) { Test-UiStop; break }
+            Write-UiProgress -Title $ProgressTitle -Elapsed $nowElapsed -Expected $plan
+            Start-Sleep -Milliseconds 250
+        }
+        Complete-UiProgress
+    }
+    finally {
+        Complete-UiProgress
+        foreach ($slot in $slots) {
+            if ($null -ne $slot.Process) {
+                if (-not $slot.Process.HasExited) {
+                    try { Stop-Process -Id $slot.Process.Id -Force -ErrorAction Stop } catch { }
+                }
+                $null = $UiStopState.Children.Remove($slot.Process)
+            }
+        }
+    }
+    $results = New-Object System.Collections.Generic.List[object]
+    foreach ($slot in $slots) {
+        Write-RunLog ("  [{0}] код={1} таймаут={2} секунд={3}" -f $slot.Title, $slot.ExitCode, $slot.TimedOut, $slot.Seconds)
+        if ($slot.Title) {
+            $statStatus = 'FAIL'
+            if ($slot.TimedOut) { $statStatus = 'TIMEOUT' } elseif ($slot.ExitCode -eq 0) { $statStatus = 'OK' }
+            Add-StatFact -Title $slot.Title -Seconds $slot.RawSeconds -Status $statStatus
+        }
+        $results.Add([pscustomobject]@{ ExitCode = $slot.ExitCode; TimedOut = $slot.TimedOut; Seconds = $slot.Seconds })
+    }
+    return $results.ToArray()
+}
+
+function Complete-DesignerCall {
+    param([string]$BaseName, [string]$LogName, [string]$LogPath, [int]$TimeoutSec, [string]$Title, $V8Result)
+    $lines = @(Read-V8Log $LogPath)
+    if ($null -ne $script:DeployReport -and $V8Result.ExitCode -ne 0 -and $lines.Count -gt 0) {
+        Add-GateOperationLine -Context $script:DeployReport -Text ("{0}, код {1}:`n{2}" -f $LogName, $V8Result.ExitCode, ($lines -join "`n"))
+    }
+    if ($Title) {
+        $problem = ''
+        if ($V8Result.TimedOut) { $problem = "Конфигуратор $BaseName превысил лимит $TimeoutSec с. Процесс остановлен. Проверь последнюю запись в $LogPath." }
+        elseif ($V8Result.ExitCode -ne 0) {
+            $detail = (@($lines | Where-Object { $_ }) | Select-Object -First 3) -join ' '
+            if (-not $detail) { $detail = 'Конфигуратор не записал причину. Проверь журнал регистрации базы за время шага.' }
+            $problem = Get-MaskedLine ("Конфигуратор {0} завершился с кодом {1}. {2} Журнал шага: {3}" -f $BaseName, $V8Result.ExitCode, $detail, $LogPath)
+        }
+        $resultStatus = 'OK'
+        if ($problem) { $resultStatus = 'FAIL' }
+        Write-UiOperationResult -Title $Title -Status $resultStatus -Seconds $V8Result.Seconds -Problem $problem
+    }
+    return [pscustomobject]@{
+        ExitCode = $V8Result.ExitCode
+        TimedOut = $V8Result.TimedOut
+        Seconds  = $V8Result.Seconds
+        Log      = $LogPath
+        Lines    = $lines
+        Text     = (($lines | Where-Object { $_ }) -join ' ')
+    }
+}
+
+function New-DesignerInvocation {
+    param([string]$BaseName, [string[]]$Command, [string]$LogName)
     $user = $script:TempUser
     $password = $script:TempPassword
     if ($BaseName -ieq $script:ProdBase) { $user = $script:ProdUser; $password = $script:ProdPassword }
     $logPath = Join-Path $script:RunDir $LogName
     $argList = @('DESIGNER') + @(Get-ConnectionArgs -BaseName $BaseName -User $user -Password $password) +
         @('/DisableStartupDialogs', '/DisableStartupMessages') + $Command + @('/Out', ('"{0}"' -f $logPath))
+    return [pscustomobject]@{ User = $user; Password = $password; LogPath = $logPath; ArgList = $argList }
+}
+
+function Invoke-Designer {
+    # Пакетный конфигуратор указанной базы. Лог - в папке запуска. База открыта в другом конфигураторе -
+    # вопрос (Resolve-DesignerBusy) и повтор той же команды.
+    param([string]$BaseName, [string[]]$Command, [string]$LogName, [int]$TimeoutSec, [string]$Title = '')
+    $inv = New-DesignerInvocation -BaseName $BaseName -Command $Command -LogName $LogName
     while ($true) {
         if ($BaseName -ieq $script:ProdBase -and $Command[0] -in @('/LoadCfg', '/LoadConfigFromFiles', '/DeleteCfg', '/UpdateDBCfg')) {
-            $null = Get-BaseInfo $deployLink $BaseName $user $password
+            $null = Get-BaseInfo $deployLink $BaseName $inv.User $inv.Password
             Close-DeployWorkerConnection $deployLink $BaseName
         }
-        $result = Invoke-V8 -Exe $script:V8 -Arguments $argList -TimeoutSec $TimeoutSec -Title $Title -NoResultLine
-        $lines = @(Read-V8Log $logPath)
-        if ($null -ne $script:DeployReport -and $result.ExitCode -ne 0 -and $lines.Count -gt 0) {
-            Add-GateOperationLine -Context $script:DeployReport -Text ("{0}, код {1}:`n{2}" -f $LogName, $result.ExitCode, ($lines -join "`n"))
+        $v8Res = Invoke-V8 -Exe $script:V8 -Arguments $inv.ArgList -TimeoutSec $TimeoutSec -Title $Title -NoResultLine
+        $out = Complete-DesignerCall -BaseName $BaseName -LogName $LogName -LogPath $inv.LogPath -TimeoutSec $TimeoutSec -Title $Title -V8Result $v8Res
+        if ($out.ExitCode -eq 0 -or $out.TimedOut -or -not (Test-DesignerBusy $out.Lines)) { return $out }
+        if (-not (Resolve-DesignerBusy -BaseName $BaseName -Title (Get-NonEmptyTitle $Title $LogName))) { return $out }
+    }
+}
+
+function Invoke-DesignerPair {
+    # Одновременный запуск двух конфигураторов на разных базах (например, erp_base || erp_temp).
+    param([hashtable]$Left, [hashtable]$Right, [string]$ProgressTitle = '')
+    $specs = @($Left, $Right)
+    $tasks = New-Object System.Collections.Generic.List[hashtable]
+    $invs = New-Object System.Collections.Generic.List[object]
+    foreach ($sp in $specs) {
+        $inv = New-DesignerInvocation -BaseName $sp.BaseName -Command $sp.Command -LogName $sp.LogName
+        if ($sp.BaseName -ieq $script:ProdBase -and $sp.Command[0] -in @('/LoadCfg', '/LoadConfigFromFiles', '/DeleteCfg', '/UpdateDBCfg')) {
+            $null = Get-BaseInfo $deployLink $sp.BaseName $inv.User $inv.Password
+            Close-DeployWorkerConnection $deployLink $sp.BaseName
         }
-        if ($Title) {
-            # Итог операции - сразу под её строкой «начато»: готово или нет, за сколько и что написал конфигуратор.
-            $problem = ''
-            if ($result.TimedOut) { $problem = "Конфигуратор $BaseName превысил лимит $TimeoutSec с. Процесс остановлен. Проверь последнюю запись в $logPath." }
-            elseif ($result.ExitCode -ne 0) {
-                $detail = (@($lines | Where-Object { $_ }) | Select-Object -First 3) -join ' '
-                if (-not $detail) { $detail = 'Конфигуратор не записал причину. Проверь журнал регистрации базы за время шага.' }
-                $problem = Get-MaskedLine ("Конфигуратор {0} завершился с кодом {1}. {2} Журнал шага: {3}" -f $BaseName, $result.ExitCode, $detail, $logPath)
+        $invs.Add($inv)
+        $tasks.Add(@{ Exe = $script:V8; Arguments = $inv.ArgList; TimeoutSec = [int]$sp.TimeoutSec; Title = [string]$sp.Title })
+    }
+    if (-not $ProgressTitle) { $ProgressTitle = [string]$Left.Title }
+    $v8Results = @(Invoke-V8Group -Tasks $tasks.ToArray() -ProgressTitle $ProgressTitle)
+    $outputs = New-Object System.Collections.Generic.List[object]
+    for ($idx = 0; $idx -lt 2; $idx++) {
+        $sp = $specs[$idx]
+        $inv = $invs[$idx]
+        $res = Complete-DesignerCall -BaseName $sp.BaseName -LogName $sp.LogName -LogPath $inv.LogPath -TimeoutSec ([int]$sp.TimeoutSec) -Title ([string]$sp.Title) -V8Result $v8Results[$idx]
+        if ($res.ExitCode -ne 0 -and -not $res.TimedOut -and (Test-DesignerBusy $res.Lines)) {
+            if (Resolve-DesignerBusy -BaseName $sp.BaseName -Title (Get-NonEmptyTitle $sp.Title $sp.LogName)) {
+                $res = Invoke-Designer -BaseName $sp.BaseName -Command $sp.Command -LogName $sp.LogName -TimeoutSec ([int]$sp.TimeoutSec) -Title ([string]$sp.Title)
             }
-            $resultStatus = 'OK'
-            if ($problem) { $resultStatus = 'FAIL' }
-            Write-UiOperationResult -Title $Title -Status $resultStatus -Seconds $result.Seconds -Problem $problem
         }
-        if ($result.ExitCode -eq 0 -or $result.TimedOut -or -not (Test-DesignerBusy $lines)) { break }
-        if (-not (Resolve-DesignerBusy -BaseName $BaseName -Title (Get-NonEmptyTitle $Title $LogName))) { break }
+        $outputs.Add($res)
     }
-    return [pscustomobject]@{
-        ExitCode = $result.ExitCode
-        TimedOut = $result.TimedOut
-        Seconds  = $result.Seconds
-        Log      = $logPath
-        Lines    = $lines
-        Text     = (($lines | Where-Object { $_ }) -join ' ')
-    }
+    return $outputs.ToArray()
 }
 
 function Get-NonEmptyTitle {
@@ -1214,6 +1338,7 @@ function Get-DeployWindowEnd {
 $script:WarnLink = $null
 $script:AwaitProdSessions = $false
 $script:ContinueWithProdSessions = $false
+$script:PendingImmediateLock = $false
 $sessionLockHours = [int](Get-Setting $cfg 'SessionLockHours' 2)
 if ($sessionLockHours -lt 1) { $sessionLockHours = 1 }
 # Предупреждение пользователей рабочей перед обновлением: за сколько минут до начала блокировки сеансов.
@@ -1245,6 +1370,21 @@ if ($plainLoginTimeoutSec -lt 0) { $plainLoginTimeoutSec = 0 }
 $comTimeoutSec = [int](Get-Setting $cfg 'ComTimeoutSec' 300)
 # Сколько ждать один сеанс записи внешней обработки в справочник (regepf, unregepf).
 $processingTimeoutSec = [int](Get-Setting $cfg 'ProcessingTimeoutSec' 600)
+# Глубина ЖР при сверке дат обработок: auto (дней с последнего обновления рабочей базы, без истории 5), число дней или 0 (не читать ЖР).
+$processingEventLogDaysSetting = Get-Setting $cfg 'ProcessingEventLogDays' 'auto'
+$script:LastLoggedEventLogDays = $null
+# Способ получения разницы обработок в отчёте: git (через GitHub compare / ссылку, без 32 выгрузок), off (только версии/хэши) или designer (прежние выгрузки).
+$deployReportProcessingDiffRaw = Get-Setting $cfg 'DeployReportProcessingDiff' 'git'
+$deployReportProcessingDiff = if ($deployReportProcessingDiffRaw -is [bool]) {
+    if ($deployReportProcessingDiffRaw) { 'designer' } else { 'off' }
+} else {
+    $diffModeText = ([string]$deployReportProcessingDiffRaw).Trim().ToLowerInvariant()
+    if ($diffModeText -in @('0', 'false', 'off', 'none', 'no')) { 'off' }
+    elseif ($diffModeText -in @('1', 'true', 'designer', 'full')) { 'designer' }
+    else { 'git' }
+}
+$batchProcessingRegister = [bool](Get-Setting $cfg 'BatchProcessingRegister' $true)
+$checkIgnoreExtensions = @(Get-Setting $cfg 'CheckIgnoreExtensions' @() | Where-Object { $_ })
 
 
 # Статистика длительностей шагов: тот же журнал, что у гейта, база - рабочая (stats.ps1).
@@ -1255,6 +1395,7 @@ if ($script:ShowDeployStages) { Publish-DeployPipeline }
 
 $deployRoot = Resolve-RootPath ([string](Get-Setting $cfg 'DeployDir' 'deploy'))
 $mirrorRoot = Join-Path $deployRoot 'mirror'
+$epfCacheDir = Join-Path $deployRoot 'epf-cache'
 $runId = Get-Date -Format 'yyyyMMdd-HHmmss'
 $viewOnly = ($BaseState -or $ManualLocks -or $CloseBase -or $OpenBase -or $CompareExtensions -or $CompareProcessings -or $ProdPreCheck -or $ComCheck -or $GitExport -or $GitImport -or $GitProd -or $GitTypical -or $Delivery)
 if ($viewOnly) {
@@ -1406,9 +1547,9 @@ function Get-ExtensionVersion {
     return ''
 }
 
-function Invoke-UiBackground {
-    # У зависшего вызова COM нет кооперативной отмены. Отдельный STA-процесс можно снять, оставив родителю блокировки.
-    param([scriptblock]$Script, [object[]]$Arguments, [string]$Title, [int]$TimeoutSec, [string]$ProgressTitle = $Title)
+function Invoke-UiBackgroundGroup {
+    # Параллельный запуск нескольких STA-воркеров (например, чтение temp и рабочей одновременно) с общей полосой хода и остановкой по q.
+    param([hashtable[]]$Tasks, [int]$TimeoutSec, [string]$ProgressTitle = '')
     Test-UiStop
     $worker = @'
 $ErrorActionPreference = 'Stop'
@@ -1429,55 +1570,110 @@ try {
     exit 1
 }
 '@
-    # В аргументах процесса только постоянный код. Строка подключения передаётся по pipe, без файла и журнала.
-    $info = [Diagnostics.ProcessStartInfo]::new()
-    $info.FileName = Join-Path $PSHOME 'powershell.exe'
-    $info.Arguments = '-NoLogo -NoProfile -NonInteractive -STA -OutputFormat Text -EncodedCommand ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($worker))
-    $info.UseShellExecute = $false
-    $info.CreateNoWindow = $true
-    $info.RedirectStandardInput = $true
-    $info.RedirectStandardOutput = $true
-    $info.RedirectStandardError = $true
-    $info.StandardOutputEncoding = $info.StandardErrorEncoding = [Text.UTF8Encoding]::new($false)
-    $payload = [System.Management.Automation.PSSerializer]::Serialize(@{ Script = $Script.ToString(); Arguments = $Arguments }, 16)
-    $watch = [Diagnostics.Stopwatch]::StartNew()
-    $plan = Get-StatPlan $Title
-    Write-UiProgress -Title $ProgressTitle -Elapsed 0 -Expected $plan
-    $process = [Diagnostics.Process]::Start($info)
-    $result = $null
-    $errorText = ''
-    $status = 'OK'
-    try {
-        Register-UiProcess $process
-        $readOutput = $process.StandardOutput.ReadToEndAsync()
-        $readError = $process.StandardError.ReadToEndAsync()
-        $process.StandardInput.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($payload)))
-        $process.StandardInput.Close()
-        if (Wait-UiProcess -Process $process -Watch $watch -TimeoutSec $TimeoutSec -Title $ProgressTitle -Expected $plan) {
-            $text = $readOutput.GetAwaiter().GetResult()
-            if ($process.ExitCode -eq 0) { $result = [System.Management.Automation.PSSerializer]::Deserialize($text) }
-            else {
-                $errorText = $readError.GetAwaiter().GetResult().Trim()
-                if (-not $errorText) { $errorText = "процесс чтения 1С завершился с кодом $($process.ExitCode)" }
-                $status = 'FAIL'
-            }
-        } else {
-            $status = 'TIMEOUT'
-            $errorText = "нет ответа за $TimeoutSec с (настройка ComTimeoutSec)"
-        }
-    } catch {
-        $errorText = $_.Exception.GetBaseException().Message
-        $status = 'FAIL'
-    } finally {
-        if (-not $process.HasExited) {
-            try { $process.Kill() } catch [InvalidOperationException] { }
-            $process.WaitForExit()
-        }
-        $null = $UiStopState.Children.Remove($process)
-        $process.Dispose()
+    $encodedWorker = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($worker))
+    $plan = 0.0
+    foreach ($task in @($Tasks)) {
+        $p = [double](Get-StatPlan ([string]$task.Title))
+        if ($p -gt $plan) { $plan = $p }
     }
-    Add-StatFact -Title $Title -Seconds $watch.Elapsed.TotalSeconds -Status $status
-    return [pscustomobject]@{ Ok = ($status -eq 'OK'); Error = $errorText; Result = $result }
+    if (-not $ProgressTitle -and @($Tasks).Count -gt 0) { $ProgressTitle = [string]$Tasks[0].Title }
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    Write-UiProgress -Title $ProgressTitle -Elapsed 0 -Expected $plan
+    $slots = New-Object System.Collections.Generic.List[object]
+    try {
+        foreach ($task in @($Tasks)) {
+            $info = [Diagnostics.ProcessStartInfo]::new()
+            $info.FileName = Join-Path $PSHOME 'powershell.exe'
+            $info.Arguments = '-NoLogo -NoProfile -NonInteractive -STA -OutputFormat Text -EncodedCommand ' + $encodedWorker
+            $info.UseShellExecute = $false
+            $info.CreateNoWindow = $true
+            $info.RedirectStandardInput = $true
+            $info.RedirectStandardOutput = $true
+            $info.RedirectStandardError = $true
+            $info.StandardOutputEncoding = $info.StandardErrorEncoding = [Text.UTF8Encoding]::new($false)
+            $payload = [System.Management.Automation.PSSerializer]::Serialize(@{ Script = $task.Script.ToString(); Arguments = $task.Arguments }, 16)
+            $proc = [Diagnostics.Process]::Start($info)
+            Register-UiProcess $proc
+            $null = $proc.Handle
+            $readOut = $proc.StandardOutput.ReadToEndAsync()
+            $readErr = $proc.StandardError.ReadToEndAsync()
+            $proc.StandardInput.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($payload)))
+            $proc.StandardInput.Close()
+            $slots.Add([pscustomobject]@{
+                Title = [string]$task.Title; Process = $proc; ReadOut = $readOut; ReadErr = $readErr
+                Done = $false; FinishedAt = 0.0; Result = $null; Error = ''; Status = 'OK'
+            })
+        }
+        while ($true) {
+            Test-UiStop
+            $allDone = $true
+            foreach ($slot in $slots) {
+                if (-not $slot.Done) {
+                    if ($slot.Process.HasExited) {
+                        $slot.Done = $true
+                        $slot.FinishedAt = $watch.Elapsed.TotalSeconds
+                    }
+                    else { $allDone = $false }
+                }
+            }
+            if ($allDone) { Test-UiStop; break }
+            if ($watch.Elapsed.TotalSeconds -ge $TimeoutSec) { break }
+            Write-UiProgress -Title $ProgressTitle -Elapsed $watch.Elapsed.TotalSeconds -Expected $plan
+            Start-Sleep -Milliseconds 250
+        }
+        Complete-UiProgress
+        foreach ($slot in $slots) {
+            try {
+                if ($slot.Done -or $slot.Process.HasExited) {
+                    $slot.Process.WaitForExit()
+                    if (-not $slot.Done) { $slot.Done = $true; $slot.FinishedAt = $watch.Elapsed.TotalSeconds }
+                    $text = $slot.ReadOut.GetAwaiter().GetResult()
+                    if ($slot.Process.ExitCode -eq 0) { $slot.Result = [System.Management.Automation.PSSerializer]::Deserialize($text) }
+                    else {
+                        $slot.Error = $slot.ReadErr.GetAwaiter().GetResult().Trim()
+                        if (-not $slot.Error) { $slot.Error = "процесс чтения 1С завершился с кодом $($slot.Process.ExitCode)" }
+                        $slot.Status = 'FAIL'
+                    }
+                }
+                else {
+                    $slot.Status = 'TIMEOUT'
+                    $slot.Error = "нет ответа за $TimeoutSec с (настройка ComTimeoutSec)"
+                    $slot.FinishedAt = $watch.Elapsed.TotalSeconds
+                }
+            }
+            catch {
+                $slot.Error = $_.Exception.GetBaseException().Message
+                $slot.Status = 'FAIL'
+                if ($slot.FinishedAt -le 0) { $slot.FinishedAt = $watch.Elapsed.TotalSeconds }
+            }
+        }
+    }
+    finally {
+        Complete-UiProgress
+        foreach ($slot in $slots) {
+            if ($null -ne $slot.Process) {
+                if (-not $slot.Process.HasExited) {
+                    try { $slot.Process.Kill() } catch [InvalidOperationException] { }
+                    try { $slot.Process.WaitForExit() } catch { }
+                }
+                $null = $UiStopState.Children.Remove($slot.Process)
+                $slot.Process.Dispose()
+            }
+        }
+    }
+    $outputs = New-Object System.Collections.Generic.List[object]
+    foreach ($slot in $slots) {
+        Add-StatFact -Title $slot.Title -Seconds ([Math]::Max(0.0, $slot.FinishedAt)) -Status $slot.Status
+        $outputs.Add([pscustomobject]@{ Ok = ($slot.Status -eq 'OK'); Error = $slot.Error; Result = $slot.Result })
+    }
+    return $outputs.ToArray()
+}
+
+function Invoke-UiBackground {
+    # У зависшего вызова COM нет кооперативной отмены. Отдельный STA-процесс можно снять, оставив родителю блокировки.
+    param([scriptblock]$Script, [object[]]$Arguments, [string]$Title, [int]$TimeoutSec, [string]$ProgressTitle = $Title)
+    $results = @(Invoke-UiBackgroundGroup -Tasks @(@{ Script = $Script; Arguments = $Arguments; Title = $Title }) -TimeoutSec $TimeoutSec -ProgressTitle $ProgressTitle)
+    return $results[0]
 }
 
 function New-V8Connector {
@@ -1751,6 +1947,43 @@ function Get-DeployHistory {
     return $list.ToArray()
 }
 
+function Resolve-ProcessingEventLogDays {
+    # Авто-глубина ЖР: сколько дней рабочая база не обновлялась (минимум 1, без истории 5, верхний порог 90).
+    $raw = [string]$processingEventLogDaysSetting
+    $parsed = 0
+    if ($raw -and [int]::TryParse($raw.Trim(), [ref]$parsed)) {
+        return $(if ($parsed -le 0) { 0 } else { $parsed })
+    }
+    $targetVar = Get-Variable -Name deployTarget -ErrorAction SilentlyContinue
+    $targetId = if ($null -ne $targetVar -and $null -ne $targetVar.Value) { [string]$targetVar.Value.Identity } else { '' }
+    $lastAt = $null
+    foreach ($rec in @(Get-DeployHistory)) {
+        if ([string](Get-JsonValue $rec 'mode' '') -eq 'rollback') { continue }
+        $recTarget = [string](Get-JsonValue $rec 'target' '')
+        if ($targetId -and $recTarget -and $recTarget -cne $targetId) { continue }
+        $timeText = [string](Get-JsonValue $rec 'time' '')
+        if ($timeText) {
+            try { $lastAt = [datetime]::Parse($timeText, [System.Globalization.CultureInfo]::InvariantCulture); break } catch { }
+        }
+        $rid = [string](Get-JsonValue $rec 'runId' '')
+        if ($rid -match '^\d{8}-\d{6}$') {
+            try { $lastAt = [datetime]::ParseExact($rid, 'yyyyMMdd-HHmmss', $null); break } catch { }
+        }
+    }
+    $days = 5
+    $reason = 'история обновлений не найдена'
+    if ($null -ne $lastAt) {
+        $daysSince = ([datetime]::Today - $lastAt.Date).Days
+        $days = [Math]::Min(90, [Math]::Max(1, $daysSince))
+        $reason = "последнее обновление $($lastAt.ToString('yyyy-MM-dd'))"
+    }
+    if ($script:LastLoggedEventLogDays -ne $days) {
+        $script:LastLoggedEventLogDays = $days
+        Write-RunLog ("ЖР обработок: глубина {0} дн. ({1})" -f $days, $reason)
+    }
+    return $days
+}
+
 function Get-DeployModeText {
     param($Record)
     $mode = [string](Get-JsonValue $Record 'mode' '')
@@ -1901,24 +2134,75 @@ function Get-ExtensionData {
     return ($result.ExitCode -eq 0 -and (Test-Path -LiteralPath $Path))
 }
 
-function Export-Processings {
-    # Внешние обработки и отчёты базы (справочник ДополнительныеОтчетыИОбработки, не помеченные на удаление)
-    # в файлы папки Dir. Возвращает список: имя объекта, наименование, версия, файл, хеш файла.
-    # All (для git, раздел 5.23) - все элементы с именем объекта, и помеченные на удаление, каждый файл - в папке
-    # своей ссылки; ещё вид, пометка удаления, публикация, безопасный режим, ссылка, назначение; элемент без файла -
-    # с File = ''.
-    # Внешнее соединение - в фоне, со строкой хода и таймаутом (ComTimeoutSec, втрое: файлов бывает много):
-    # раньше синхронный вызов вешал экран, и до кнопки остановки скрипт не доходил.
-    param([string]$BaseName, [string]$User, [string]$Password, [string]$Dir, [switch]$All, [switch]$WithDates, [switch]$ForGit, [switch]$WithSchedules, [switch]$WithExtensionStates)
-    New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+function New-ExportProcessingsTask {
+    # Формирует фоновое задание COM-чтения обработок, расширений и (опционально) регистра выполненных действий за один сеанс.
+    param(
+        [string]$BaseName,
+        [string]$User,
+        [string]$Password,
+        [string]$Dir,
+        [switch]$All,
+        [switch]$WithDates,
+        [switch]$ForGit,
+        [switch]$WithSchedules,
+        [switch]$WithExtensionStates,
+        [switch]$HashesOnly,
+        [switch]$SkipProcessings,
+        [string]$CacheDir = '',
+        [string]$ReadActionRegister = '',
+        [string[]]$ActionIds = @(),
+        [int]$EventLogDays = -1
+    )
+    if ($EventLogDays -lt 0) {
+        $EventLogDays = if (($All -or $WithDates) -and -not $HashesOnly -and -not $SkipProcessings) { Resolve-ProcessingEventLogDays } else { 0 }
+    }
+    if (-not $HashesOnly -and -not $SkipProcessings) { New-Item -ItemType Directory -Path $Dir -Force | Out-Null }
+    if ($CacheDir -and -not $HashesOnly -and -not $SkipProcessings) { New-Item -ItemType Directory -Path $CacheDir -Force | Out-Null }
     $reader = {
-        param([string]$Line, [string]$Dir, [string]$FakeScript, [string]$FakeFile, [bool]$All, [bool]$ReadDates, [string[]]$ExcludedProcessings, [bool]$WithSchedules, [bool]$ReadExtensions)
+        param(
+            [string]$Line,
+            [string]$Dir,
+            [string]$FakeScript,
+            [string]$FakeFile,
+            [bool]$All,
+            [bool]$ReadDates,
+            [string[]]$ExcludedProcessings,
+            [bool]$WithSchedules,
+            [bool]$ReadExtensions,
+            [bool]$HashesOnly,
+            [bool]$SkipProcessings,
+            [string]$CacheDir,
+            [string]$ActionRegister,
+            [string[]]$ActionIds,
+            [int]$EventLogDays
+        )
         if ($FakeScript) { . $FakeScript; $connector = New-FakeComConnector $FakeFile }
         else { $connector = New-Object -ComObject V83.COMConnector }
+        $member = {
+            param($Object, [string]$Name, [object[]]$Arguments = $null)
+            if ($null -eq $Object) { throw ("нет объекта, у которого брать «{0}»" -f $Name) }
+            if ([Runtime.InteropServices.Marshal]::IsComObject($Object)) {
+                $flags = [System.Reflection.BindingFlags]::GetProperty
+                $raw = $null
+                if ($null -ne $Arguments) {
+                    $flags = [System.Reflection.BindingFlags]::InvokeMethod
+                    $raw = New-Object 'object[]' $Arguments.Count
+                    for ($k = 0; $k -lt $Arguments.Count; $k++) { if ($null -ne $Arguments[$k]) { $raw[$k] = $Arguments[$k].PSObject.BaseObject } }
+                }
+                $comType = [type]::GetType('System.__ComObject')
+                if ($null -eq $comType) { $comType = $Object.GetType() }
+                return , ($comType.InvokeMember($Name, $flags, $null, $Object, $raw))
+            }
+            if ($null -ne $Arguments) { return , ($Object.$Name.Invoke($Arguments)) }
+            return , ($Object.$Name)
+        }
         $connection = $null
         $found = New-Object System.Collections.Generic.List[object]
         $extItems = @{}
         $extOk = $false
+        $extError = ''
+        $actionDone = @{}
+        $actionDoneOk = $false
         try {
             try { $connection = $connector.Connect($Line) }
             catch {
@@ -1926,250 +2210,318 @@ function Export-Processings {
                 while ($null -ne $connectError.InnerException) { $connectError = $connectError.InnerException }
                 throw ([string]$connectError.Message)
             }
-            $query = $connection.NewObject('Query')
-            $queryText = 'ВЫБРАТЬ Спр.Наименование КАК Title, Спр.ИмяОбъекта КАК ObjName, Спр.Версия КАК Version, ' +
-                'ПРЕДСТАВЛЕНИЕ(Спр.Вид) КАК Kind, Спр.ХранилищеОбработки КАК Storage, Спр.ПометкаУдаления КАК Deleted, ' +
-                'ПРЕДСТАВЛЕНИЕ(Спр.Публикация) КАК Use, Спр.БезопасныйРежим КАК SafeMode, Спр.Ссылка КАК Ref ' +
-                'ИЗ Справочник.ДополнительныеОтчетыИОбработки КАК Спр'
-            if (-not $All) { $queryText += ' ГДЕ НЕ Спр.ПометкаУдаления' }
-            $query.Text = $queryText
-            $selection = $query.Execute().Select()
-            $sha = [System.Security.Cryptography.SHA256]::Create()
-            while ($selection.Next()) {
-                # Поля - по номеру (Получить(Индекс)) в порядке запроса: обращение по псевдониму через COM на
-                # рабочей дало «The property 'ObjName' cannot be found».
-                $title = [string]$selection.Get(0)
-                $objName = [string]$selection.Get(1)
-                $version = [string]$selection.Get(2)
-                $kind = [string]$selection.Get(3)
-                if (-not $objName -or $objName -in $ExcludedProcessings) { continue }
-                $extension = '.epf'
-                if ($kind -match 'тч[её]т') { $extension = '.erf' }
-                # ** Хлебников С.Ю. 20261124 Одно имя может относиться к нескольким карточкам.
-                $refId = [guid]::Parse([string]$connection.String($selection.Get(8).UUID())).ToString()
-                $refDir = Join-Path $Dir $refId
-                New-Item -ItemType Directory -Path $refDir -Force | Out-Null
-                $file = Join-Path $refDir ($objName + $extension)
-                $entry = [pscustomobject]@{
-                    ObjName = $objName; Title = $title; Version = $version; File = ''; Hash = ''; Kind = $kind
-                    Deleted = [bool]$selection.Get(5); Use = [string]$selection.Get(6); SafeMode = [bool]$selection.Get(7); Ref = $refId
-                    Targets = @(); TargetsError = ''; CardUpdatedAt = ''; CardDateSource = ''; FileUpdatedAt = ''; Schedules = @()
-                }
-                if ($All) { $found.Add($entry) }
-                # ** Хлебников С.Ю. 20261124 конец
-                $storage = $selection.Get(4)
-                if ($null -eq $storage) { continue }
-                $data = $storage.Get()
-                if ($null -eq $data) { continue }
-                $data.Write($file)
-                if (-not (Test-Path -LiteralPath $file)) { continue }
-                $hash = [System.BitConverter]::ToString($sha.ComputeHash([System.IO.File]::ReadAllBytes($file)))
-                $entry.File = $file
-                $entry.Hash = $hash
-                if (-not $All) { $found.Add($entry) }
-            }
-            # ** Хлебников С.Ю. 20261124 Читаем даты в той же базе, что и файлы; отсутствие права на ЖР допустимо.
-            if ($ReadDates -and $found.Count) {
-                $byRef = @{}
-                foreach ($entry in $found) { $byRef[$entry.Ref] = $entry }
-                try {
-                    $dates = $connection.NewObject('Query')
-                    $dates.Text = 'ВЫБРАТЬ В.Объект, МАКСИМУМ(В.ДатаВерсии) КАК ДатаКарточки ИЗ РегистрСведений.ВерсииОбъектов КАК В ' +
-                        'ГДЕ В.Объект ССЫЛКА Справочник.ДополнительныеОтчетыИОбработки СГРУППИРОВАТЬ ПО В.Объект'
-                    $rows = $dates.Execute().Select()
-                    while ($rows.Next()) {
-                        $id = [string]$connection.String($rows.Get(0).UUID())
-                        if ($byRef.ContainsKey($id)) {
-                            $byRef[$id].CardUpdatedAt = ([datetime]$rows.Get(1)).ToString('yyyy-MM-ddTHH:mm:ss')
-                            $byRef[$id].CardDateSource = 'БСП'
-                        }
-                    }
-                } catch { } # Регистр необязателен для других конфигураций.
-                try {
-                    $events = $connection.NewObject('ValueTable')
-                    $filter = $connection.NewObject('Structure')
-                    $kinds = $connection.NewObject('Array')
-                    foreach ($kindName in @('_$Data$_.Update','_$Data$_.New','Gate.ProcessingFileChanged')) { [void]$kinds.Add($kindName) }
-                    $filter.Insert('Событие', $kinds)
-                    # PowerShell 5.1 получает свойства глобального контекста 1С через IDispatch.
-                    if ($FakeScript) {
-                        $meta = $connection.Metadata
-                        $committed = 'Зафиксирована'
-                    } else {
-                        $comType = [type]::GetType('System.__ComObject')
-                        $metadata = $comType.InvokeMember('Metadata','GetProperty',$null,$connection,$null)
-                        $meta = $metadata.FindByFullName('Справочник.ДополнительныеОтчетыИОбработки')
-                        $statuses = $comType.InvokeMember('СтатусТранзакцииЗаписиЖурналаРегистрации','GetProperty',$null,$connection,$null)
-                        $committed = $comType.InvokeMember('Зафиксирована','GetProperty',$null,$statuses,$null)
-                    }
-                    $filter.Insert('Метаданные', $meta)
-                    $filter.Insert('СтатусТранзакции', $committed)
-                    # При большой истории читаем ближайший целиком попавший интервал.
-                    foreach ($days in 365, 30, 7, 1) {
-                        $filter.Insert('ДатаНачала', [datetime]::Today.AddDays(-$days))
-                        $connection.UnloadEventLog($events, $filter, 'Дата,Событие,Данные,Комментарий', [Type]::Missing, 5001)
-                        $count = $events.Count()
-                        if ($count -le 5000) { break }
-                    }
-                    $journal = @{}
-                    if ($count -le 5000) {
-                        for ($i = 0; $i -lt $count; $i++) {
-                            $eventRow = $events.Get($i)
-                            $id = [string]$connection.String($eventRow.Get(2).UUID())
-                            if (-not $byRef.ContainsKey($id)) { continue }
-                            if (-not $journal.ContainsKey($id)) { $journal[$id] = @{ FileAt=''; Hash=''; CardAt='' } }
-                            $at = ([datetime]$eventRow.Get(0)).ToString('yyyy-MM-ddTHH:mm:ss')
-                            $record = $journal[$id]
-                            if ($eventRow.Get(1) -eq 'Gate.ProcessingFileChanged') {
-                                $hash = [string]$eventRow.Get(3)
-                                if ($at -gt $record.FileAt) { $record.FileAt = $at; $record.Hash = $hash }
-                                elseif ($at -eq $record.FileAt -and $record.Hash -ne $hash) { $record.Hash = '' }
-                            } elseif ($at -gt $record.CardAt) { $record.CardAt = $at }
-                        }
-                        foreach ($id in $journal.Keys) {
-                            $entry = $byRef[$id]
-                            if ($entry.Hash -and $entry.Hash.Replace('-', '') -eq $journal[$id].Hash) {
-                                $entry.FileUpdatedAt = $journal[$id].FileAt
-                            }
-                            if ($journal[$id].CardAt -gt $entry.CardUpdatedAt) {
-                                $entry.CardUpdatedAt = $journal[$id].CardAt
-                                $entry.CardDateSource = 'ЖР'
-                            }
-                        }
-                    }
-                } catch { } # У пользователя сравнения может отсутствовать право на ЖР.
-                foreach ($entry in $found) {
-                    if ($entry.CardUpdatedAt -gt $entry.FileUpdatedAt) { $entry.FileUpdatedAt = '' }
-                }
-            }
-            # ** Хлебников С.Ю. 20261124 конец
-            if ($All -and $found.Count -gt 0) {
-                # Назначение (для каких объектов) - отдельным запросом: не прочиталось - остальное всё равно нужно.
-                $targets = @{}
-                $targetsError = ''
-                try {
-                    $targetQuery = $connection.NewObject('Query')
-                    $targetQuery.Text = 'ВЫБРАТЬ Назн.Ссылка КАК Ref, Назн.ОбъектНазначения.ПолноеИмя КАК Target ' +
-                        'ИЗ Справочник.ДополнительныеОтчетыИОбработки.Назначение КАК Назн'
-                    $targetSelection = $targetQuery.Execute().Select()
-                    while ($targetSelection.Next()) {
-                        $refId = [string]$connection.String($targetSelection.Get(0).UUID())
-                        $target = [string]$targetSelection.Get(1)
-                        if (-not $target) { continue }
-                        if (-not $targets.ContainsKey($refId)) { $targets[$refId] = New-Object System.Collections.Generic.List[string] }
-                        if (-not $targets[$refId].Contains($target)) { $targets[$refId].Add($target) }
-                    }
-                }
-                catch { $targetsError = [string]$_.Exception.Message }
-                foreach ($entry in $found) {
-                    if ($targetsError) { $entry.TargetsError = $targetsError }
-                    elseif ($targets.ContainsKey($entry.Ref)) { $entry.Targets = @($targets[$entry.Ref] | Sort-Object) }
-                }
-            }
-            if ($WithSchedules -and $found.Count) {
-                $schedulesByRef = @{}
-                $comTypeSch = [type]::GetType('System.__ComObject')
-                try {
-                    $schQuery = $connection.NewObject('Query')
-                    $schQuery.Text = 'ВЫБРАТЬ К.Ссылка, К.Идентификатор, К.Представление, К.РегламентноеЗаданиеGUID ' +
-                        'ИЗ Справочник.ДополнительныеОтчетыИОбработки.Команды КАК К ' +
-                        'ГДЕ К.ВариантЗапуска = ЗНАЧЕНИЕ(Перечисление.СпособыВызоваДополнительныхОбработок.ВызовСерверногоМетода)'
-                    $schSelection = $schQuery.Execute().Select()
-                    $rjMgr = $null
-                    if ($FakeScript) { $rjMgr = $connection.ScheduledJobs }
-                    else { $rjMgr = $comTypeSch.InvokeMember('РегламентныеЗадания', 'GetProperty', $null, $connection, $null) }
-                    while ($schSelection.Next()) {
-                        $refId = [string]$connection.String($schSelection.Get(0).UUID())
-                        $cmdId = [string]$schSelection.Get(1)
-                        $cmdPres = [string]$schSelection.Get(2)
-                        $jobGuid = $schSelection.Get(3)
-                        if (-not $cmdId -or $null -eq $jobGuid) { continue }
-                        $job = $null
-                        if ($FakeScript) {
-                            if ($null -ne $rjMgr) { $job = $rjMgr.FindByUUID($jobGuid) }
-                            if ($null -ne $job) {
-                                $schedObj = $job.Schedule
-                                $schedItem = [pscustomobject]@{
-                                    commandId = $cmdId
-                                    presentation = $cmdPres
-                                    enabled = [bool]$job.Enabled
-                                    scheduleData = [string]$connection.ValueToStringInternal($schedObj)
-                                    scheduleText = [string]$connection.String($schedObj)
-                                }
-                                if (-not $schedulesByRef.ContainsKey($refId)) { $schedulesByRef[$refId] = New-Object System.Collections.Generic.List[object] }
-                                $schedulesByRef[$refId].Add($schedItem)
-                            }
-                        }
-                        else {
-                            $job = $comTypeSch.InvokeMember('НайтиПоУникальномуИдентификатору', 'InvokeMethod', $null, $rjMgr, @($jobGuid))
-                            if ($null -ne $job) {
-                                $schedObj = $comTypeSch.InvokeMember('Расписание', 'GetProperty', $null, $job, $null)
-                                $enabledVal = [bool]($comTypeSch.InvokeMember('Использование', 'GetProperty', $null, $job, $null))
-                                $schedData = [string]$connection.ValueToStringInternal($schedObj)
-                                $schedText = [string]$connection.String($schedObj)
-                                $schedItem = [pscustomobject]@{
-                                    commandId = $cmdId
-                                    presentation = $cmdPres
-                                    enabled = $enabledVal
-                                    scheduleData = $schedData
-                                    scheduleText = $schedText
-                                }
-                                if (-not $schedulesByRef.ContainsKey($refId)) { $schedulesByRef[$refId] = New-Object System.Collections.Generic.List[object] }
-                                $schedulesByRef[$refId].Add($schedItem)
-                            }
-                        }
-                    }
-                }
-                catch { }
-                foreach ($entry in $found) {
-                    if ($schedulesByRef.ContainsKey($entry.Ref)) { $entry.Schedules = @($schedulesByRef[$entry.Ref].ToArray()) }
-                }
-            }
+            # Читаем расширения первыми в сеансе: контракты (emergency-stop-com) опираются на чтение расширений до обработок.
             if ($ReadExtensions -and $null -ne $connection) {
-                # Читаем состояния расширений в этом же COM-сеансе, чтобы не открывать второе внешнее соединение к temp.
                 try {
-                    $member = {
-                        param($Object, [string]$Name, [object[]]$Arguments = $null)
-                        if ($null -eq $Object) { throw ("нет объекта, у которого брать «{0}»" -f $Name) }
-                        if ([Runtime.InteropServices.Marshal]::IsComObject($Object)) {
-                            $flags = [System.Reflection.BindingFlags]::GetProperty
-                            $raw = $null
-                            if ($null -ne $Arguments) {
-                                $flags = [System.Reflection.BindingFlags]::InvokeMethod
-                                $raw = New-Object 'object[]' $Arguments.Count
-                                for ($k = 0; $k -lt $Arguments.Count; $k++) { if ($null -ne $Arguments[$k]) { $raw[$k] = $Arguments[$k].PSObject.BaseObject } }
-                            }
-                            $comType = [type]::GetType('System.__ComObject')
-                            if ($null -eq $comType) { $comType = $Object.GetType() }
-                            return , ($comType.InvokeMember($Name, $flags, $null, $Object, $raw))
-                        }
-                        if ($null -ne $Arguments) { return , ($Object.$Name.Invoke($Arguments)) }
-                        return , ($Object.$Name)
-                    }
                     $manager = $null
+                    $managerError = ''
                     foreach ($managerName in @('ConfigurationExtensions', 'РасширенияКонфигурации')) {
-                        try { $manager = & $member $connection $managerName } catch { $manager = $null }
+                        try { $manager = & $member $connection $managerName }
+                        catch { $manager = $null; $managerError = [string]$_.Exception.Message }
                         if ($null -ne $manager) { break }
                     }
-                    if ($null -ne $manager) {
-                        $list = $null
-                        $source = $null
-                        try { $source = & $member (& $member $connection 'ConfigurationExtensionsSource') 'Database' } catch { $source = $null }
-                        if ($null -ne $source) { try { $list = & $member $manager 'Get' @((& $member $connection 'NewObject' @('Structure')), $source) } catch { $list = $null } }
-                        if ($null -eq $list) { $list = & $member $manager 'Get' @() }
-                        if ($null -ne $list) {
-                            $extCount = [int](& $member $list 'Count' @())
-                            for ($ei = 0; $ei -lt $extCount; $ei++) {
-                                $extension = & $member $list 'Get' @($ei)
-                                $extHash = ''
-                                try { $extHash = [string](& $member $connection 'Base64String' @((& $member $extension 'HashSum'))) } catch { $extHash = '' }
-                                $extItems[[string](& $member $extension 'Name')] = [pscustomobject]@{ Version = [string](& $member $extension 'Version'); Hash = $extHash }
-                            }
-                            $extOk = $true
+                    if ($null -eq $manager) {
+                        if (-not $managerError) { $managerError = 'свойство пустое' }
+                        throw ('расширения не прочитаны: РасширенияКонфигурации недоступны через внешнее соединение: {0} (диагностика - .\deploy.ps1 -ComCheck)' -f $managerError)
+                    }
+                    $list = $null
+                    $source = $null
+                    try { $source = & $member (& $member $connection 'ConfigurationExtensionsSource') 'Database' } catch { $source = $null }
+                    if ($null -ne $source) { try { $list = & $member $manager 'Get' @((& $member $connection 'NewObject' @('Structure')), $source) } catch { $list = $null } }
+                    if ($null -eq $list) { $list = & $member $manager 'Get' @() }
+                    if ($null -eq $list) { throw 'расширения не прочитаны: РасширенияКонфигурации.Получить() вернул пусто' }
+                    $extCount = [int](& $member $list 'Count' @())
+                    for ($ei = 0; $ei -lt $extCount; $ei++) {
+                        $extension = & $member $list 'Get' @($ei)
+                        $extHash = ''
+                        try { $extHash = [string](& $member $connection 'Base64String' @((& $member $extension 'HashSum'))) } catch { $extHash = '' }
+                        $extItems[[string](& $member $extension 'Name')] = [pscustomobject]@{ Version = [string](& $member $extension 'Version'); Hash = $extHash }
+                    }
+                    $extOk = $true
+                }
+                catch {
+                    $extOk = $false
+                    $extItems = @{}
+                    $extError = [string]$_.Exception.Message
+                }
+            }
+            if (-not $SkipProcessings) {
+                $query = $connection.NewObject('Query')
+                $queryText = 'ВЫБРАТЬ Спр.Наименование КАК Title, Спр.ИмяОбъекта КАК ObjName, Спр.Версия КАК Version, ' +
+                    'ПРЕДСТАВЛЕНИЕ(Спр.Вид) КАК Kind, Спр.ХранилищеОбработки КАК Storage, Спр.ПометкаУдаления КАК Deleted, ' +
+                    'ПРЕДСТАВЛЕНИЕ(Спр.Публикация) КАК Use, Спр.БезопасныйРежим КАК SafeMode, Спр.Ссылка КАК Ref ' +
+                    'ИЗ Справочник.ДополнительныеОтчетыИОбработки КАК Спр'
+                if (-not $All) { $queryText += ' ГДЕ НЕ Спр.ПометкаУдаления' }
+                $query.Text = $queryText
+                $selection = $query.Execute().Select()
+                $shaEnum = $null
+                if ([Runtime.InteropServices.Marshal]::IsComObject($connection)) {
+                    try {
+                        $hashFunc = & $member $connection 'HashFunction'
+                        $shaEnum = & $member $hashFunc 'SHA256'
+                    } catch { $shaEnum = $null }
+                }
+                $sha = [System.Security.Cryptography.SHA256]::Create()
+                try {
+                    while ($selection.Next()) {
+                        # Поля - по номеру (Получить(Индекс)) в порядке запроса: обращение по псевдониму через COM на
+                        # рабочей дало «The property 'ObjName' cannot be found».
+                        $title = [string]$selection.Get(0)
+                        $objName = [string]$selection.Get(1)
+                        $version = [string]$selection.Get(2)
+                        $kind = [string]$selection.Get(3)
+                        if (-not $objName -or $objName -in $ExcludedProcessings) { continue }
+                        $extension = '.epf'
+                        if ($kind -match 'тч[её]т') { $extension = '.erf' }
+                        # ** Хлебников С.Ю. 20261124 Одно имя может относиться к нескольким карточкам.
+                        $refId = [guid]::Parse([string]$connection.String($selection.Get(8).UUID())).ToString()
+                        $refDir = Join-Path $Dir $refId
+                        $file = Join-Path $refDir ($objName + $extension)
+                        $entry = [pscustomobject]@{
+                            ObjName = $objName; Title = $title; Version = $version; File = ''; Hash = ''; Kind = $kind
+                            Deleted = [bool]$selection.Get(5); Use = [string]$selection.Get(6); SafeMode = [bool]$selection.Get(7); Ref = $refId
+                            Targets = @(); TargetsError = ''; CardUpdatedAt = ''; CardDateSource = ''; FileUpdatedAt = ''; Schedules = @()
                         }
+                        if ($All) { $found.Add($entry) }
+                        # ** Хлебников С.Ю. 20261124 конец
+                        $storage = $selection.Get(4)
+                        if ($null -eq $storage -or $storage -is [System.DBNull]) { continue }
+                        $data = $storage.Get()
+                        if ($null -eq $data -or $data -is [System.DBNull]) { continue }
+                        $hash = ''
+                        if ($null -ne $shaEnum) {
+                            try {
+                                $hasher = & $member $connection 'NewObject' @('DataHashing', $shaEnum)
+                                $null = & $member $hasher 'Append' @($data)
+                                $sumData = & $member $hasher 'HashSum'
+                                $hex = [regex]::Replace(([string](& $member $connection 'GetHexStringFromBinaryData' @($sumData))).ToUpperInvariant(), '[^0-9A-F]', '')
+                                if ($hex.Length -eq 64) { $hash = [regex]::Replace($hex, '(..)(?!$)', '$1-') }
+                            } catch { $hash = '' }
+                        }
+                        if ($HashesOnly) {
+                            if (-not $hash) {
+                                New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+                                $tmpFile = Join-Path $Dir ($refId + '.bin')
+                                $data.Write($tmpFile)
+                                if (-not (Test-Path -LiteralPath $tmpFile)) { continue }
+                                $hash = [System.BitConverter]::ToString($sha.ComputeHash([System.IO.File]::ReadAllBytes($tmpFile)))
+                                Remove-Item -LiteralPath $tmpFile -Force -ErrorAction SilentlyContinue
+                            }
+                            $entry.Hash = $hash
+                            if (-not $All) { $found.Add($entry) }
+                            continue
+                        }
+                        New-Item -ItemType Directory -Path $refDir -Force | Out-Null
+                        $cachedUsed = $false
+                        $cacheFile = ''
+                        if ($CacheDir -and $hash) {
+                            $cacheFile = Join-Path $CacheDir ($hash.Replace('-', '').ToLowerInvariant() + '.bin')
+                            if (Test-Path -LiteralPath $cacheFile) {
+                                try {
+                                    Copy-Item -LiteralPath $cacheFile -Destination $file -Force -ErrorAction Stop
+                                    $cachedUsed = $true
+                                } catch { $cachedUsed = $false }
+                            }
+                        }
+                        if (-not $cachedUsed) {
+                            $data.Write($file)
+                            if (-not (Test-Path -LiteralPath $file)) { continue }
+                            if (-not $hash) { $hash = [System.BitConverter]::ToString($sha.ComputeHash([System.IO.File]::ReadAllBytes($file))) }
+                            if ($CacheDir -and $hash) {
+                                $cacheFile = Join-Path $CacheDir ($hash.Replace('-', '').ToLowerInvariant() + '.bin')
+                                if (-not (Test-Path -LiteralPath $cacheFile)) {
+                                    try {
+                                        if (-not (Test-Path -LiteralPath $CacheDir)) { New-Item -ItemType Directory -Path $CacheDir -Force | Out-Null }
+                                        $tmpCache = '{0}.{1}.tmp' -f $cacheFile, $PID
+                                        Copy-Item -LiteralPath $file -Destination $tmpCache -Force -ErrorAction Stop
+                                        if (-not (Test-Path -LiteralPath $cacheFile)) { Move-Item -LiteralPath $tmpCache -Destination $cacheFile -Force -ErrorAction SilentlyContinue }
+                                        else { Remove-Item -LiteralPath $tmpCache -Force -ErrorAction SilentlyContinue }
+                                    } catch { }
+                                }
+                            }
+                        }
+                        $entry.File = $file
+                        $entry.Hash = $hash
+                        if (-not $All) { $found.Add($entry) }
                     }
                 }
-                catch { $extOk = $false; $extItems = @{} }
+                finally { $sha.Dispose() }
+                # ** Хлебников С.Ю. 20261124 Читаем даты в той же базе, что и файлы; отсутствие права на ЖР допустимо.
+                if ($ReadDates -and $found.Count) {
+                    $byRef = @{}
+                    foreach ($entry in $found) { $byRef[$entry.Ref] = $entry }
+                    try {
+                        $dates = $connection.NewObject('Query')
+                        $dates.Text = 'ВЫБРАТЬ В.Объект, МАКСИМУМ(В.ДатаВерсии) КАК ДатаКарточки ИЗ РегистрСведений.ВерсииОбъектов КАК В ' +
+                            'ГДЕ В.Объект ССЫЛКА Справочник.ДополнительныеОтчетыИОбработки СГРУППИРОВАТЬ ПО В.Объект'
+                        $rows = $dates.Execute().Select()
+                        while ($rows.Next()) {
+                            $id = [string]$connection.String($rows.Get(0).UUID())
+                            if ($byRef.ContainsKey($id)) {
+                                $byRef[$id].CardUpdatedAt = ([datetime]$rows.Get(1)).ToString('yyyy-MM-ddTHH:mm:ss')
+                                $byRef[$id].CardDateSource = 'БСП'
+                            }
+                        }
+                    } catch { } # Регистр необязателен для других конфигураций.
+                    if ($EventLogDays -gt 0) {
+                        try {
+                            $events = $connection.NewObject('ValueTable')
+                            $filter = $connection.NewObject('Structure')
+                            $kinds = $connection.NewObject('Array')
+                            foreach ($kindName in @('_$Data$_.Update','_$Data$_.New','Gate.ProcessingFileChanged')) { [void]$kinds.Add($kindName) }
+                            $filter.Insert('Событие', $kinds)
+                            # PowerShell 5.1 получает свойства глобального контекста 1С через IDispatch.
+                            if ($FakeScript) {
+                                $meta = $connection.Metadata
+                                $committed = 'Зафиксирована'
+                            } else {
+                                $comType = [type]::GetType('System.__ComObject')
+                                $metadata = $comType.InvokeMember('Metadata','GetProperty',$null,$connection,$null)
+                                $meta = $metadata.FindByFullName('Справочник.ДополнительныеОтчетыИОбработки')
+                                $statuses = $comType.InvokeMember('СтатусТранзакцииЗаписиЖурналаРегистрации','GetProperty',$null,$connection,$null)
+                                $committed = $comType.InvokeMember('Зафиксирована','GetProperty',$null,$statuses,$null)
+                            }
+                            $filter.Insert('Метаданные', $meta)
+                            $filter.Insert('СтатусТранзакции', $committed)
+                            $dayWindows = New-Object System.Collections.Generic.List[int]
+                            foreach ($candidateDay in @($EventLogDays, 30, 7, 1)) {
+                                if ($candidateDay -gt 0 -and $candidateDay -le $EventLogDays -and -not $dayWindows.Contains($candidateDay)) {
+                                    $dayWindows.Add($candidateDay)
+                                }
+                            }
+                            if ($dayWindows.Count -eq 0) { $dayWindows.Add($EventLogDays) }
+                            $count = 0
+                            foreach ($days in $dayWindows) {
+                                $filter.Insert('ДатаНачала', [datetime]::Today.AddDays(-$days))
+                                $connection.UnloadEventLog($events, $filter, 'Дата,Событие,Данные,Комментарий', [Type]::Missing, 5001)
+                                $count = $events.Count()
+                                if ($count -le 5000) { break }
+                            }
+                            $journal = @{}
+                            if ($count -le 5000) {
+                                for ($i = 0; $i -lt $count; $i++) {
+                                    $eventRow = $events.Get($i)
+                                    $id = [string]$connection.String($eventRow.Get(2).UUID())
+                                    if (-not $byRef.ContainsKey($id)) { continue }
+                                    if (-not $journal.ContainsKey($id)) { $journal[$id] = @{ FileAt=''; Hash=''; CardAt='' } }
+                                    $at = ([datetime]$eventRow.Get(0)).ToString('yyyy-MM-ddTHH:mm:ss')
+                                    $record = $journal[$id]
+                                    if ($eventRow.Get(1) -eq 'Gate.ProcessingFileChanged') {
+                                        $hash = [string]$eventRow.Get(3)
+                                        if ($at -gt $record.FileAt) { $record.FileAt = $at; $record.Hash = $hash }
+                                        elseif ($at -eq $record.FileAt -and $record.Hash -ne $hash) { $record.Hash = '' }
+                                    } elseif ($at -gt $record.CardAt) { $record.CardAt = $at }
+                                }
+                                foreach ($id in $journal.Keys) {
+                                    $entry = $byRef[$id]
+                                    if ($entry.Hash -and $entry.Hash.Replace('-', '') -eq $journal[$id].Hash) {
+                                        $entry.FileUpdatedAt = $journal[$id].FileAt
+                                    }
+                                    if ($journal[$id].CardAt -gt $entry.CardUpdatedAt) {
+                                        $entry.CardUpdatedAt = $journal[$id].CardAt
+                                        $entry.CardDateSource = 'ЖР'
+                                    }
+                                }
+                            }
+                        } catch { } # У пользователя сравнения может отсутствовать право на ЖР.
+                    }
+                    foreach ($entry in $found) {
+                        if ($entry.CardUpdatedAt -gt $entry.FileUpdatedAt) { $entry.FileUpdatedAt = '' }
+                    }
+                }
+                # ** Хлебников С.Ю. 20261124 конец
+                if ($All -and $found.Count -gt 0) {
+                    $targets = @{}
+                    $targetsError = ''
+                    try {
+                        $targetQuery = $connection.NewObject('Query')
+                        $targetQuery.Text = 'ВЫБРАТЬ Назн.Ссылка КАК Ref, Назн.ОбъектНазначения.ПолноеИмя КАК Target ' +
+                            'ИЗ Справочник.ДополнительныеОтчетыИОбработки.Назначение КАК Назн'
+                        $targetSelection = $targetQuery.Execute().Select()
+                        while ($targetSelection.Next()) {
+                            $refId = [string]$connection.String($targetSelection.Get(0).UUID())
+                            $target = [string]$targetSelection.Get(1)
+                            if (-not $target) { continue }
+                            if (-not $targets.ContainsKey($refId)) { $targets[$refId] = New-Object System.Collections.Generic.List[string] }
+                            if (-not $targets[$refId].Contains($target)) { $targets[$refId].Add($target) }
+                        }
+                    }
+                    catch { $targetsError = [string]$_.Exception.Message }
+                    foreach ($entry in $found) {
+                        if ($targetsError) { $entry.TargetsError = $targetsError }
+                        elseif ($targets.ContainsKey($entry.Ref)) { $entry.Targets = @($targets[$entry.Ref] | Sort-Object) }
+                    }
+                }
+                if ($WithSchedules -and $found.Count) {
+                    $schedulesByRef = @{}
+                    $comTypeSch = [type]::GetType('System.__ComObject')
+                    try {
+                        $schQuery = $connection.NewObject('Query')
+                        $schQuery.Text = 'ВЫБРАТЬ К.Ссылка, К.Идентификатор, К.Представление, К.РегламентноеЗаданиеGUID ' +
+                            'ИЗ Справочник.ДополнительныеОтчетыИОбработки.Команды КАК К ' +
+                            'ГДЕ К.ВариантЗапуска = ЗНАЧЕНИЕ(Перечисление.СпособыВызоваДополнительныхОбработок.ВызовСерверногоМетода)'
+                        $schSelection = $schQuery.Execute().Select()
+                        $rjMgr = $null
+                        if ($FakeScript) { $rjMgr = $connection.ScheduledJobs }
+                        else { $rjMgr = $comTypeSch.InvokeMember('РегламентныеЗадания', 'GetProperty', $null, $connection, $null) }
+                        while ($schSelection.Next()) {
+                            $refId = [string]$connection.String($schSelection.Get(0).UUID())
+                            $cmdId = [string]$schSelection.Get(1)
+                            $cmdPres = [string]$schSelection.Get(2)
+                            $jobGuid = $schSelection.Get(3)
+                            if (-not $cmdId -or $null -eq $jobGuid) { continue }
+                            $job = $null
+                            if ($FakeScript) {
+                                if ($null -ne $rjMgr) { $job = $rjMgr.FindByUUID($jobGuid) }
+                                if ($null -ne $job) {
+                                    $schedObj = $job.Schedule
+                                    $schedItem = [pscustomobject]@{
+                                        commandId = $cmdId; presentation = $cmdPres; enabled = [bool]$job.Enabled
+                                        scheduleData = [string]$connection.ValueToStringInternal($schedObj)
+                                        scheduleText = [string]$connection.String($schedObj)
+                                    }
+                                    if (-not $schedulesByRef.ContainsKey($refId)) { $schedulesByRef[$refId] = New-Object System.Collections.Generic.List[object] }
+                                    $schedulesByRef[$refId].Add($schedItem)
+                                }
+                            }
+                            else {
+                                $job = $comTypeSch.InvokeMember('НайтиПоУникальномуИдентификатору', 'InvokeMethod', $null, $rjMgr, @($jobGuid))
+                                if ($null -ne $job) {
+                                    $schedObj = $comTypeSch.InvokeMember('Расписание', 'GetProperty', $null, $job, $null)
+                                    $enabledVal = [bool]($comTypeSch.InvokeMember('Использование', 'GetProperty', $null, $job, $null))
+                                    $schedItem = [pscustomobject]@{
+                                        commandId = $cmdId; presentation = $cmdPres; enabled = $enabledVal
+                                        scheduleData = [string]$connection.ValueToStringInternal($schedObj)
+                                        scheduleText = [string]$connection.String($schedObj)
+                                    }
+                                    if (-not $schedulesByRef.ContainsKey($refId)) { $schedulesByRef[$refId] = New-Object System.Collections.Generic.List[object] }
+                                    $schedulesByRef[$refId].Add($schedItem)
+                                }
+                            }
+                        }
+                    }
+                    catch { }
+                    foreach ($entry in $found) {
+                        if ($schedulesByRef.ContainsKey($entry.Ref)) { $entry.Schedules = @($schedulesByRef[$entry.Ref].ToArray()) }
+                    }
+                }
+            }
+            if ($ActionRegister -and $ActionRegister -cmatch '^[\p{L}_][\p{L}\p{Nd}_]*$' -and @($ActionIds).Count -gt 0) {
+                try {
+                    $qText = "ВЫБРАТЬ ПЕРВЫЕ 1 Выполненные.Действие ИЗ РегистрСведений.$ActionRegister КАК Выполненные ГДЕ Выполненные.Действие = &Действие"
+                    foreach ($aid in $ActionIds) {
+                        if (-not $aid) { continue }
+                        $aq = & $member $connection 'NewObject' @('Query', $qText)
+                        $null = & $member $aq 'SetParameter' @('Действие', $aid)
+                        $ares = & $member $aq 'Execute' @()
+                        if (-not (& $member $ares 'IsEmpty' @())) { $actionDone[$aid] = $true }
+                    }
+                    $actionDoneOk = $true
+                }
+                catch {
+                    $actionDoneOk = $false
+                    $actionDone = @{}
+                }
             }
         }
         finally {
@@ -2179,31 +2531,104 @@ function Export-Processings {
             [GC]::Collect()
             [GC]::WaitForPendingFinalizers()
         }
-        if ($ReadExtensions) {
-            return [pscustomobject]@{ Items = @($found.ToArray()); Extensions = $extItems; ExtensionsOk = $extOk }
+        if ($ReadExtensions -or $ActionRegister) {
+            return [pscustomobject]@{
+                Items = @($found.ToArray()); Extensions = $extItems; ExtensionsOk = $extOk; ExtensionsError = $extError
+                ActionDone = $actionDone; ActionDoneOk = $actionDoneOk
+            }
         }
         return , @($found.ToArray())
     }
     $progressTitle = "Читаю внешние отчёты и обработки из $BaseName"
     if ($ForGit) { $progressTitle += ' для сверки с Git' }
-    $call = Invoke-UiBackground -ProgressTitle $progressTitle -Script $reader -Arguments @((Get-ComConnectionLine $BaseName $User $Password), $Dir, $script:FakeComScript, [string]$env:CI_FAKE_COM, [bool]$All, [bool]($All -or $WithDates), $excludedProcessings, [bool]$WithSchedules, [bool]$WithExtensionStates) `
-        -Title ("Выгрузить обработки {0}" -f $BaseName) -TimeoutSec ($comTimeoutSec * 3)
-    $message = $call.Error
-    if ($Password -and $message) { $message = $message.Replace($Password, '***') }
-    if (-not $call.Ok) {
+    $taskArgs = @(
+        (Get-ComConnectionLine $BaseName $User $Password),
+        $Dir,
+        $script:FakeComScript,
+        [string]$env:CI_FAKE_COM,
+        [bool]$All,
+        [bool]($All -or $WithDates),
+        $excludedProcessings,
+        [bool]$WithSchedules,
+        [bool]$WithExtensionStates,
+        [bool]$HashesOnly,
+        [bool]$SkipProcessings,
+        [string]$CacheDir,
+        [string]$ReadActionRegister,
+        @($ActionIds),
+        [int]$EventLogDays
+    )
+    return [pscustomobject]@{
+        BaseName = $BaseName; Password = $Password; ProgressTitle = $progressTitle
+        ExpectStructured = [bool]($WithExtensionStates -or $ReadActionRegister)
+        Task = @{ Script = $reader; Arguments = $taskArgs; Title = ("Выгрузить обработки {0}" -f $BaseName) }
+    }
+}
+
+function Complete-ExportProcessingsCall {
+    param($Descriptor, $Call)
+    $message = $Call.Error
+    if ($Descriptor.Password -and $message) { $message = $message.Replace($Descriptor.Password, '***') }
+    if (-not $Call.Ok) {
         if (-not $message) { $message = 'внешнее соединение ничего не вернуло' }
-        Write-RunLog ("Обработки {0} через COM не выгружены: {1}" -f $BaseName, $message)
-        return [pscustomobject]@{ Ok = $false; Error = $message; Items = @(); Extensions = @{}; ExtensionsOk = $false }
+        Write-RunLog ("Обработки {0} через COM не выгружены: {1}" -f $Descriptor.BaseName, $message)
+        return [pscustomobject]@{
+            Ok = $false; Error = $message; Items = @(); Extensions = @{}; ExtensionsOk = $false
+            ExtensionsError = $message; ActionDone = @{}; ActionDoneOk = $false
+        }
     }
-    if ($WithExtensionStates -and $null -ne $call.Result -and $null -ne $call.Result.PSObject.Properties['Items']) {
-        $items = @($call.Result.Items | Where-Object { $null -ne $_ })
-        $extItems = if ($call.Result.Extensions -is [hashtable]) { $call.Result.Extensions } else { @{} }
-        $extOk = [bool]$call.Result.ExtensionsOk
-        if ($extOk) { Write-RunLog ("Расширения {0} через COM (вместе с обработками): {1}" -f $BaseName, (@($extItems.Keys | Sort-Object) -join ', ')) }
-        return [pscustomobject]@{ Ok = $true; Error = ''; Items = $items; Extensions = $extItems; ExtensionsOk = $extOk }
+    if ($Descriptor.ExpectStructured -and $null -ne $Call.Result -and $null -ne $Call.Result.PSObject.Properties['Items']) {
+        $items = @($Call.Result.Items | Where-Object { $null -ne $_ })
+        $extItems = if ($Call.Result.Extensions -is [hashtable]) { $Call.Result.Extensions } else { @{} }
+        $extOk = [bool]$Call.Result.ExtensionsOk
+        $extErr = [string](Get-JsonValue $Call.Result 'ExtensionsError' '')
+        if ($Descriptor.Password -and $extErr) { $extErr = $extErr.Replace($Descriptor.Password, '***') }
+        $actDone = if ($Call.Result.ActionDone -is [hashtable]) { $Call.Result.ActionDone } else { @{} }
+        $actDoneOk = [bool](Get-JsonValue $Call.Result 'ActionDoneOk' $false)
+        if ($extOk) { Write-RunLog ("Расширения {0} через COM (вместе с обработками): {1}" -f $Descriptor.BaseName, (@($extItems.Keys | Sort-Object) -join ', ')) }
+        elseif ($extErr) { Write-RunLog ("Расширения {0} через COM не прочитаны: {1}" -f $Descriptor.BaseName, $extErr) }
+        return [pscustomobject]@{
+            Ok = $true; Error = ''; Items = $items; Extensions = $extItems; ExtensionsOk = $extOk
+            ExtensionsError = $extErr; ActionDone = $actDone; ActionDoneOk = $actDoneOk
+        }
     }
-    $items = @($call.Result | Where-Object { $null -ne $_ })
-    return [pscustomobject]@{ Ok = $true; Error = ''; Items = $items; Extensions = @{}; ExtensionsOk = $false }
+    $items = @($Call.Result | Where-Object { $null -ne $_ })
+    return [pscustomobject]@{
+        Ok = $true; Error = ''; Items = $items; Extensions = @{}; ExtensionsOk = $false
+        ExtensionsError = ''; ActionDone = @{}; ActionDoneOk = $false
+    }
+}
+
+function Export-Processings {
+    # Внешние обработки и отчёты базы (справочник ДополнительныеОтчетыИОбработки) в файлы папки Dir или только хеши (-HashesOnly).
+    param(
+        [string]$BaseName, [string]$User, [string]$Password, [string]$Dir,
+        [switch]$All, [switch]$WithDates, [switch]$ForGit, [switch]$WithSchedules, [switch]$WithExtensionStates,
+        [switch]$HashesOnly, [switch]$SkipProcessings, [string]$CacheDir = '',
+        [string]$ReadActionRegister = '', [string[]]$ActionIds = @(), [int]$EventLogDays = -1
+    )
+    $desc = New-ExportProcessingsTask @PSBoundParameters
+    $call = Invoke-UiBackground -ProgressTitle $desc.ProgressTitle -Script $desc.Task.Script -Arguments $desc.Task.Arguments `
+        -Title $desc.Task.Title -TimeoutSec ($comTimeoutSec * 3)
+    return (Complete-ExportProcessingsCall -Descriptor $desc -Call $call)
+}
+
+function Export-ProcessingsPair {
+    # Параллельное чтение temp и рабочей баз через COM за один интервал ожидания.
+    param([hashtable]$TempParams, [hashtable]$ProdParams, [string]$ProgressTitle = '')
+    if (-not $TempParams.ContainsKey('EventLogDays') -and -not $ProdParams.ContainsKey('EventLogDays')) {
+        $autoDays = Resolve-ProcessingEventLogDays
+        $TempParams = $TempParams.Clone(); $TempParams['EventLogDays'] = $autoDays
+        $ProdParams = $ProdParams.Clone(); $ProdParams['EventLogDays'] = $autoDays
+    }
+    $tDesc = New-ExportProcessingsTask @TempParams
+    $pDesc = New-ExportProcessingsTask @ProdParams
+    if (-not $ProgressTitle) { $ProgressTitle = ("Читаю расширения и обработки {0} и {1}" -f $tDesc.BaseName, $pDesc.BaseName) }
+    $calls = @(Invoke-UiBackgroundGroup -Tasks @($tDesc.Task, $pDesc.Task) -TimeoutSec ($comTimeoutSec * 3) -ProgressTitle $ProgressTitle)
+    return [pscustomobject]@{
+        Temp = (Complete-ExportProcessingsCall -Descriptor $tDesc -Call $calls[0])
+        Prod = (Complete-ExportProcessingsCall -Descriptor $pDesc -Call $calls[1])
+    }
 }
 
 function Invoke-ProdClient {
@@ -2275,6 +2700,59 @@ function Invoke-ProdClient {
     return [pscustomobject]@{ Done = $done; Seconds = [int]$watch.Elapsed.TotalSeconds; Started = $started }
 }
 
+function Write-ProdProcessingInput {
+    param([string]$OutDir, [string]$File = '', [string]$TextFile = '', [string]$Name, [string]$GuardVersion = '', [string]$ExpectedHash = '', [string]$ExpectedTargetHash = '', $NewMeta = $null)
+    New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
+    $newB64 = Join-Path $OutDir 'new.b64'
+    if ($TextFile) { Copy-Item -LiteralPath $TextFile -Destination $newB64 -Force }
+    else {
+        $bytes = [System.IO.File]::ReadAllBytes($File)
+        # ** Хлебников С.Ю. 20261124 Сверяем именно те байты, которые отдаём на регистрацию.
+        if ($GuardVersion -or $ExpectedTargetHash) {
+            $sha = [Security.Cryptography.SHA256]::Create()
+            try { $actual = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '') } finally { $sha.Dispose() }
+            if ($actual -ne $ExpectedHash.Replace('-', '')) { throw ("{0}: файл изменился перед записью" -f $Name) }
+        }
+        # ** Хлебников С.Ю. 20261124 конец
+        [System.IO.File]::WriteAllText($newB64, [Convert]::ToBase64String($bytes), [System.Text.Encoding]::ASCII)
+    }
+    $metaFile = ''
+    if ($null -ne $NewMeta) {
+        $metaFile = Join-Path $OutDir 'new-meta.json'
+        [System.IO.File]::WriteAllText($metaFile, (ConvertTo-Json -InputObject $NewMeta -Depth 8 -Compress), (New-Object System.Text.UTF8Encoding($false)))
+    }
+    return [pscustomobject]@{ NewB64 = $newB64; MetaFile = $metaFile }
+}
+
+function Read-ProdProcessingSessionResult {
+    param([string]$OutDir, [int]$Seconds)
+    $resultFile = Join-Path $OutDir 'result.txt'
+    $values = @{}
+    $formErrors = New-Object System.Collections.Generic.List[string]
+    $hasResult = Test-Path -LiteralPath $resultFile
+    if ($hasResult) {
+        foreach ($line in @([System.IO.File]::ReadAllLines($resultFile, [System.Text.Encoding]::UTF8))) {
+            $clean = ([string]$line).TrimStart([char]0xFEFF)
+            $position = $clean.IndexOf('=')
+            if ($position -le 0) { continue }
+            $key = $clean.Substring(0, $position).Trim()
+            if ($key -eq 'formerror') { $formErrors.Add($clean.Substring($position + 1)); continue }
+            if (-not $values.ContainsKey($key)) { $values[$key] = $clean.Substring($position + 1) }
+        }
+    }
+    $oldFile = Join-Path $OutDir 'old.b64'
+    $savedOld = ''
+    if (Test-Path -LiteralPath $oldFile) { $savedOld = $oldFile }
+    $message = [string](Get-Setting $values 'message' '')
+    if (-not $hasResult) {
+        $message = ("Клиент {0} за {1} с не создал {2}. Результат записи неизвестен. Перед повтором сравни версию и файл карточки со снимком. Проверь вход клиента и журнал регистрации в момент запуска." -f $script:ProdBase, $Seconds, $resultFile)
+    }
+    return [pscustomobject]@{
+        Done = $hasResult; Status = [string](Get-Setting $values 'status' ''); Message = $message; Values = $values
+        FormErrors = $formErrors.ToArray(); OldB64 = $savedOld; Seconds = $Seconds; ResultFile = $resultFile
+    }
+}
+
 function Invoke-ProdProcessing {
     # Один сеанс «Выполнить после обновления» на рабочей базе в режиме regepf или unregepf - тот же, что у гейта
     # на temp. regepf: записать обработку в справочник «Дополнительные отчёты и обработки» (элемент с тем же
@@ -2289,56 +2767,57 @@ function Invoke-ProdProcessing {
     $parts.Add(("out={0}" -f $OutDir))
     $parts.Add(("name={0}" -f $Name))
     if ($Mode -eq 'regepf') {
-        $newB64 = Join-Path $OutDir 'new.b64'
-        if ($TextFile) { Copy-Item -LiteralPath $TextFile -Destination $newB64 -Force }
-        else {
-            $bytes = [System.IO.File]::ReadAllBytes($File)
-            # ** Хлебников С.Ю. 20261124 Сверяем именно те байты, которые отдаём на регистрацию.
-            if ($GuardVersion -or $ExpectedTargetHash) {
-                $sha = [Security.Cryptography.SHA256]::Create()
-                try { $actual = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '') } finally { $sha.Dispose() }
-                if ($actual -ne $ExpectedHash.Replace('-', '')) { throw ("{0}: файл изменился перед записью" -f $Name) }
-            }
-            # ** Хлебников С.Ю. 20261124 конец
-            [System.IO.File]::WriteAllText($newB64, [Convert]::ToBase64String($bytes), [System.Text.Encoding]::ASCII)
-        }
+        $inp = Write-ProdProcessingInput -OutDir $OutDir -File $File -TextFile $TextFile -Name $Name -GuardVersion $GuardVersion -ExpectedHash $ExpectedHash -ExpectedTargetHash $ExpectedTargetHash -NewMeta $NewMeta
         # ** Хлебников С.Ю. 20261124 Старый клиент не получает file= и не сможет выполнить запись без сравнения.
-        if ($ExpectedTargetHash) { $parts.Add(("casfile={0}|{1}|{2}" -f $ExpectedTargetHash, $GuardVersion, $newB64)) }
-        elseif ($GuardVersion) { $parts.Add(("guardfile={0}|{1}" -f $GuardVersion, $newB64)) }
-        else { $parts.Add(("file={0}" -f $newB64)) }
+        if ($ExpectedTargetHash) { $parts.Add(("casfile={0}|{1}|{2}" -f $ExpectedTargetHash, $GuardVersion, $inp.NewB64)) }
+        elseif ($GuardVersion) { $parts.Add(("guardfile={0}|{1}" -f $GuardVersion, $inp.NewB64)) }
+        else { $parts.Add(("file={0}" -f $inp.NewB64)) }
         # ** Хлебников С.Ю. 20261124 конец
-        if ($null -ne $NewMeta) {
-            $metaFile = Join-Path $OutDir 'new-meta.json'
-            [System.IO.File]::WriteAllText($metaFile, (ConvertTo-Json -InputObject $NewMeta -Depth 8 -Compress), (New-Object System.Text.UTF8Encoding($false)))
-            $parts.Add(("newmeta={0}" -f $metaFile))
-        }
+        if ($inp.MetaFile) { $parts.Add(("newmeta={0}" -f $inp.MetaFile)) }
     }
     if ($Ref) { $parts.Add(("ref={0}" -f $Ref)) }
     $resultFile = Join-Path $OutDir 'result.txt'
     $client = Invoke-ProdClient -Epf $selfCheckEpf -Parameter ($parts.ToArray() -join ';') -DoneFile $resultFile -TimeoutSec $processingTimeoutSec -Title $Title
-    $values = @{}
-    $formErrors = New-Object System.Collections.Generic.List[string]
-    if (Test-Path -LiteralPath $resultFile) {
-        foreach ($line in @([System.IO.File]::ReadAllLines($resultFile, [System.Text.Encoding]::UTF8))) {
-            $clean = ([string]$line).TrimStart([char]0xFEFF)
-            $position = $clean.IndexOf('=')
-            if ($position -le 0) { continue }
-            $key = $clean.Substring(0, $position).Trim()
-            if ($key -eq 'formerror') { $formErrors.Add($clean.Substring($position + 1)); continue }
-            if (-not $values.ContainsKey($key)) { $values[$key] = $clean.Substring($position + 1) }
-        }
-    }
-    $oldFile = Join-Path $OutDir 'old.b64'
-    $savedOld = ''
-    if (Test-Path -LiteralPath $oldFile) { $savedOld = $oldFile }
-    $message = [string](Get-Setting $values 'message' '')
+    $res = Read-ProdProcessingSessionResult -OutDir $OutDir -Seconds $client.Seconds
     if (-not $client.Done) {
-        $message = ("Клиент {0} за {1} с не создал {2}. Результат записи неизвестен. Перед повтором сравни версию и файл карточки со снимком. Проверь вход клиента и журнал регистрации в момент запуска." -f $script:ProdBase, $client.Seconds, $resultFile)
+        $res.Done = $false
+        $res.Message = ("Клиент {0} за {1} с не создал {2}. Результат записи неизвестен. Перед повтором сравни версию и файл карточки со снимком. Проверь вход клиента и журнал регистрации в момент запуска." -f $script:ProdBase, $client.Seconds, $resultFile)
     }
-    return [pscustomobject]@{
-        Done = $client.Done; Status = [string](Get-Setting $values 'status' ''); Message = $message; Values = $values
-        FormErrors = $formErrors.ToArray(); OldB64 = $savedOld; Seconds = $client.Seconds; ResultFile = $resultFile
+    return $res
+}
+
+function Invoke-ProdProcessingBatch {
+    # Пакетная запись нескольких обработок за один сеанс тонкого клиента (regepfbatch).
+    param([object[]]$Items, [string]$BatchDir, [string]$Title)
+    $null = Get-BaseInfo $deployLink $script:ProdBase $script:ProdUser $script:ProdPassword
+    New-Item -ItemType Directory -Path $BatchDir -Force | Out-Null
+    $manifestLines = New-Object System.Collections.Generic.List[string]
+    $outDirs = New-Object System.Collections.Generic.List[string]
+    foreach ($item in @($Items)) {
+        $outDir = [string]$item.OutDir
+        $inp = Write-ProdProcessingInput -OutDir $outDir -File ([string]$item.File) -TextFile ([string]$item.TextFile) -Name ([string]$item.Name) `
+            -GuardVersion ([string]$item.GuardVersion) -ExpectedHash ([string]$item.ExpectedHash) -ExpectedTargetHash ([string]$item.ExpectedTargetHash) -NewMeta $item.NewMeta
+        $manifestLines.Add((@(
+            $outDir
+            $inp.NewB64
+            [string]$item.Name
+            [string]$item.Ref
+            [string]$item.ExpectedTargetHash
+            [string]$item.GuardVersion
+            $inp.MetaFile
+        ) -join "`t"))
+        $outDirs.Add($outDir)
     }
+    $manifestPath = Join-Path $BatchDir 'manifest.tsv'
+    [System.IO.File]::WriteAllLines($manifestPath, $manifestLines.ToArray(), (New-Object System.Text.UTF8Encoding($false)))
+    $doneFile = Join-Path $BatchDir 'done.txt'
+    $timeout = [Math]::Max($processingTimeoutSec, $processingTimeoutSec * @($Items).Count)
+    $client = Invoke-ProdClient -Epf $selfCheckEpf -Parameter ("regepfbatch;out={0};manifest={1}" -f $BatchDir, $manifestPath) -DoneFile $doneFile -TimeoutSec $timeout -Title $Title
+    $sessions = New-Object System.Collections.Generic.List[object]
+    foreach ($outDir in $outDirs) {
+        $sessions.Add((Read-ProdProcessingSessionResult -OutDir $outDir -Seconds $client.Seconds))
+    }
+    return $sessions.ToArray()
 }
 
 # ** Хлебников С.Ю. 20261124 Версии поставщика сравниваются по числам, недостающие компоненты равны нулю.
@@ -8223,13 +8702,45 @@ else {
     Start-DeployPipelineStep -Id compare-extensions
     Write-UiSection ("РАСШИРЕНИЯ: {0} ПРОТИВ {1}" -f $script:TempBase, $script:ProdBase)
 
-    # Сравнение по хеш-суммам через COM: на этом шаге в рабочую базу конфигуратор не заходит. Выгрузки в файлы
-    # (для отчёта об изменениях) - потом, внутри обновления, когда рабочая база уже заблокирована.
+    # Сравнение расширений и выгрузка обработок обеих баз выполняются параллельно по одному COM-сеансу на базу.
     if (-not $script:UiChannelDir) {
-        Write-Host '  Читаю расширения обеих баз через внешнее соединение (только чтение).' -ForegroundColor DarkGray
+        Write-Host '  Читаю расширения и обработки обеих баз через внешнее соединение (только чтение, параллельно).' -ForegroundColor DarkGray
     }
-    $tempStates = Get-ExtensionStates -BaseName $script:TempBase -User $script:TempUser -Password $script:TempPassword
-    $prodStates = Get-ExtensionStates -BaseName $script:ProdBase -User $script:ProdUser -Password $script:ProdPassword
+    $prefetchActionReg = ''
+    $prefetchActionIds = @()
+    if (-not $Prepare -and $null -ne $lastVerdict) {
+        $va = Get-JsonValue $lastVerdict 'verifiedActions' $null
+        if ($null -ne $va -and $null -ne (Get-JsonValue $va 'dependencies' $null) -and [string](Get-JsonValue $va 'done' '')) {
+            $prefetchActionReg = [string]$va.done
+            $prefetchActionIds = @($va.ids | Where-Object { $_ })
+        }
+    }
+    $tempExportParams = @{
+        BaseName = $script:TempBase; User = $script:TempUser; Password = $script:TempPassword
+        Dir = (Join-Path $script:RunDir 'processings\temp'); WithDates = $true; WithSchedules = $true
+        WithExtensionStates = $true; CacheDir = $epfCacheDir
+    }
+    $prodExportParams = @{
+        BaseName = $script:ProdBase; User = $script:ProdUser; Password = $script:ProdPassword
+        Dir = (Join-Path $script:RunDir 'processings\prod'); WithDates = $true
+        WithExtensionStates = $true; CacheDir = $epfCacheDir
+        ReadActionRegister = $prefetchActionReg; ActionIds = $prefetchActionIds
+    }
+    $pairExport = Export-ProcessingsPair -TempParams $tempExportParams -ProdParams $prodExportParams
+    $tempProcExport = $pairExport.Temp
+    $prodProcExport = $pairExport.Prod
+    $tempStates = [pscustomobject]@{
+        Ok = ($tempProcExport.Ok -and $tempProcExport.ExtensionsOk)
+        Error = $(if (-not $tempProcExport.Ok) { $tempProcExport.Error } else { $tempProcExport.ExtensionsError })
+        Items = $tempProcExport.Extensions
+    }
+    $prodStates = [pscustomobject]@{
+        Ok = ($prodProcExport.Ok -and $prodProcExport.ExtensionsOk)
+        Error = $(if (-not $prodProcExport.Ok) { $prodProcExport.Error } else { $prodProcExport.ExtensionsError })
+        Items = $prodProcExport.Extensions
+    }
+    $prefetchedActionDone = $prodProcExport.ActionDone
+    $prefetchedActionDoneOk = [bool]$prodProcExport.ActionDoneOk
     if (-not $tempStates.Ok) { Write-Line ("  {0}: не прочитал - {1}" -f $script:TempBase, $tempStates.Error) 'Yellow' }
     Assert-ProdOpen $prodStates
     if (-not $prodStates.Ok) { Write-Line ("  {0}: не прочитал - {1}" -f $script:ProdBase, $prodStates.Error) 'Yellow' }
@@ -8345,10 +8856,8 @@ else {
     $processingsPending = @()
     $skippedProcessings = New-Object System.Collections.Generic.List[string]
     Start-DeployPipelineStep -Id export-processings-temp
-    $tempProcExport = Export-Processings -WithDates -WithSchedules -BaseName $script:TempBase -User $script:TempUser -Password $script:TempPassword -Dir (Join-Path $script:RunDir 'processings\temp')
     Complete-DeployPipelineStep -Id export-processings-temp -Status $(if ($tempProcExport.Ok) { 'done' } else { 'failed' })
     Start-DeployPipelineStep -Id export-processings-prod
-    $prodProcExport = Export-Processings -WithDates -BaseName $script:ProdBase -User $script:ProdUser -Password $script:ProdPassword -Dir (Join-Path $script:RunDir 'processings\prod')
     Complete-DeployPipelineStep -Id export-processings-prod -Status $(if ($prodProcExport.Ok) { 'done' } else { 'failed' })
     if ($tempProcExport.Ok -and $prodProcExport.Ok) { Start-DeployPipelineStep -Id compare-processings }
     if (-not $tempProcExport.Ok) { Write-Line ("  {0}: не выгрузил - {1}" -f $script:TempBase, $tempProcExport.Error) 'Yellow' }
@@ -8614,8 +9123,12 @@ else {
         else { $plannedHashes[$entry.Name] = '' }
     }
     if (-not $Prepare -and $mode -in @('1','2','prepared','actions','resume-cards') -and $null -ne (Get-JsonValue $prodActions 'dependencies' $null)) {
-        $progress = Read-ProdActionProgress $prodActions
-        if ($progress.Ok -and $progress.Result -is [hashtable]) { $doneBeforeRelease = $progress.Result }
+        if ($prefetchedActionDoneOk -and $prefetchActionReg -ceq [string]$prodActions.done -and ($prefetchedActionDone -is [hashtable])) {
+            $doneBeforeRelease = $prefetchedActionDone
+        } else {
+            $progress = Read-ProdActionProgress $prodActions
+            if ($progress.Ok -and $progress.Result -is [hashtable]) { $doneBeforeRelease = $progress.Result }
+        }
     }
     if (-not $Prepare -and -not $Resume -and $mode -in @('1','2','prepared') -and $null -ne $prodActions -and
         $processingsPending.Count -and (Get-JsonValue (Get-JsonValue $lastVerdict 'checkedState' $null) 'ok' $false)) {
@@ -9210,11 +9723,27 @@ if ($needExclusive) {
         Write-RunLog ("Предупреждение пользователей: блокировка начала сеансов с {0}, плановая длительность {1} мин" -f $start.ToString('HH:mm:ss'), $script:WarnDurationMinutes)
     }
 
+    $canDeferImmediateLock = (-not $Prepare -and $mode -notin @('prepared', 'actions', 'resume-cards') -and $selected.Count -gt 0 -and $null -ne $prepTarget)
+    $setOrDeferImmediateLock = {
+        param([switch]$ForceImmediate)
+        if ($ForceImmediate -or -not $canDeferImmediateLock) {
+            Set-ProdSessionLock $prepTarget
+            return $false
+        }
+        $preLockInfo = Read-BaseInfoAgain $prepTarget $script:ProdBase
+        if ([bool]$preLockInfo.SessionsDenied) {
+            Set-ProdSessionLock $prepTarget
+            return $false
+        }
+        $script:PendingImmediateLock = $true
+        Write-Line '  блокировку входа поставлю сразу после выгрузок и резервных копий (до записи)' 'DarkGray'
+        return $true
+    }
     # Другие сеансы рабочей базы. Обновлению БД нужен монопольный доступ.
     $others = @(Get-BaseSessions $prepLink $script:ProdBase | Where-Object { -not $_.IsError -and -not $_.IsDesigner })
     if ($others.Count -eq 0) {
         Write-Line ("  в {0} других сеансов нет" -f $script:ProdBase) 'Green'
-        Set-ProdSessionLock $prepTarget
+        $null = & $setOrDeferImmediateLock
     }
     else {
         $sessionTexts = @($others | ForEach-Object { $_.Text })
@@ -9277,10 +9806,10 @@ if ($needExclusive) {
             }
         } finally { Set-DeployPipelineWait -Kind sessions -Active $false }
         if ($answer -eq '2') { throw [OperationCanceledException]::new(("в {0} есть сеансы, выход по ответу" -f $script:ProdBase)) }
-        if ($answer -eq 'empty') { Write-Line '  сеансы закончились сами' 'Green'; Set-ProdSessionLock $prepTarget }
+        if ($answer -eq 'empty') { Write-Line '  сеансы закончились сами' 'Green'; $null = & $setOrDeferImmediateLock }
         if ($answer -eq '3') {
-            Set-ProdSessionLock $prepTarget
-            Stop-ProdSessionsForDeploy $prepLink
+            $deferred = & $setOrDeferImmediateLock
+            if (-not $deferred) { Stop-ProdSessionsForDeploy $prepLink }
         }
         if ($answer -eq '4') {
             if ($null -eq $prepTarget) {
@@ -9371,18 +9900,17 @@ if ($mode -eq 'prepared') {
 
 # Выгрузки в файлы для отчёта об изменениях и для отката «как есть». Конфигуратору рабочей никто не мешает
 # (открытый закрыт выше), пользователи - нет: монопольный доступ выгрузкам и резервным копиям не нужен, поэтому
-# при предупреждении пользователей они идут, пока те сохраняются. Не выгрузилось - не беда: отчёт будет без
-# разницы по объектам.
+# они выполняются до закрытия базы, а пары prod || temp идут параллельно. Неизменённое зеркало переиспользуется.
 if ($selected.Count -gt 0 -and $mode -ne 'prepared') {
     Write-UiSection 'Выгрузки для отчёта об изменениях'
 }
 $snapshotRoot = Join-Path $script:RunDir 'prod-before'
 foreach ($entry in @($selected | Where-Object { $mode -ne 'prepared' })) {
-    $dumpStep = Get-DeployObjectStepId 'dump-prod' $entry.Name
-    Start-DeployPipelineStep -Id $dumpStep
+    $prodDumpStep = Get-DeployObjectStepId 'dump-prod' $entry.Name
+    $tempDumpStep = Get-DeployObjectStepId 'dump-temp' $entry.Name
     $prodTitle = "Выгрузить {0} из {1}" -f $entry.Name, $script:ProdBase
+    $tempTitle = "Выгрузить {0} из {1}" -f $entry.Name, $script:TempBase
     if ($mode -eq 'asis') {
-        # Было - выгрузка рабочей с прошлого обновления (до ручной загрузки), стало - рабочая сейчас.
         $entry.OldDir = ''
         $entry.RollbackDir = ''
         if (Test-Path -LiteralPath (Join-Path $entry.ProdDir 'Configuration.xml')) {
@@ -9394,35 +9922,94 @@ foreach ($entry in @($selected | Where-Object { $mode -ne 'prepared' })) {
             $entry.RollbackDir = $entry.SnapshotDir
         }
     }
-    $dump = Update-Mirror -BaseName $script:ProdBase -Extension $entry.Name
-    # Выгрузка рабочей - точный ответ, есть ли расширение в ней. Сравнение через COM могло не пройти
-    # (Status = unknown), и тогда без этого резервной копии перед загрузкой не делалось бы - отката не было бы.
-    if ($dump.Ok) { $entry.ProdPresent = $true }
-    elseif ($dump.Absent) { $entry.ProdPresent = $false }
-    # Подготовка: в рабочей его нет - значит, новое (сравнение через внешнее соединение могло сказать иначе);
-    # отмена подготовки такое удаляет по имени.
-    if ($Prepare -and $dump.Absent) { $entry.Status = 'new' }
-    if ($dump.Ok) { Write-Line ("[OK]   {0}" -f $prodTitle) 'Green' }
-    elseif ($dump.Absent) { Write-Line ("[OK]   {0}: в рабочей его нет" -f $prodTitle) 'Green' }
-    else { Write-Line ("[WARN] {0}: {1}" -f $prodTitle, $dump.Detail) 'Yellow' }
-    Complete-DeployPipelineStep -Id $dumpStep -Status $(if ($dump.Ok) { 'done' } elseif ($dump.Absent) { 'skipped' } else { 'failed' })
-    if ($mode -eq 'asis') {
-        $entry.NewDir = ''
-        if ($dump.Ok) { $entry.NewDir = $entry.ProdDir }
-        continue
+
+    $skipProdDump = ($mode -notin @('asis', 'rollback') -and $entry.ProdChanged -eq 0 -and (Test-Path -LiteralPath (Join-Path $entry.ProdDir 'Configuration.xml')))
+    $needTempDump = ($mode -notin @('asis', 'rollback'))
+    $tempCurHash = ''
+    if ($needTempDump -and $tempStates.Ok -and $tempStates.Items.ContainsKey($entry.Name)) {
+        $tempCurHash = [string]$tempStates.Items[$entry.Name].Hash
     }
-    $entry.OldDir = ''
-    if ($dump.Ok) { $entry.OldDir = $entry.ProdDir }
-    # Откат: стало - резервная копия .cfe, её в файлы не выгрузить без загрузки; разница - по версиям.
+    $skipTempDump = ($needTempDump -and $tempCurHash -and (Get-MirrorHash $entry.TempDir) -eq $tempCurHash -and (Test-Path -LiteralPath (Join-Path $entry.TempDir 'Configuration.xml')))
+
+    Start-DeployPipelineStep -Id $prodDumpStep
+    if ($needTempDump) { Start-DeployPipelineStep -Id $tempDumpStep }
+
+    $prodDump = $null
+    $tempDump = $null
+    if ($skipProdDump) {
+        $entry.ProdPresent = $true
+        $entry.OldDir = $entry.ProdDir
+        Write-Line ("[OK]   {0}: зеркало актуально (пропущено)" -f $prodTitle) 'DarkGray'
+        Complete-DeployPipelineStep -Id $prodDumpStep -Status skipped
+    }
+    if ($skipTempDump) {
+        $entry.NewDir = $entry.TempDir
+        Write-Line ("[OK]   {0}: зеркало актуально (пропущено)" -f $tempTitle) 'DarkGray'
+        Complete-DeployPipelineStep -Id $tempDumpStep -Status skipped
+    }
+
+    if (-not $skipProdDump -and $needTempDump -and -not $skipTempDump) {
+        # Запускаем выгрузки prod и temp одновременно, с автоматическим переходом на одиночный retry при -update.
+        $pHasDump = Test-Path -LiteralPath (Join-Path $entry.ProdDir 'ConfigDumpInfo.xml')
+        $tHasDump = Test-Path -LiteralPath (Join-Path $entry.TempDir 'ConfigDumpInfo.xml')
+        $pCmd = @('/DumpConfigToFiles', ('"{0}"' -f $entry.ProdDir), '-Extension', $entry.Name)
+        if ($pHasDump) { $pCmd += '-update' } else { if (Test-Path -LiteralPath $entry.ProdDir) { Remove-Item -LiteralPath $entry.ProdDir -Recurse -Force }; New-Item -ItemType Directory -Path $entry.ProdDir -Force | Out-Null }
+        $tCmd = @('/DumpConfigToFiles', ('"{0}"' -f $entry.TempDir), '-Extension', $entry.Name)
+        if ($tHasDump) { $tCmd += '-update' } else { if (Test-Path -LiteralPath $entry.TempDir) { Remove-Item -LiteralPath $entry.TempDir -Recurse -Force }; New-Item -ItemType Directory -Path $entry.TempDir -Force | Out-Null }
+
+        $pairRes = @(Invoke-DesignerPair -Left @{ BaseName = $script:ProdBase; Command = $pCmd; LogName = ("dump_{0}_{1}.log" -f $script:ProdBase, $entry.Name); TimeoutSec = $timeoutLoadSec; Title = $prodTitle } `
+            -Right @{ BaseName = $script:TempBase; Command = $tCmd; LogName = ("dump_{0}_{1}.log" -f $script:TempBase, $entry.Name); TimeoutSec = $timeoutLoadSec; Title = $tempTitle } `
+            -ProgressTitle ("Выгрузить {0} из {1} и {2}" -f $entry.Name, $script:ProdBase, $script:TempBase))
+
+        $pRes = $pairRes[0]
+        $pAbsent = ($pRes.ExitCode -ne 0 -and $pRes.Text -match 'не найден')
+        if ($pRes.ExitCode -ne 0 -and $pHasDump -and -not $pRes.TimedOut -and -not $pAbsent) {
+            $prodDump = Update-Mirror -BaseName $script:ProdBase -Extension $entry.Name
+        } else {
+            if ($pAbsent -and (Test-Path -LiteralPath $entry.ProdDir)) { Remove-Item -LiteralPath $entry.ProdDir -Recurse -Force }
+            $prodDump = [pscustomobject]@{ Ok = ($pRes.ExitCode -eq 0); Absent = $pAbsent; Dir = $entry.ProdDir; Detail = $pRes.Text }
+        }
+        $tRes = $pairRes[1]
+        $tAbsent = ($tRes.ExitCode -ne 0 -and $tRes.Text -match 'не найден')
+        if ($tRes.ExitCode -ne 0 -and $tHasDump -and -not $tRes.TimedOut -and -not $tAbsent) {
+            $tempDump = Update-Mirror -BaseName $script:TempBase -Extension $entry.Name
+        } else {
+            if ($tAbsent -and (Test-Path -LiteralPath $entry.TempDir)) { Remove-Item -LiteralPath $entry.TempDir -Recurse -Force }
+            $tempDump = [pscustomobject]@{ Ok = ($tRes.ExitCode -eq 0); Absent = $tAbsent; Dir = $entry.TempDir; Detail = $tRes.Text }
+        }
+    }
+    else {
+        if (-not $skipProdDump) { $prodDump = Update-Mirror -BaseName $script:ProdBase -Extension $entry.Name }
+        if ($needTempDump -and -not $skipTempDump) { $tempDump = Update-Mirror -BaseName $script:TempBase -Extension $entry.Name }
+    }
+
+    if (-not $skipProdDump) {
+        if ($prodDump.Ok) { $entry.ProdPresent = $true } elseif ($prodDump.Absent) { $entry.ProdPresent = $false }
+        if ($Prepare -and $prodDump.Absent) { $entry.Status = 'new' }
+        if ($prodDump.Ok) { Write-Line ("[OK]   {0}" -f $prodTitle) 'Green' }
+        elseif ($prodDump.Absent) { Write-Line ("[OK]   {0}: в рабочей его нет" -f $prodTitle) 'Green' }
+        else { Write-Line ("[WARN] {0}: {1}" -f $prodTitle, $prodDump.Detail) 'Yellow' }
+        Complete-DeployPipelineStep -Id $prodDumpStep -Status $(if ($prodDump.Ok) { 'done' } elseif ($prodDump.Absent) { 'skipped' } else { 'failed' })
+        if ($mode -eq 'asis') {
+            $entry.NewDir = ''
+            if ($prodDump.Ok) { $entry.NewDir = $entry.ProdDir }
+            continue
+        }
+        $entry.OldDir = ''
+        if ($prodDump.Ok) { $entry.OldDir = $entry.ProdDir }
+    }
+    if ($mode -eq 'asis') { continue }
     if ($mode -eq 'rollback') { $entry.NewDir = ''; continue }
-    $dumpStep = Get-DeployObjectStepId 'dump-temp' $entry.Name
-    Start-DeployPipelineStep -Id $dumpStep
-    $tempTitle = "Выгрузить {0} из {1}" -f $entry.Name, $script:TempBase
-    $dump = Update-Mirror -BaseName $script:TempBase -Extension $entry.Name
-    $entry.NewDir = ''
-    Complete-DeployPipelineStep -Id $dumpStep -Status $(if ($dump.Ok) { 'done' } else { 'failed' })
-    if ($dump.Ok) { $entry.NewDir = $entry.TempDir; Write-Line ("[OK]   {0}" -f $tempTitle) 'Green' }
-    else { Write-Line ("[WARN] {0}: {1}" -f $tempTitle, $dump.Detail) 'Yellow' }
+    if (-not $skipTempDump) {
+        $entry.NewDir = ''
+        Complete-DeployPipelineStep -Id $tempDumpStep -Status $(if ($tempDump.Ok) { 'done' } else { 'failed' })
+        if ($tempDump.Ok) {
+            $entry.NewDir = $entry.TempDir
+            if ($tempCurHash) { try { [System.IO.File]::WriteAllText((Join-Path $entry.TempDir 'hash.txt'), $tempCurHash) } catch { } }
+            Write-Line ("[OK]   {0}" -f $tempTitle) 'Green'
+        }
+        else { Write-Line ("[WARN] {0}: {1}" -f $tempTitle, $tempDump.Detail) 'Yellow' }
+    }
 }
 
 if ($mode -eq 'asis') {
@@ -9432,13 +10019,45 @@ if ($mode -eq 'asis') {
 }
 foreach ($entry in @($selected | Where-Object { $mode -ne 'asis' -and $mode -ne 'prepared' })) {
     $backupStep = Get-DeployObjectStepId 'backup' $entry.Name
+    $takeStep = Get-DeployObjectStepId 'take' $entry.Name
     if (-not $entry.ProdPresent -and $entry.Status -eq 'unknown' -and $mode -ne 'rollback') {
-        # Есть ли расширение в рабочей - неизвестно (ни COM, ни выгрузка не ответили). Грузить без резервной
-        # копии нельзя: откатить будет не к чему.
         Start-DeployPipelineStep -Id $backupStep -Title ("Резервная копия {0}" -f $entry.Name)
         Complete-DeployPipelineStep -Id $backupStep -Status failed
         Write-Line ("[FAIL] Резервная копия {0}: неизвестно, есть ли оно в рабочей (сравнение и выгрузка не прошли) - без копии не гружу" -f $entry.Name) 'Red'
         $failed = $true; break
+    }
+    if ($entry.ProdPresent -and $mode -ne 'rollback') {
+        # Одновременные резервная копия рабочей базы (backup) и получение .cfe из тестовой (take).
+        Start-DeployPipelineStep -Id $backupStep -Title ("Резервная копия {0}" -f $entry.Name)
+        Start-DeployPipelineStep -Id $takeStep
+        $backup = Join-Path $beforeDir ("{0}_{1}_{2}.cfe" -f $script:ProdBase, $entry.Name, $stamp)
+        $newFile = Join-Path $newDir ("{0}_{1}_{2}.cfe" -f $script:TempBase, $entry.Name, $stamp)
+        $pair = @(Invoke-DesignerPair `
+            -Left @{ BaseName = $script:ProdBase; Command = @('/DumpCfg', ('"{0}"' -f $backup), '-Extension', $entry.Name); LogName = ("backup_{0}.log" -f $entry.Name); TimeoutSec = $timeoutLoadSec; Title = ("Резервная копия {0}" -f $entry.Name) } `
+            -Right @{ BaseName = $script:TempBase; Command = @('/DumpCfg', ('"{0}"' -f $newFile), '-Extension', $entry.Name); LogName = ("take_{0}.log" -f $entry.Name); TimeoutSec = $timeoutLoadSec; Title = ("Взять {0} из {1}" -f $entry.Name, $script:TempBase) } `
+            -ProgressTitle ("Резервная копия и получение {0}" -f $entry.Name))
+        $bRes = $pair[0]
+        $tRes = $pair[1]
+        if ($bRes.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $backup)) {
+            Complete-DeployPipelineStep -Id $backupStep -Status failed
+            Write-Line ("[FAIL] Резервная копия «{0}» из {1} не готова. Конфигуратор вернул код {2}. {3} Проверь файл {4} и журнал {5}. Для продолжения нужна читаемая копия." -f $entry.Name, $script:ProdBase, $bRes.ExitCode, $bRes.Text, $backup, $bRes.Log) 'Red'
+            if ($tRes.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $newFile)) { Complete-DeployPipelineStep -Id $takeStep -Status failed }
+            else { $entry.NewFile = $newFile; Complete-DeployPipelineStep -Id $takeStep }
+            $failed = $true; break
+        }
+        $entry.Backup = $backup
+        Complete-DeployPipelineStep -Id $backupStep
+        Write-Line ("[OK]   Резервная копия {0}: before\{1}" -f $entry.Name, (Split-Path -Leaf $backup)) 'Green'
+        if ($tRes.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $newFile)) {
+            Complete-DeployPipelineStep -Id $takeStep -Status failed
+            Write-Line ("[FAIL] Взять {0} из {1}: файл {2} не готов для загрузки. Код Конфигуратора {3}. {4} Проверь выгрузку по журналу {5}." -f $entry.Name, $script:TempBase, $newFile, $tRes.ExitCode, $tRes.Text, $tRes.Log) 'Red'
+            $failed = $true; break
+        }
+        Complete-DeployPipelineStep -Id $takeStep
+        $entry.NewFile = $newFile
+        Set-StatSize -Ext $entry.Name -Path $newFile
+        Write-Line ("[OK]   Взять {0} из {1}: {2} с" -f $entry.Name, $script:TempBase, $tRes.Seconds) 'Green'
+        continue
     }
     if ($entry.ProdPresent) {
         Start-DeployPipelineStep -Id $backupStep -Title ("Резервная копия {0}" -f $entry.Name)
@@ -9455,10 +10074,8 @@ foreach ($entry in @($selected | Where-Object { $mode -ne 'asis' -and $mode -ne 
         Write-Line ("[OK]   Резервная копия {0}: before\{1}" -f $entry.Name, (Split-Path -Leaf $backup)) 'Green'
     }
     else { Complete-DeployPipelineStep -Id $backupStep -Status skipped }
-    # Откат: грузится резервная копия выбранного обновления, из temp ничего не берётся.
     if ($mode -eq 'rollback') { Set-StatSize -Ext $entry.Name -Path $entry.NewFile; continue }
 
-    $takeStep = Get-DeployObjectStepId 'take' $entry.Name
     Start-DeployPipelineStep -Id $takeStep
     $newFile = Join-Path $newDir ("{0}_{1}_{2}.cfe" -f $script:TempBase, $entry.Name, $stamp)
     $result = Invoke-Designer -BaseName $script:TempBase -Command @('/DumpCfg', ('"{0}"' -f $newFile), '-Extension', $entry.Name) `
@@ -9504,25 +10121,7 @@ if ($Prepare -and -not $failed) {
     if ($null -ne $lastRun) { $preparedGate = [string]$lastRun.Name }
     Save-PreparedState -Entries $selected -Partial $true -TempStates $tempStates -GateRun $preparedGate -ReadProd $false
 }
-# Дальше рабочая меняется: при предупреждении пользователей - дождаться закрытия базы.
-if (-not $failed -and $null -ne $script:WarnLockAt) { Wait-ProdWarnLock }
-if (-not $failed -and -not $script:ContinueWithProdSessions -and ($script:AwaitProdSessions -or $null -ne $prodActions -or $resumeChecks)) {
-    $address = Get-ProdSessionAddress $prepLink
-    Wait-DeploySessions $prepLink $script:ProdBase $address
-    if ($null -ne $prodActions -or $null -ne $prepTarget) { Assert-ProdActionLock }
-}
-# ** Хлебников С.Ю. 20261120 Пока шли вопросы и выгрузки, temp могли поменять: хеш-суммы - ещё раз, после того как
-# расширения взяты из temp. Не совпали с теми, по которым сверялся проверенный прогон, - в рабочую не грузим.
-if (($resumeBeforeWrite -or $resumeCardWork) -and -not $failed) {
-    $currentTemp = Get-ExtensionStates -BaseName $script:TempBase -User $script:TempUser -Password $script:TempPassword
-    $currentProd = Get-ExtensionStates -BaseName $script:ProdBase -User $script:ProdUser -Password $script:ProdPassword
-    $currentProc = $null
-    if ($selectedProcessings.Count) {
-        $currentProc = Export-Processings -BaseName $script:ProdBase -User $script:ProdUser -Password $script:ProdPassword -Dir (Join-Path $script:RunDir 'resume-before-write')
-    }
-    if ($resumeCardWork) { Assert-ResumeInstalled $currentProd $currentProc }
-    Assert-ResumeBeforeWrite $currentTemp $currentProd $currentProc
-}
+# Сначала проверяем, что temp не изменился (чтение без блокировки рабочей). Если стояло отложенное закрытие — ставим блокировку прямо перед записью.
 if (-not $failed -and @('1', '2') -contains [string]$mode -and $selected.Count -gt 0 -and (Get-Variable -Name tempStates -ErrorAction SilentlyContinue) -and $null -ne $tempStates -and $tempStates.Ok) {
     $tempAfterTake = Get-ExtensionStates -BaseName $script:TempBase -User $script:TempUser -Password $script:TempPassword
     $movedInTemp = New-Object System.Collections.Generic.List[string]
@@ -9540,6 +10139,30 @@ if (-not $failed -and @('1', '2') -contains [string]$mode -and $selected.Count -
         Write-RunLog ('temp изменён во время обновления: ' + ($movedInTemp -join ', '))
         $failed = $true
     }
+}
+if (-not $failed -and $script:PendingImmediateLock) {
+    Set-ProdSessionLock $prepTarget
+    Stop-ProdSessionsForDeploy $prepLink
+    $script:PendingImmediateLock = $false
+}
+# Дальше рабочая меняется: при предупреждении пользователей - дождаться закрытия базы.
+if (-not $failed -and $null -ne $script:WarnLockAt) { Wait-ProdWarnLock }
+if (-not $failed -and -not $script:ContinueWithProdSessions -and ($script:AwaitProdSessions -or $null -ne $prodActions -or $resumeChecks)) {
+    $address = Get-ProdSessionAddress $prepLink
+    Wait-DeploySessions $prepLink $script:ProdBase $address
+    if ($null -ne $prodActions -or $null -ne $prepTarget) { Assert-ProdActionLock }
+}
+# ** Хлебников С.Ю. 20261120 Пока шли вопросы и выгрузки, temp могли поменять: хеш-суммы - ещё раз, после того как
+# расширения взяты из temp. Не совпали с теми, по которым сверялся проверенный прогон, - в рабочую не грузим.
+if (($resumeBeforeWrite -or $resumeCardWork) -and -not $failed) {
+    $currentTemp = Get-ExtensionStates -BaseName $script:TempBase -User $script:TempUser -Password $script:TempPassword
+    $currentProd = Get-ExtensionStates -BaseName $script:ProdBase -User $script:ProdUser -Password $script:ProdPassword
+    $currentProc = $null
+    if ($selectedProcessings.Count) {
+        $currentProc = Export-Processings -BaseName $script:ProdBase -User $script:ProdUser -Password $script:ProdPassword -Dir (Join-Path $script:RunDir 'resume-before-write') -HashesOnly
+    }
+    if ($resumeCardWork) { Assert-ResumeInstalled $currentProd $currentProc }
+    Assert-ResumeBeforeWrite $currentTemp $currentProd $currentProc
 }
 # ** Хлебников С.Ю. 20261120 конец
 # ** Хлебников С.Ю. 20261120 Журнал обновления - до первой записи в рабочую (не при подготовке: у неё prepared.json).
@@ -9646,22 +10269,127 @@ if (-not $failed) {
 # Внешние обработки - после расширений и обновления БД: обработкам бывают нужны объекты из расширений.
 # Пишет «Выполнить после обновления» (regepf) через БСП, как загрузка из файла в форме элемента; прежняя
 # версия до записи ложится в before\processings\ - это откат. Подключение и формы проверяются там же.
+function Initialize-DeployProcessingEntry {
+    param($Proc)
+    $Proc | Add-Member -NotePropertyName Backup -NotePropertyValue '' -Force
+    $Proc | Add-Member -NotePropertyName RemovedFile -NotePropertyValue '' -Force
+    $Proc | Add-Member -NotePropertyName IsNew -NotePropertyValue '' -Force
+    $Proc | Add-Member -NotePropertyName OldVersion -NotePropertyValue $Proc.ProdVersion -Force
+    $Proc | Add-Member -NotePropertyName NewVersion -NotePropertyValue $Proc.TempVersion -Force
+    $Proc | Add-Member -NotePropertyName Problems -NotePropertyValue @() -Force
+}
+
+function New-DeployProcessingRegSpec {
+    param($Proc, [string]$OutDir)
+    # ** Хлебников С.Ю. 20261124 Запись под блокировкой допустима при той же версии, что была на сравнении.
+    $guardVersion = ''
+    $expectedHash = ''
+    if ($mode -ne 'rollback' -and $vendorProcessings -contains $Proc.ObjName) {
+        $expectedHash = $Proc.TempHash
+        $guardVersion = if ($Proc.ProdVersion) { $Proc.ProdVersion.Trim() } else { 'absent' }
+    }
+    $targetHash = ''
+    $targetRef = ''
+    if ($mode -ne 'rollback') {
+        $expectedHash = $Proc.TempHash
+        $targetHash = $Proc.ExpectedTargetHash
+        $targetRef = $Proc.RefAtComparison
+    }
+    $newMeta = $null
+    if ($mode -ne 'rollback' -and $targetHash -eq 'absent') {
+        $newMeta = [ordered]@{
+            schedules = @((Get-JsonValue $Proc 'Schedules' @()))
+            notifyEmail = $newProcessingNotifyEmail
+            notifyUser = $newProcessingNotifyUser
+            prodBase = $script:ProdBase
+            tempBase = $script:TempBase
+        }
+    }
+    return [pscustomobject]@{
+        OutDir = $OutDir; File = [string]$Proc.Source; TextFile = [string]$Proc.SourceB64
+        Name = [string]$Proc.FileName; Ref = $targetRef; GuardVersion = $guardVersion
+        ExpectedHash = $expectedHash; ExpectedTargetHash = $targetHash; NewMeta = $newMeta
+    }
+}
+
+function Complete-DeployProcessingRegResult {
+    param($Proc, $Session, [string]$Title, [string]$ObjectStep)
+    $values = $Session.Values
+    $Proc.Ref = [string](Get-Setting $values 'ref' '')
+    if ([string](Get-Setting $values 'objversion' '')) { $Proc.NewVersion = [string](Get-Setting $values 'objversion' '') }
+    if ([string](Get-Setting $values 'oldversion' '')) { $Proc.OldVersion = [string](Get-Setting $values 'oldversion' '') }
+    $isNewText = [string](Get-Setting $values 'isnew' '')
+    if ($isNewText -eq '1') { $Proc.IsNew = 'yes' } elseif ($isNewText -eq '0') { $Proc.IsNew = 'no' }
+    if ($Session.OldB64) { $Proc.Backup = Write-ProcessingBackup -Proc $Proc -OldB64 $Session.OldB64 }
+    if ($Session.Done -and ($Session.Status -eq 'done' -or $Proc.Ref)) { $null = Set-DeployStage $Proc 'written' } else { $null = Save-DeployJournal -Step 'writing' }
+    if (-not $Session.Done) {
+        # Итога нет: записалась ли обработка, неизвестно. Прежняя версия успела сохраниться - откат возможен.
+        $touchedProcessings.Add($Proc)
+        Write-Line ("[FAIL] {0}: {1}" -f $Title, $Session.Message) 'Red'
+        Complete-DeployPipelineStep -Id $ObjectStep -Status failed
+        return $false
+    }
+    if ($Session.Status -ne 'done' -and -not $Proc.Ref) {
+        # Не записана: справочник не менялся.
+        Write-Line ("[FAIL] {0}: не записана, {1}" -f $Title, $Session.Message) 'Red'
+        Complete-DeployPipelineStep -Id $ObjectStep -Status failed
+        return $false
+    }
+    $touchedProcessings.Add($Proc)
+    $problems = New-Object System.Collections.Generic.List[string]
+    if ($Session.Status -ne 'done') { $problems.Add($Session.Message) }
+    if ([string](Get-Setting $values 'check' '') -eq 'error') { $problems.Add(("не подключилась после записи: {0}" -f (Get-Setting $values 'checkerror' ''))) }
+    foreach ($formError in $Session.FormErrors) { $problems.Add(("форма не создаётся: {0}" -f $formError)) }
+    $Proc.Problems = $problems.ToArray()
+    $Proc | Add-Member -NotePropertyName NeedsSetup -NotePropertyValue ([string](Get-Setting $values 'needssetup' '') -eq '1') -Force
+    $Proc | Add-Member -NotePropertyName SetupReason -NotePropertyValue ([string](Get-Setting $values 'setupreason' '')) -Force
+    $Proc | Add-Member -NotePropertyName SchedulesApplied -NotePropertyValue ([string](Get-Setting $values 'schedulesapplied' '')) -Force
+    $Proc | Add-Member -NotePropertyName NotifyMail -NotePropertyValue ([string](Get-Setting $values 'notifymail' '')) -Force
+    $Proc | Add-Member -NotePropertyName NotifyTask -NotePropertyValue ([string](Get-Setting $values 'notifytask' '')) -Force
+    $what = 'обновлена'
+    if ($Proc.IsNew -eq 'yes') { $what = 'добавлена' }
+    $oldVerText = if ($Proc.OldVersion) { $Proc.OldVersion } else { '-' }
+    $newVerText = if ($Proc.NewVersion) { $Proc.NewVersion } else { '-' }
+    $formsCount = Get-Setting $values 'forms' '?'
+    $detail = "{0}, версия {1} -> {2}, форм {3}" -f $what, $oldVerText, $newVerText, $formsCount
+    if ($values.ContainsKey('formprobes')) { $detail += (", выполнено проб форм {0}" -f $values['formprobes']) }
+    if ($problems.Count -gt 0) { Write-Line ("[WARN] {0}: {1}. {2}" -f $Title, $detail, ($problems -join ' | ')) 'Yellow' }
+    else {
+        Write-RunLog ("[OK  ] {0}: {1}; объект подключён, проверка завершена" -f $Title, $detail)
+        $shortVer = if ($oldVerText -ne '-' -or $newVerText -ne '-') { " {0} → {1}" -f $oldVerText, $newVerText } else { '' }
+        $shortLine = "[OK  ] {0} · {1}{2} (форм: {3})" -f $Title, $what, $shortVer, $formsCount
+        Write-UiStyled -Text $shortLine -Color 'Green'
+        if ($null -ne $script:DeployReport) { Add-GateOperationLine -Context $script:DeployReport -Text $shortLine }
+    }
+    if ($Proc.NeedsSetup) {
+        $setupBanner = "[!] НУЖНА НАСТРОЙКА: {0} - новая обработка в {1} ({2})" -f $Title, $script:ProdBase, $Proc.SetupReason
+        Write-Line $setupBanner 'Yellow'
+        if ($Proc.SchedulesApplied) { Write-Line ("    расписание из {0}: {1}" -f $script:TempBase, $Proc.SchedulesApplied) 'Yellow' }
+        Write-Line ("    настройки (ХранилищеОбщихНастроек) из {0} не переносились - открой и проверь обработку в {1}" -f $script:TempBase, $script:ProdBase) 'Yellow'
+        if ($Proc.NotifyMail) { Write-Line ("    письмо 1С: {0}" -f $Proc.NotifyMail) 'DarkGray' }
+        if ($Proc.NotifyTask) { Write-Line ("    задача 1С: {0}" -f $Proc.NotifyTask) 'DarkGray' }
+        if ($null -ne $script:DeployReport) {
+            Add-GateOperationLine -Context $script:DeployReport -Text $setupBanner
+            if ($Proc.SchedulesApplied) { Add-GateOperationLine -Context $script:DeployReport -Text ("  расписание из {0}: {1}" -f $script:TempBase, $Proc.SchedulesApplied) }
+        }
+    }
+    Complete-DeployPipelineStep -Id $ObjectStep
+    return $true
+}
+
 if (-not $failed -and $selectedProcessings.Count -gt 0) {
     Write-UiSection 'Запись внешних обработок'
     $procRoot = Join-Path $script:RunDir 'epf'
-    foreach ($proc in $selectedProcessings) {
-        $objectStep = $proc.PipelineStep
-        Start-DeployPipelineStep -Id $objectStep
-        $title = Get-ProcessingStepTitle $proc
-        $procDir = Join-Path $procRoot $proc.ObjName
-        $proc | Add-Member -NotePropertyName Backup -NotePropertyValue '' -Force
-        $proc | Add-Member -NotePropertyName RemovedFile -NotePropertyValue '' -Force
-        $proc | Add-Member -NotePropertyName IsNew -NotePropertyValue '' -Force
-        $proc | Add-Member -NotePropertyName OldVersion -NotePropertyValue $proc.ProdVersion -Force
-        $proc | Add-Member -NotePropertyName NewVersion -NotePropertyValue $proc.TempVersion -Force
-        $proc | Add-Member -NotePropertyName Problems -NotePropertyValue @() -Force
-
+    $procIndex = 0
+    $batchIndex = 0
+    while ($procIndex -lt $selectedProcessings.Count -and -not $failed) {
+        $proc = $selectedProcessings[$procIndex]
         if ($proc.Action -eq 'unregister') {
+            $objectStep = $proc.PipelineStep
+            Start-DeployPipelineStep -Id $objectStep
+            $title = Get-ProcessingStepTitle $proc
+            $procDir = Join-Path $procRoot $proc.ObjName
+            Initialize-DeployProcessingEntry $proc
             # Снять новую обработку (откат). Файл того, что снимается, - в before\: откат этого отката запишет его снова.
             if ($proc.TempFile -and (Test-Path -LiteralPath $proc.TempFile)) {
                 $removedDir = Join-Path $beforeDir 'processings'
@@ -9679,94 +10407,60 @@ if (-not $failed -and $selectedProcessings.Count -gt 0) {
             $null = Set-DeployStage $proc 'written'
             Write-Line ("[OK]   {0}: публикация «Отключена», пометка удаления" -f $title) 'Green'
             Complete-DeployPipelineStep -Id $objectStep
+            $procIndex++
             continue
         }
-
-        if (-not (Set-DeployStage $proc 'writing')) { Complete-DeployPipelineStep -Id $objectStep -Status failed; $failed = $true; break }
-        # ** Хлебников С.Ю. 20261124 Запись под блокировкой допустима при той же версии, что была на сравнении.
-        $guardVersion = ''
-        $expectedHash = ''
-        if ($mode -ne 'rollback' -and $vendorProcessings -contains $proc.ObjName) {
-            $expectedHash = $proc.TempHash
-            $guardVersion = if ($proc.ProdVersion) { $proc.ProdVersion.Trim() } else { 'absent' }
+        $batchGroup = New-Object System.Collections.Generic.List[object]
+        while ($procIndex -lt $selectedProcessings.Count -and $selectedProcessings[$procIndex].Action -ne 'unregister') {
+            $batchGroup.Add($selectedProcessings[$procIndex])
+            $procIndex++
         }
-        $targetHash = ''
-        $targetRef = ''
-        if ($mode -ne 'rollback') {
-            $expectedHash = $proc.TempHash
-            $targetHash = $proc.ExpectedTargetHash
-            $targetRef = $proc.RefAtComparison
-        }
-        $newMeta = $null
-        if ($mode -ne 'rollback' -and $targetHash -eq 'absent') {
-            $newMeta = [ordered]@{
-                schedules = @((Get-JsonValue $proc 'Schedules' @()))
-                notifyEmail = $newProcessingNotifyEmail
-                notifyUser = $newProcessingNotifyUser
-                prodBase = $script:ProdBase
-                tempBase = $script:TempBase
+        if ($batchProcessingRegister -and $batchGroup.Count -ge 2) {
+            $batchIndex++
+            $batchSpecs = New-Object System.Collections.Generic.List[object]
+            foreach ($item in $batchGroup) {
+                Initialize-DeployProcessingEntry $item
+                Start-DeployPipelineStep -Id $item.PipelineStep
+                if (-not (Set-DeployStage $item 'writing')) {
+                    Complete-DeployPipelineStep -Id $item.PipelineStep -Status failed
+                    $failed = $true
+                    break
+                }
+                $batchSpecs.Add((New-DeployProcessingRegSpec -Proc $item -OutDir (Join-Path $procRoot $item.ObjName)))
+            }
+            if ($failed) {
+                foreach ($rem in $batchGroup) {
+                    if ($rem.PipelineStep -and (Get-UiField $rem 'Stage' '') -ne 'writing') { Complete-DeployPipelineStep -Id $rem.PipelineStep -Status skipped }
+                }
+                break
+            }
+            $sessions = @(Invoke-ProdProcessingBatch -Items $batchSpecs.ToArray() -BatchDir (Join-Path $procRoot ("batch_{0}" -f $batchIndex)) -Title ("Запись обработок ({0} шт.)" -f $batchGroup.Count))
+            for ($k = 0; $k -lt $batchGroup.Count; $k++) {
+                $item = $batchGroup[$k]
+                $title = Get-ProcessingStepTitle $item
+                $okItem = Complete-DeployProcessingRegResult -Proc $item -Session $sessions[$k] -Title $title -ObjectStep $item.PipelineStep
+                if (-not $okItem) {
+                    $failed = $true
+                    for ($m = $k + 1; $m -lt $batchGroup.Count; $m++) { Complete-DeployPipelineStep -Id $batchGroup[$m].PipelineStep -Status skipped }
+                    break
+                }
             }
         }
-        $session = Invoke-ProdProcessing -Mode 'regepf' -OutDir $procDir -File $proc.Source -TextFile $proc.SourceB64 -Name $proc.FileName -Ref $targetRef -Title $title -GuardVersion $guardVersion -ExpectedHash $expectedHash -ExpectedTargetHash $targetHash -NewMeta $newMeta
-        # ** Хлебников С.Ю. 20261124 конец
-        $values = $session.Values
-        $proc.Ref = [string](Get-Setting $values 'ref' '')
-        if ([string](Get-Setting $values 'objversion' '')) { $proc.NewVersion = [string](Get-Setting $values 'objversion' '') }
-        if ([string](Get-Setting $values 'oldversion' '')) { $proc.OldVersion = [string](Get-Setting $values 'oldversion' '') }
-        $isNewText = [string](Get-Setting $values 'isnew' '')
-        if ($isNewText -eq '1') { $proc.IsNew = 'yes' } elseif ($isNewText -eq '0') { $proc.IsNew = 'no' }
-        if ($session.OldB64) { $proc.Backup = Write-ProcessingBackup -Proc $proc -OldB64 $session.OldB64 }
-        if ($session.Done -and ($session.Status -eq 'done' -or $proc.Ref)) { $null = Set-DeployStage $proc 'written' } else { $null = Save-DeployJournal -Step 'writing' }
-        if (-not $session.Done) {
-            # Итога нет: записалась ли обработка, неизвестно. Прежняя версия успела сохраниться - откат возможен.
-            $touchedProcessings.Add($proc)
-            Write-Line ("[FAIL] {0}: {1}" -f $title, $session.Message) 'Red'
-            Complete-DeployPipelineStep -Id $objectStep -Status failed; $failed = $true; break
-        }
-        if ($session.Status -ne 'done' -and -not $proc.Ref) {
-            # Не записана: справочник не менялся.
-            Write-Line ("[FAIL] {0}: не записана, {1}" -f $title, $session.Message) 'Red'
-            Complete-DeployPipelineStep -Id $objectStep -Status failed; $failed = $true; break
-        }
-        $touchedProcessings.Add($proc)
-        $problems = New-Object System.Collections.Generic.List[string]
-        if ($session.Status -ne 'done') { $problems.Add($session.Message) }
-        if ([string](Get-Setting $values 'check' '') -eq 'error') { $problems.Add(("не подключилась после записи: {0}" -f (Get-Setting $values 'checkerror' ''))) }
-        foreach ($formError in $session.FormErrors) { $problems.Add(("форма не создаётся: {0}" -f $formError)) }
-        $proc.Problems = $problems.ToArray()
-        $proc | Add-Member -NotePropertyName NeedsSetup -NotePropertyValue ([string](Get-Setting $values 'needssetup' '') -eq '1') -Force
-        $proc | Add-Member -NotePropertyName SetupReason -NotePropertyValue ([string](Get-Setting $values 'setupreason' '')) -Force
-        $proc | Add-Member -NotePropertyName SchedulesApplied -NotePropertyValue ([string](Get-Setting $values 'schedulesapplied' '')) -Force
-        $proc | Add-Member -NotePropertyName NotifyMail -NotePropertyValue ([string](Get-Setting $values 'notifymail' '')) -Force
-        $proc | Add-Member -NotePropertyName NotifyTask -NotePropertyValue ([string](Get-Setting $values 'notifytask' '')) -Force
-        $what = 'обновлена'
-        if ($proc.IsNew -eq 'yes') { $what = 'добавлена' }
-        $oldVerText = if ($proc.OldVersion) { $proc.OldVersion } else { '-' }
-        $newVerText = if ($proc.NewVersion) { $proc.NewVersion } else { '-' }
-        $formsCount = Get-Setting $values 'forms' '?'
-        $detail = "{0}, версия {1} -> {2}, форм {3}" -f $what, $oldVerText, $newVerText, $formsCount
-        if ($values.ContainsKey('formprobes')) { $detail += (", выполнено проб форм {0}" -f $values['formprobes']) }
-        if ($problems.Count -gt 0) { Write-Line ("[WARN] {0}: {1}. {2}" -f $title, $detail, ($problems -join ' | ')) 'Yellow' }
         else {
-            Write-RunLog ("[OK  ] {0}: {1}; объект подключён, проверка завершена" -f $title, $detail)
-            $shortVer = if ($oldVerText -ne '-' -or $newVerText -ne '-') { " {0} → {1}" -f $oldVerText, $newVerText } else { '' }
-            $shortLine = "[OK  ] {0} · {1}{2} (форм: {3})" -f $title, $what, $shortVer, $formsCount
-            Write-UiStyled -Text $shortLine -Color 'Green'
-            if ($null -ne $script:DeployReport) { Add-GateOperationLine -Context $script:DeployReport -Text $shortLine }
-        }
-        if ($proc.NeedsSetup) {
-            $setupBanner = "[!] НУЖНА НАСТРОЙКА: {0} - новая обработка в {1} ({2})" -f $title, $script:ProdBase, $proc.SetupReason
-            Write-Line $setupBanner 'Yellow'
-            if ($proc.SchedulesApplied) { Write-Line ("    расписание из {0}: {1}" -f $script:TempBase, $proc.SchedulesApplied) 'Yellow' }
-            Write-Line ("    настройки (ХранилищеОбщихНастроек) из {0} не переносились - открой и проверь обработку в {1}" -f $script:TempBase, $script:ProdBase) 'Yellow'
-            if ($proc.NotifyMail) { Write-Line ("    письмо 1С: {0}" -f $proc.NotifyMail) 'DarkGray' }
-            if ($proc.NotifyTask) { Write-Line ("    задача 1С: {0}" -f $proc.NotifyTask) 'DarkGray' }
-            if ($null -ne $script:DeployReport) {
-                Add-GateOperationLine -Context $script:DeployReport -Text $setupBanner
-                if ($proc.SchedulesApplied) { Add-GateOperationLine -Context $script:DeployReport -Text ("  расписание из {0}: {1}" -f $script:TempBase, $proc.SchedulesApplied) }
+            foreach ($item in $batchGroup) {
+                $objectStep = $item.PipelineStep
+                Start-DeployPipelineStep -Id $objectStep
+                $title = Get-ProcessingStepTitle $item
+                $procDir = Join-Path $procRoot $item.ObjName
+                Initialize-DeployProcessingEntry $item
+                if (-not (Set-DeployStage $item 'writing')) { Complete-DeployPipelineStep -Id $objectStep -Status failed; $failed = $true; break }
+                $spec = New-DeployProcessingRegSpec -Proc $item -OutDir $procDir
+                $session = Invoke-ProdProcessing -Mode 'regepf' -OutDir $spec.OutDir -File $spec.File -TextFile $spec.TextFile -Name $spec.Name -Ref $spec.Ref -Title $title -GuardVersion $spec.GuardVersion -ExpectedHash $spec.ExpectedHash -ExpectedTargetHash $spec.ExpectedTargetHash -NewMeta $spec.NewMeta
+                if (-not (Complete-DeployProcessingRegResult -Proc $item -Session $session -Title $title -ObjectStep $objectStep)) {
+                    $failed = $true; break
+                }
             }
         }
-        Complete-DeployPipelineStep -Id $objectStep
     }
 }
 
@@ -9897,21 +10591,41 @@ if ($outcome -eq 'updated' -and $null -ne $prodActions) {
         }
         $snapshot = Get-JsonValue $lastVerdict 'checkedState' $null
         if (-not (Get-JsonValue $snapshot 'ok' $false)) { throw 'нет снимка состава проверенной базы' }
-        $current = Get-ExtensionStates -BaseName $script:ProdBase -User $script:ProdUser -Password $script:ProdPassword
+        $testedProcs = @(Get-JsonValue $lastVerdict 'kitProcessings' @() | Where-Object { $_ })
+        $needsProcSnapshot = ($testedProcs.Count -gt 0)
+        $actionRegToRead = ''
+        $actionIdsToRead = @()
+        if ($null -ne $actionPlan) {
+            $actionRegToRead = [string]$prodActions.done
+            $actionIdsToRead = @($prodActions.ids | Where-Object { $_ })
+            if (@($prodActions.ids | Where-Object { @($prodActions.dependencies.$_ -clike 'processing/*').Count }).Count -gt 0) {
+                $needsProcSnapshot = $true
+            }
+        }
+        $singleActionRead = Export-Processings -BaseName $script:ProdBase -User $script:ProdUser -Password $script:ProdPassword `
+            -Dir (Join-Path $workActions 'compare') -WithExtensionStates -HashesOnly -SkipProcessings:(-not $needsProcSnapshot) `
+            -ReadActionRegister $actionRegToRead -ActionIds $actionIdsToRead
+        $current = [pscustomobject]@{
+            Ok = ($singleActionRead.Ok -and $singleActionRead.ExtensionsOk)
+            Error = $(if (-not $singleActionRead.Ok) { $singleActionRead.Error } else { $singleActionRead.ExtensionsError })
+            Items = $singleActionRead.Extensions
+        }
         if (-not $current.Ok) { throw ('состав рабочей базы не прочитан: ' + $current.Error) }
         if ($null -eq $actionPlan) { Assert-ActionExtensionState $snapshot $current @{} }
-        $testedProcs = @(Get-JsonValue $lastVerdict 'kitProcessings' @() | Where-Object { $_ })
         if ($null -ne $actionPlan) {
             $lockedDone = @{}
-            $progress = Read-ProdActionProgress $prodActions
-            if ($progress.Ok -and $progress.Result -is [hashtable]) { $lockedDone = $progress.Result }
+            if ($singleActionRead.ActionDoneOk -and $singleActionRead.ActionDone -is [hashtable]) {
+                $lockedDone = $singleActionRead.ActionDone
+            } else {
+                $progress = Read-ProdActionProgress $prodActions
+                if ($progress.Ok -and $progress.Result -is [hashtable]) { $lockedDone = $progress.Result }
+            }
             $requiresFiles = @($prodActions.ids | Where-Object { -not $lockedDone.ContainsKey($_) -and @($prodActions.dependencies.$_ -clike 'processing/*').Count })
-            $actualProcs = $null
-            if ($requiresFiles.Count) { $actualProcs = Export-Processings -BaseName $script:ProdBase -User $script:ProdUser -Password $script:ProdPassword -Dir (Join-Path $workActions 'compare') }
+            $actualProcs = if ($requiresFiles.Count) { $singleActionRead } else { $null }
             $lockedPlan = Get-ReleaseActionPlan $lastVerdict $current @{} $actualProcs @() $prodActions.ids $lockedDone
             if ($lockedPlan.Deferred.Count) { throw ('После записи изменилась зависимость действия: ' + ($lockedPlan.Deferred.Values -join ' ')) }
         } elseif ($testedProcs.Count -gt 0) {
-            $actualProcs = Export-Processings -BaseName $script:ProdBase -User $script:ProdUser -Password $script:ProdPassword -Dir (Join-Path $workActions 'compare')
+            $actualProcs = $singleActionRead
             if (-not $actualProcs.Ok) { throw ('не удалось сверить состав обработок: ' + $actualProcs.Error) }
             $problems = @(Get-ActionProcessingProblems $lastVerdict $actualProcs @() @() $tempProcExport -AfterWrite)
             if ($problems.Count) { throw ($problems -join [Environment]::NewLine) }
@@ -10015,110 +10729,180 @@ if ($outcome -eq 'updated') {
         Write-Line '  расширения не менялись: проверка применимости, канареечный вход и самопроверка не нужны' 'DarkGray'
     }
     else {
-        Start-DeployPipelineStep -Id apply-check
-        # Проверка применимости расширений: только чтение, конфигуратор.
-        $result = Invoke-Designer -BaseName $script:ProdBase -Command @('/CheckCanApplyConfigurationExtensions', '-AllExtensions') `
-            -LogName 'checkcanapply.log' -TimeoutSec $timeoutLoadSec -Title 'Проверка применимости расширений'
-        $applyLines = @($result.Lines | Where-Object { $_ -and $_.Trim() })
+        # Проверка применимости расширений (только чтение, конфигуратор) идёт параллельно с канарейкой и самопроверкой.
+        $applyTitle = 'Проверка применимости расширений'
+        $applyInv = New-DesignerInvocation -BaseName $script:ProdBase -Command @('/CheckCanApplyConfigurationExtensions', '-AllExtensions') -LogName 'checkcanapply.log'
+        $applyArgLine = @($applyInv.ArgList) -join ' '
+        $applyProc = $null
+        $applyTimedOut = $false
+        $applyExit = $null
+        $applyWatch = $null
+        try {
+            Start-DeployPipelineStep -Id apply-check
+            Write-RunLog ("> {0} {1}" -f (Split-Path -Leaf $script:V8), (Get-MaskedLine $applyArgLine))
+            Write-Host ("  ...  {0}: начато в {1}, жду не дольше {2} мин (параллельно с канарейкой и самопроверкой)" -f $applyTitle, (Get-Date -Format 'HH:mm:ss'), [int]($timeoutLoadSec / 60)) -ForegroundColor DarkGray
+            $applyProc = Start-Process -FilePath $script:V8 -ArgumentList $applyArgLine -PassThru
+            Register-UiProcess $applyProc
+            $null = $applyProc.Handle
+            $applyWatch = [System.Diagnostics.Stopwatch]::StartNew()
+
+            # Канареечный вход: применились ли расширения в сеансе.
+            if (Test-Path -LiteralPath $canaryEpf) {
+                $index = 0
+                foreach ($user in $deployCanaries) {
+                    $index++
+                    $title = 'Канареечный вход'
+                    $fileName = 'canary.txt'
+                    if ($user.Label) {
+                        $title += ': ' + $user.Label
+                        $fileName = 'canary_{0}.txt' -f $index
+                    }
+                    if ($user.Mode -eq 'Missing' -and $user.Optional) {
+                        Write-Line "$title пропущен: нет доменной учётки или сохранённого пароля для этого входа."
+                        continue
+                    }
+                    $canaryStep = $user.PipelineStep
+                    Start-DeployPipelineStep -Id $canaryStep
+                    $canaryFile = Join-Path $script:RunDir $fileName
+                    try { $client = Invoke-ProdClient -Epf $canaryEpf -Parameter ("canary;out={0};wait=10" -f $canaryFile) -DoneFile $canaryFile -TimeoutSec $canaryTimeoutSec -Title $title -CanaryProfile $user }
+                    catch { Complete-DeployPipelineStep -Id $canaryStep -Status failed; Add-Light 'FAIL' $title $_.Exception.Message; continue }
+                    if (-not $client.Done) { Add-Light 'FAIL' $title ("Проверочный клиент {0} за {1} с не записал {2}. Проверь вход указанного пользователя по журналу регистрации базы и повтори проверку входа." -f $script:ProdBase, $client.Seconds, $canaryFile) }
+                    else {
+                        $content = @(Get-Content -LiteralPath $canaryFile -Encoding UTF8)
+                        $notApplied = @($content | Where-Object { $_ -like 'ext=*|NOT_APPLIED' } | ForEach-Object { ($_.Substring(4) -split '\|')[0] })
+                        $status = @($content | Where-Object { $_ -like 'status=*' } | Select-Object -First 1)
+                        $extensionError = @($content | Where-Object { $_ -like 'exterror=*' } | Select-Object -First 1)
+                        $identityError = Test-GateCanaryIdentity $user $content
+                        if ($identityError) { Add-Light 'FAIL' $title $identityError }
+                        elseif ($status.Count -eq 0 -or ([string]$status[0]).Substring(7).Trim() -ne 'ok') { Add-Light 'FAIL' $title ($content -join ' | ') }
+                        elseif ($notApplied.Count -gt 0) { Add-Light 'FAIL' $title ("не применились в сеансе: {0}" -f ($notApplied -join ', ')) }
+                        elseif ($extensionError.Count -gt 0) {
+                            # Вход удался, а применились ли расширения, неизвестно: список не прочитан (#17).
+                            Add-Light 'WARN' $title ("вошёл за {0} с, но применение расширений не проверено: состав расширений не прочитан ({1})" -f $client.Seconds, ([string]$extensionError[0]).Substring(9).Trim())
+                        }
+                        else { Add-Light 'OK' $title ("вошёл за {0} с, расширения применились" -f $client.Seconds) }
+                    }
+                    Complete-DeployPipelineStep -Id $canaryStep -Status $(if ($light[$light.Count - 1].Status -eq 'FAIL') { 'failed' } else { 'done' })
+                }
+            }
+            else { Add-Light 'WARN' 'Канареечный вход' "нет обработки $canaryEpf" }
+
+            # Самопроверка только на чтение: write=0, post=0; формы - по настройке ProdSelfCheckForms.
+            if (Test-Path -LiteralPath $selfCheckEpf) {
+                Start-DeployPipelineStep -Id selfcheck
+                $selfDir = Join-Path $script:RunDir 'selfcheck'
+                New-Item -ItemType Directory -Path $selfDir -Force | Out-Null
+                $parameter = "selfcheck;out={0};docs=3;write=0;post=0" -f $selfDir
+                if (-not $prodSelfCheckForms) { $parameter += ';forms=0' }
+                $resultFile = Join-Path $selfDir 'result.txt'
+                $client = Invoke-ProdClient -Epf $selfCheckEpf -Parameter $parameter -DoneFile $resultFile -TimeoutSec (60 * $prodSelfCheckTimeoutMin) -Title 'Самопроверка на чтение'
+                $resultTable = Read-KeyValueFile $resultFile
+                $state = [string](Get-Setting $resultTable 'status' '')
+                # Записи ОШИБКА из частей журнала.
+                $journal = New-Object System.Collections.Generic.List[string]
+                foreach ($file in @(Get-ChildItem -LiteralPath $selfDir -Filter 'p*.txt' -File | Where-Object { $_.Name -match '^p\d{6}\.txt$' } | Sort-Object Name)) {
+                    $inBody = $false
+                    foreach ($line in [System.IO.File]::ReadAllLines($file.FullName, [System.Text.Encoding]::UTF8)) {
+                        if ($inBody) { $journal.Add($line); continue }
+                        if ($line.TrimStart([char]0xFEFF) -eq '@@journal') { $inBody = $true }
+                    }
+                }
+                [System.IO.File]::WriteAllLines((Join-Path $script:RunDir 'selfcheck.journal.txt'), $journal.ToArray(), $Utf8Bom)
+                $current = $null
+                foreach ($line in $journal) {
+                    $found = $SelfCheckLineRegex.Match($line)
+                    if ($found.Success) {
+                        if ($null -ne $current) { $selfCheckErrors.Add($current) }
+                        $current = $null
+                        if ($found.Groups[1].Value -ceq 'ОШИБКА') { $current = $found.Groups[2].Value.Trim() }
+                        continue
+                    }
+                    if ($null -ne $current -and $line.StartsWith($SelfCheckIndent, [System.StringComparison]::Ordinal)) { $current = $current + ' ' + $line.Trim(); continue }
+                    if ($null -ne $current) { $selfCheckErrors.Add($current); $current = $null }
+                }
+                if ($null -ne $current) { $selfCheckErrors.Add($current) }
+                $counts = "заданий без ошибок {0}, ошибок {1}, предупреждений {2}, пропущено {3}" -f (Get-Setting $resultTable 'ok' '?'), (Get-Setting $resultTable 'errors' '?'), (Get-Setting $resultTable 'warnings' '?'), (Get-Setting $resultTable 'skipped' '?')
+                if ($null -ne $script:DeployReport) {
+                    Add-GateOperationLine -Context $script:DeployReport -Text ('Самопроверка на чтение: ' + $counts)
+                    foreach ($message in $selfCheckErrors) { Add-GateOperationLine -Context $script:DeployReport -Text ('ОШИБКА: ' + $message) }
+                }
+                if (-not $client.Done) { Add-Light 'FAIL' 'Самопроверка на чтение' ("не закончилась за {0} мин; журнал - selfcheck.journal.txt" -f $prodSelfCheckTimeoutMin) }
+                elseif ($state -eq 'refused') { Add-Light 'FAIL' 'Самопроверка на чтение' ("обработка отказалась: {0}. Нужна сборка с режимом «только чтение» для рабочей базы" -f (Get-Setting $resultTable 'message' '')) }
+                elseif ($state -ne 'done') { Add-Light 'FAIL' 'Самопроверка на чтение' ("итог {0}: {1}" -f $state, (Get-Setting $resultTable 'message' '')) }
+                elseif ($selfCheckErrors.Count -gt 0) { Add-Light 'WARN' 'Самопроверка на чтение' ($counts + '; ошибки перечислены в отчёте') }
+                else { Add-Light 'OK' 'Самопроверка на чтение' $counts }
+                Complete-DeployPipelineStep -Id selfcheck -Status $(if ($light[$light.Count - 1].Status -eq 'FAIL') { 'failed' } else { 'done' })
+            }
+            else { Complete-DeployPipelineStep -Id selfcheck -Status skipped; Add-Light 'WARN' 'Самопроверка на чтение' "нет обработки $selfCheckEpf" }
+
+            # Дожидаемся завершения фоновой проверки применимости расширений.
+            $applyPlan = Get-StatPlan $applyTitle
+            while ($true) {
+                Test-UiStop
+                if ($applyProc.HasExited) {
+                    $applyProc.WaitForExit()
+                    $applyExit = $applyProc.ExitCode
+                    break
+                }
+                $elapsed = $applyWatch.Elapsed.TotalSeconds
+                if ($elapsed -ge $timeoutLoadSec) {
+                    $applyTimedOut = $true
+                    try { Stop-Process -Id $applyProc.Id -Force -ErrorAction Stop } catch { }
+                    break
+                }
+                Write-UiProgress -Title $applyTitle -Elapsed $elapsed -Expected $applyPlan
+                Start-Sleep -Milliseconds 250
+            }
+            Complete-UiProgress
+        }
+        finally {
+            Complete-UiProgress
+            if ($null -ne $applyProc) {
+                if (-not $applyProc.HasExited) {
+                    try { Stop-Process -Id $applyProc.Id -Force -ErrorAction Stop } catch { }
+                }
+                $null = $UiStopState.Children.Remove($applyProc)
+            }
+        }
+        $applyRawSec = if ($null -ne $applyWatch) { $applyWatch.Elapsed.TotalSeconds } else { 0.0 }
+        Write-RunLog ("  [{0}] код={1} таймаут={2} секунд={3}" -f $applyTitle, $applyExit, $applyTimedOut, [int]$applyRawSec)
+        $statStatus = 'FAIL'
+        if ($applyTimedOut) { $statStatus = 'TIMEOUT' } elseif ($applyExit -eq 0) { $statStatus = 'OK' }
+        Add-StatFact -Title $applyTitle -Seconds $applyRawSec -Status $statStatus
+        $applyV8Res = [pscustomobject]@{ ExitCode = $applyExit; TimedOut = $applyTimedOut; Seconds = [int]$applyRawSec }
+        $result = Complete-DesignerCall -BaseName $script:ProdBase -LogName 'checkcanapply.log' -LogPath $applyInv.LogPath -TimeoutSec $timeoutLoadSec -Title $applyTitle -V8Result $applyV8Res
+        if ($result.ExitCode -ne 0 -and -not $result.TimedOut -and (Test-DesignerBusy $result.Lines)) {
+            if (Resolve-DesignerBusy -BaseName $script:ProdBase -Title $applyTitle) {
+                $result = Invoke-Designer -BaseName $script:ProdBase -Command @('/CheckCanApplyConfigurationExtensions', '-AllExtensions') -LogName 'checkcanapply.log' -TimeoutSec $timeoutLoadSec -Title $applyTitle
+            }
+        }
+        $applyRawLines = @($result.Lines | Where-Object { $_ -and $_.Trim() })
+        $applyIgnoreParts = New-Object System.Collections.Generic.List[string]
+        foreach ($ignoreExt in (@($excludedExtensions) + @($checkIgnoreExtensions))) {
+            $ignoreName = [string]$ignoreExt
+            if ($ignoreName.Trim()) { $applyIgnoreParts.Add(('^\{{?\[?{0}\b' -f [regex]::Escape($ignoreName.Trim()))) }
+        }
+        $applyIgnoreRx = if ($applyIgnoreParts.Count -gt 0) { '(' + ($applyIgnoreParts.ToArray() -join ')|(') + ')' } else { '' }
+        $applyLines = New-Object System.Collections.Generic.List[string]
+        $applyIgnored = New-Object System.Collections.Generic.List[string]
+        foreach ($lineText in $applyRawLines) {
+            if ($applyIgnoreRx -and $lineText.Trim() -match $applyIgnoreRx) { $applyIgnored.Add($lineText) }
+            else { $applyLines.Add($lineText) }
+        }
+        foreach ($ignoredLine in $applyIgnored) { Write-RunLog ("  [CheckIgnore] {0}" -f $ignoredLine) }
         # Код 0 ещё не «замечаний нет»: на рабочей 18.11 конфигуратор вернул 0 и написал в журнал, что у
         # расширения не найдены методы из аннотаций. Смотрим и на строки журнала.
-        if ($result.ExitCode -eq 0 -and $applyLines.Count -eq 0) { Add-Light 'OK' 'Проверка применимости' 'замечаний нет' }
-        elseif ($result.ExitCode -eq 0) { Add-Light 'WARN' 'Проверка применимости' ("замечаний {0} (код 0), первое: {1}" -f $applyLines.Count, ($applyLines | Select-Object -First 1)) }
-        elseif ($result.ExitCode -eq 101) { Add-Light 'WARN' 'Проверка применимости' ("замечаний {0}, первое: {1}" -f $applyLines.Count, ($applyLines | Select-Object -First 1)) }
+        if ($result.ExitCode -in @(0, 101) -and $applyLines.Count -eq 0) {
+            $okText = if ($applyIgnored.Count -gt 0) { ("замечаний нет (проигнорировано {0})" -f $applyIgnored.Count) } else { 'замечаний нет' }
+            Add-Light 'OK' 'Проверка применимости' $okText
+        }
+        elseif ($result.ExitCode -eq 0) { Add-Light 'WARN' 'Проверка применимости' ("замечаний {0} (код 0), первое: {1}" -f $applyLines.Count, ($applyLines[0])) }
+        elseif ($result.ExitCode -eq 101) { Add-Light 'WARN' 'Проверка применимости' ("замечаний {0}, первое: {1}" -f $applyLines.Count, ($applyLines[0])) }
         else { Add-Light 'FAIL' 'Проверка применимости' ("Конфигуратор {0} вернул код {1}. {2} Открой журнал {3} и проверь применимость расширений повторно после исправления." -f $script:ProdBase, $result.ExitCode, $result.Text, $result.Log) }
         Complete-DeployPipelineStep -Id apply-check -Status $(if ($result.ExitCode -in @(0,101)) { 'done' } else { 'failed' })
         if ($null -ne $script:DeployReport -and $applyLines.Count -gt 0) {
-            Add-GateOperationLine -Context $script:DeployReport -Text ("Журнал проверки применимости:`n" + ($applyLines -join "`n"))
+            Add-GateOperationLine -Context $script:DeployReport -Text ("Журнал проверки применимости:`n" + ($applyLines.ToArray() -join "`n"))
         }
-
-        # Канареечный вход: применились ли расширения в сеансе.
-        if (Test-Path -LiteralPath $canaryEpf) {
-            $index = 0
-            foreach ($user in $deployCanaries) {
-                $index++
-                $title = 'Канареечный вход'
-                $fileName = 'canary.txt'
-                if ($user.Label) {
-                    $title += ': ' + $user.Label
-                    $fileName = 'canary_{0}.txt' -f $index
-                }
-                if ($user.Mode -eq 'Missing' -and $user.Optional) {
-                    Write-Line "$title пропущен: нет доменной учётки или сохранённого пароля для этого входа."
-                    continue
-                }
-                $canaryStep = $user.PipelineStep
-                Start-DeployPipelineStep -Id $canaryStep
-                $canaryFile = Join-Path $script:RunDir $fileName
-                try { $client = Invoke-ProdClient -Epf $canaryEpf -Parameter ("canary;out={0};wait=10" -f $canaryFile) -DoneFile $canaryFile -TimeoutSec $canaryTimeoutSec -Title $title -CanaryProfile $user }
-                catch { Complete-DeployPipelineStep -Id $canaryStep -Status failed; Add-Light 'FAIL' $title $_.Exception.Message; continue }
-                if (-not $client.Done) { Add-Light 'FAIL' $title ("Проверочный клиент {0} за {1} с не записал {2}. Проверь вход указанного пользователя по журналу регистрации базы и повтори проверку входа." -f $script:ProdBase, $client.Seconds, $canaryFile) }
-                else {
-                    $content = @(Get-Content -LiteralPath $canaryFile -Encoding UTF8)
-                    $notApplied = @($content | Where-Object { $_ -like 'ext=*|NOT_APPLIED' } | ForEach-Object { ($_.Substring(4) -split '\|')[0] })
-                    $status = @($content | Where-Object { $_ -like 'status=*' } | Select-Object -First 1)
-                    $extensionError = @($content | Where-Object { $_ -like 'exterror=*' } | Select-Object -First 1)
-                    $identityError = Test-GateCanaryIdentity $user $content
-                    if ($identityError) { Add-Light 'FAIL' $title $identityError }
-                    elseif ($status.Count -eq 0 -or ([string]$status[0]).Substring(7).Trim() -ne 'ok') { Add-Light 'FAIL' $title ($content -join ' | ') }
-                    elseif ($notApplied.Count -gt 0) { Add-Light 'FAIL' $title ("не применились в сеансе: {0}" -f ($notApplied -join ', ')) }
-                    elseif ($extensionError.Count -gt 0) {
-                        # Вход удался, а применились ли расширения, неизвестно: список не прочитан (#17).
-                        Add-Light 'WARN' $title ("вошёл за {0} с, но применение расширений не проверено: состав расширений не прочитан ({1})" -f $client.Seconds, ([string]$extensionError[0]).Substring(9).Trim())
-                    }
-                    else { Add-Light 'OK' $title ("вошёл за {0} с, расширения применились" -f $client.Seconds) }
-                }
-                Complete-DeployPipelineStep -Id $canaryStep -Status $(if ($light[$light.Count - 1].Status -eq 'FAIL') { 'failed' } else { 'done' })
-            }
-        }
-        else { Add-Light 'WARN' 'Канареечный вход' "нет обработки $canaryEpf" }
-
-        # Самопроверка только на чтение: write=0, post=0; формы - по настройке ProdSelfCheckForms.
-        if (Test-Path -LiteralPath $selfCheckEpf) {
-            Start-DeployPipelineStep -Id selfcheck
-            $selfDir = Join-Path $script:RunDir 'selfcheck'
-            New-Item -ItemType Directory -Path $selfDir -Force | Out-Null
-            $parameter = "selfcheck;out={0};docs=3;write=0;post=0" -f $selfDir
-            if (-not $prodSelfCheckForms) { $parameter += ';forms=0' }
-            $resultFile = Join-Path $selfDir 'result.txt'
-            $client = Invoke-ProdClient -Epf $selfCheckEpf -Parameter $parameter -DoneFile $resultFile -TimeoutSec (60 * $prodSelfCheckTimeoutMin) -Title 'Самопроверка на чтение'
-            $resultTable = Read-KeyValueFile $resultFile
-            $state = [string](Get-Setting $resultTable 'status' '')
-            # Записи ОШИБКА из частей журнала.
-            $journal = New-Object System.Collections.Generic.List[string]
-            foreach ($file in @(Get-ChildItem -LiteralPath $selfDir -Filter 'p*.txt' -File | Where-Object { $_.Name -match '^p\d{6}\.txt$' } | Sort-Object Name)) {
-                $inBody = $false
-                foreach ($line in [System.IO.File]::ReadAllLines($file.FullName, [System.Text.Encoding]::UTF8)) {
-                    if ($inBody) { $journal.Add($line); continue }
-                    if ($line.TrimStart([char]0xFEFF) -eq '@@journal') { $inBody = $true }
-                }
-            }
-            [System.IO.File]::WriteAllLines((Join-Path $script:RunDir 'selfcheck.journal.txt'), $journal.ToArray(), $Utf8Bom)
-            $current = $null
-            foreach ($line in $journal) {
-                $found = $SelfCheckLineRegex.Match($line)
-                if ($found.Success) {
-                    if ($null -ne $current) { $selfCheckErrors.Add($current) }
-                    $current = $null
-                    if ($found.Groups[1].Value -ceq 'ОШИБКА') { $current = $found.Groups[2].Value.Trim() }
-                    continue
-                }
-                if ($null -ne $current -and $line.StartsWith($SelfCheckIndent, [System.StringComparison]::Ordinal)) { $current = $current + ' ' + $line.Trim(); continue }
-                if ($null -ne $current) { $selfCheckErrors.Add($current); $current = $null }
-            }
-            if ($null -ne $current) { $selfCheckErrors.Add($current) }
-            $counts = "заданий без ошибок {0}, ошибок {1}, предупреждений {2}, пропущено {3}" -f (Get-Setting $resultTable 'ok' '?'), (Get-Setting $resultTable 'errors' '?'), (Get-Setting $resultTable 'warnings' '?'), (Get-Setting $resultTable 'skipped' '?')
-            if ($null -ne $script:DeployReport) {
-                Add-GateOperationLine -Context $script:DeployReport -Text ('Самопроверка на чтение: ' + $counts)
-                foreach ($message in $selfCheckErrors) { Add-GateOperationLine -Context $script:DeployReport -Text ('ОШИБКА: ' + $message) }
-            }
-            if (-not $client.Done) { Add-Light 'FAIL' 'Самопроверка на чтение' ("не закончилась за {0} мин; журнал - selfcheck.journal.txt" -f $prodSelfCheckTimeoutMin) }
-            elseif ($state -eq 'refused') { Add-Light 'FAIL' 'Самопроверка на чтение' ("обработка отказалась: {0}. Нужна сборка с режимом «только чтение» для рабочей базы" -f (Get-Setting $resultTable 'message' '')) }
-            elseif ($state -ne 'done') { Add-Light 'FAIL' 'Самопроверка на чтение' ("итог {0}: {1}" -f $state, (Get-Setting $resultTable 'message' '')) }
-            elseif ($selfCheckErrors.Count -gt 0) { Add-Light 'WARN' 'Самопроверка на чтение' ($counts + '; ошибки перечислены в отчёте') }
-            else { Add-Light 'OK' 'Самопроверка на чтение' $counts }
-            Complete-DeployPipelineStep -Id selfcheck -Status $(if ($light[$light.Count - 1].Status -eq 'FAIL') { 'failed' } else { 'done' })
-        }
-        else { Complete-DeployPipelineStep -Id selfcheck -Status skipped; Add-Light 'WARN' 'Самопроверка на чтение' "нет обработки $selfCheckEpf" }
     }
 
     if ($Resume -and @($light | Where-Object { $_.Status -eq 'FAIL' }).Count -gt 0) {
@@ -10276,10 +11060,135 @@ foreach ($entry in $selected) {
         [void]$html.Append('</ul>')
     }
 }
-# Внешние обработки: что записано и что поменялось по модулям и формам. Разница - по выгрузкам файлов
-# обработок (старая - из справочника рабочей до обновления, новая - из temp), выгружает конфигуратор temp.
+function Resolve-DeployGitCommit {
+    # Определяет текущий git-коммит репозитория расширений (из local git/<repo>/state.json или verifiedActions).
+    $repo = [string](Get-Setting $cfg 'ExtensionsRepo' '')
+    if ($repo) {
+        $repoName = $repo.Split('/')[-1]
+        $statePath = Join-Path (Join-Path (Resolve-RootPath ([string](Get-Setting $cfg 'GitDir' 'git'))) $repoName) 'state.json'
+        if (Test-Path -LiteralPath $statePath) {
+            try {
+                $st = [System.IO.File]::ReadAllText($statePath, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF) | ConvertFrom-Json
+                $c = [string](Get-JsonValue $st 'commit' '')
+                if ($c) { return $c }
+            } catch { }
+        }
+    }
+    if ($null -ne $prodActions -and [string](Get-JsonValue $prodActions 'commit' '')) {
+        return [string]$prodActions.commit
+    }
+    if ($null -ne $lastVerdict -and [string](Get-JsonValue $lastVerdict 'gitCommit' '')) {
+        return [string]$lastVerdict.gitCommit
+    }
+    return ''
+}
+
+function Get-PreviousProdGitCommit {
+    param([string]$CurrentCommit)
+    if (-not (Get-Command Get-DeployHistory -CommandType Function -ErrorAction SilentlyContinue)) { return '' }
+    $targetId = if ($null -ne $deployTarget) { [string]$deployTarget.Identity } else { '' }
+    foreach ($rec in @(Get-DeployHistory)) {
+        $recTarget = [string](Get-JsonValue $rec 'target' '')
+        if ($targetId -and $recTarget -and $recTarget -cne $targetId) { continue }
+        if ([string](Get-JsonValue $rec 'outcome' '') -notin @('updated', 'actionsFailed', 'checksFailed')) { continue }
+        if ([string](Get-JsonValue $rec 'mode' '') -eq 'rollback') { continue }
+        $c = [string](Get-JsonValue $rec 'gitCommit' '')
+        if ($c -and $c -cne $CurrentCommit) { return $c }
+    }
+    return ''
+}
+
+function Get-GitProcessingReportDiff {
+    # Разница внешних обработок по истории GitHub (compare base...head) без 32 запусков Конфигуратора.
+    param([string]$NewCommit)
+    $repo = [string](Get-Setting $cfg 'ExtensionsRepo' '')
+    $branch = [string](Get-Setting $cfg 'ExtensionsBranch' 'main')
+    if (-not $branch) { $branch = 'main' }
+    $repoUrl = if ($repo) { 'https://github.com/' + $repo } else { '' }
+    $oldCommit = Get-PreviousProdGitCommit -CurrentCommit $NewCommit
+    $info = [pscustomobject]@{
+        Ok = $false; CompareUrl = ''; OldCommit = $oldCommit; NewCommit = $NewCommit
+        RepoUrl = $repoUrl; Branch = $branch; ByName = @{}; Error = ''
+    }
+    $tokenFile = [string](Get-Setting $cfg 'GitHubTokenPassFile' '')
+    if (-not $repo -or (-not $tokenFile -and -not $env:CI_FAKE_GITHUB) -or -not $oldCommit -or -not $NewCommit -or $oldCommit -ceq $NewCommit) {
+        return $info
+    }
+    try {
+        if (-not (Get-Command Get-GhCompare -CommandType Function -ErrorAction SilentlyContinue)) {
+            . (Join-Path $Root 'github.ps1')
+        }
+        $gh = $null
+        if ($env:CI_FAKE_GITHUB) {
+            $gh = [pscustomobject]@{ Repo = $repo; Token = ''; FakeDir = $env:CI_FAKE_GITHUB }
+        } else {
+            $gh = (Get-GitSetup).Gh
+        }
+        $cmp = Get-GhCompare -Gh $gh -Base $oldCommit -Head $newCommit
+        if ($cmp.Ok) {
+            $info.Ok = $true
+            $info.CompareUrl = $cmp.Url
+            foreach ($file in @($cmp.Files)) {
+                $fn = ([string]$file.filename).Replace('\', '/')
+                if ($fn -notlike 'processings/*') { continue }
+                $parts = $fn.Split('/')
+                if ($parts.Count -lt 3) { continue }
+                $folderName = ($parts[1] -split '~', 2)[0]
+                if (-not $folderName) { continue }
+                if (-not $info.ByName.ContainsKey($folderName)) {
+                    $info.ByName[$folderName] = [pscustomobject]@{
+                        Parts = (New-Object System.Collections.Generic.List[string])
+                        Marks = (New-Object System.Collections.Generic.List[string])
+                    }
+                }
+                $bucket = $info.ByName[$folderName]
+                $relPath = ($parts[2..($parts.Count - 1)] -join '/')
+                $key = Get-ObjectKey ('DataProcessors/' + $relPath)
+                if ($key.Part -and -not $bucket.Parts.Contains($key.Part)) { $bucket.Parts.Add($key.Part) }
+                if ($file.patch) {
+                    foreach ($pLine in ($file.patch -split "`r?`n")) {
+                        if ($pLine.StartsWith('+') -and -not $pLine.StartsWith('+++')) {
+                            $trim = $pLine.Substring(1).Trim()
+                            if ($trim -match '^//\s*\*\*' -and -not $bucket.Marks.Contains($trim)) { $bucket.Marks.Add($trim) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    catch {
+        $info.Error = [string]$_.Exception.Message
+        Write-RunLog ("Разница обработок по Git для отчёта не получена: {0}" -f (Get-MaskedLine $info.Error))
+    }
+    return $info
+}
+
+# Внешние обработки: что записано и что поменялось по модулям и формам. По умолчанию (git / off) без 32 выгрузок Конфигуратором.
+$currentDeployGitCommit = Resolve-DeployGitCommit
+$gitProcDiff = $null
 if ($touchedProcessings.Count -gt 0) {
     [void]$html.Append('<h2>Внешние обработки</h2>')
+    if ($mode -ne 'rollback' -and $deployReportProcessingDiff -eq 'git') {
+        $gitProcDiff = Get-GitProcessingReportDiff -NewCommit $currentDeployGitCommit
+        if ($gitProcDiff.CompareUrl) {
+            $oldShort = if ($gitProcDiff.OldCommit.Length -ge 7) { $gitProcDiff.OldCommit.Substring(0, 7) } else { $gitProcDiff.OldCommit }
+            $newShort = if ($gitProcDiff.NewCommit.Length -ge 7) { $gitProcDiff.NewCommit.Substring(0, 7) } else { $gitProcDiff.NewCommit }
+            [void]$html.Append(('<p>Изменения в Git: <a href="{0}">{1}..{2}</a>.</p>' -f (ConvertTo-Html $gitProcDiff.CompareUrl), (ConvertTo-Html $oldShort), (ConvertTo-Html $newShort)))
+        }
+        elseif ($gitProcDiff.RepoUrl) {
+            $procRootUrl = '{0}/tree/{1}/processings' -f $gitProcDiff.RepoUrl, [uri]::EscapeDataString($gitProcDiff.Branch)
+            [void]$html.Append(('<p>Репозиторий обработок: <a href="{0}">processings в Git</a>.</p>' -f (ConvertTo-Html $procRootUrl)))
+        }
+    }
+    elseif ($mode -ne 'rollback' -and $deployReportProcessingDiff -eq 'off') {
+        $repo = [string](Get-Setting $cfg 'ExtensionsRepo' '')
+        $branch = [string](Get-Setting $cfg 'ExtensionsBranch' 'main')
+        if (-not $branch) { $branch = 'main' }
+        if ($repo) {
+            $procRootUrl = 'https://github.com/{0}/tree/{1}/processings' -f $repo, [uri]::EscapeDataString($branch)
+            [void]$html.Append(('<p>Репозиторий обработок: <a href="{0}">processings в Git</a>.</p>' -f (ConvertTo-Html $procRootUrl)))
+        }
+    }
     foreach ($proc in $touchedProcessings) {
         $procTitle = $proc.ObjName
         if ($proc.Title) { $procTitle = '{0} ({1})' -f $proc.ObjName, $proc.Title }
@@ -10301,22 +11210,55 @@ if ($touchedProcessings.Count -gt 0) {
             [void]$html.Append('</ul>')
         }
         if ($mode -eq 'rollback') { continue }
-        $dumpRoot = Join-Path $script:RunDir 'epf-dump'
-        $newDump = Get-ProcessingDump -File $proc.Source -Dir (Join-Path $dumpRoot ($proc.ObjName + '-new')) -Title ("Выгрузить в файлы {0} из temp" -f $proc.ObjName)
-        if (-not $newDump) { [void]$html.Append('<p>Выгрузка обработки в файлы не получилась: разницы по модулям нет, см. run.log.</p>'); continue }
-        $oldDump = ''
-        if ($proc.ProdFile) { $oldDump = Get-ProcessingDump -File $proc.ProdFile -Dir (Join-Path $dumpRoot ($proc.ObjName + '-old')) -Title ("Выгрузить в файлы {0} из рабочей" -f $proc.ObjName) }
-        $changes = Get-ExtensionChanges -OldDir $oldDump -NewDir $newDump -KeyPrefix 'DataProcessors/'
-        if ($changes.Objects.Count -eq 0) { [void]$html.Append('<p>По выгрузке в файлы отличий нет: разница в самом файле (например, порядок или служебные данные).</p>') }
-        else {
-            [void]$html.Append('<ul>')
-            foreach ($object in $changes.Objects) { foreach ($part in $object.Parts) { [void]$html.Append(('<li>{0}</li>' -f (ConvertTo-Html $part))) } }
-            [void]$html.Append('</ul>')
+        if ($deployReportProcessingDiff -eq 'designer') {
+            $dumpRoot = Join-Path $script:RunDir 'epf-dump'
+            $newDump = Get-ProcessingDump -File $proc.Source -Dir (Join-Path $dumpRoot ($proc.ObjName + '-new')) -Title ("Выгрузить в файлы {0} из temp" -f $proc.ObjName)
+            if (-not $newDump) { [void]$html.Append('<p>Выгрузка обработки в файлы не получилась: разницы по модулям нет, см. run.log.</p>'); continue }
+            $oldDump = ''
+            if ($proc.ProdFile) { $oldDump = Get-ProcessingDump -File $proc.ProdFile -Dir (Join-Path $dumpRoot ($proc.ObjName + '-old')) -Title ("Выгрузить в файлы {0} из рабочей" -f $proc.ObjName) }
+            $changes = Get-ExtensionChanges -OldDir $oldDump -NewDir $newDump -KeyPrefix 'DataProcessors/'
+            if ($changes.Objects.Count -eq 0) { [void]$html.Append('<p>По выгрузке в файлы отличий нет: разница в самом файле (например, порядок или служебные данные).</p>') }
+            else {
+                [void]$html.Append('<ul>')
+                foreach ($object in $changes.Objects) { foreach ($part in $object.Parts) { [void]$html.Append(('<li>{0}</li>' -f (ConvertTo-Html $part))) } }
+                [void]$html.Append('</ul>')
+            }
+            if ($changes.Marks.Count -gt 0) {
+                [void]$html.Append('<p>Пометки авторов в новом коде:</p><ul>')
+                foreach ($mark in $changes.Marks) { [void]$html.Append(('<li>{0}</li>' -f (ConvertTo-Html $mark))) }
+                [void]$html.Append('</ul>')
+            }
         }
-        if ($changes.Marks.Count -gt 0) {
-            [void]$html.Append('<p>Пометки авторов в новом коде:</p><ul>')
-            foreach ($mark in $changes.Marks) { [void]$html.Append(('<li>{0}</li>' -f (ConvertTo-Html $mark))) }
-            [void]$html.Append('</ul>')
+        elseif ($deployReportProcessingDiff -eq 'git' -and $null -ne $gitProcDiff) {
+            if ($gitProcDiff.ByName.ContainsKey($proc.ObjName)) {
+                $gDiff = $gitProcDiff.ByName[$proc.ObjName]
+                if ($gDiff.Parts.Count -gt 0) {
+                    [void]$html.Append('<ul>')
+                    foreach ($part in $gDiff.Parts) { [void]$html.Append(('<li>{0}</li>' -f (ConvertTo-Html $part))) }
+                    [void]$html.Append('</ul>')
+                }
+                if ($gDiff.Marks.Count -gt 0) {
+                    [void]$html.Append('<p>Пометки авторов в новом коде:</p><ul>')
+                    foreach ($mark in $gDiff.Marks) { [void]$html.Append(('<li>{0}</li>' -f (ConvertTo-Html $mark))) }
+                    [void]$html.Append('</ul>')
+                }
+            }
+            elseif ($gitProcDiff.Ok) {
+                [void]$html.Append('<p>По сравнению коммитов Git изменений файлов обработки не найдено (возможно, обновлены служебные данные или бинарный файл).</p>')
+            }
+            if ($gitProcDiff.RepoUrl) {
+                $histUrl = '{0}/commits/{1}/processings/{2}' -f $gitProcDiff.RepoUrl, [uri]::EscapeDataString($gitProcDiff.Branch), [uri]::EscapeDataString($proc.ObjName)
+                [void]$html.Append(('<p><a href="{0}">История изменений {1} в Git</a></p>' -f (ConvertTo-Html $histUrl), (ConvertTo-Html $proc.ObjName)))
+            }
+        }
+        elseif ($deployReportProcessingDiff -eq 'off') {
+            $repo = [string](Get-Setting $cfg 'ExtensionsRepo' '')
+            $branch = [string](Get-Setting $cfg 'ExtensionsBranch' 'main')
+            if (-not $branch) { $branch = 'main' }
+            if ($repo) {
+                $histUrl = 'https://github.com/{0}/commits/{1}/processings/{2}' -f $repo, [uri]::EscapeDataString($branch), [uri]::EscapeDataString($proc.ObjName)
+                [void]$html.Append(('<p><a href="{0}">История изменений {1} в Git</a></p>' -f (ConvertTo-Html $histUrl), (ConvertTo-Html $proc.ObjName)))
+            }
         }
     }
 }
@@ -10382,10 +11324,49 @@ if ($outcome -ne 'updated' -or -not (Test-Path -LiteralPath $selfCheckEpf)) { Co
 if ($mirrorNames.Count -gt 0) {
     Start-DeployPipelineStep -Id mirror -Title 'Сохранение состояния расширений'
     # ** Хлебников С.Ю. 20261120 База уже открыта (#24): сбой выгрузки или чтения хеш-сумм исход обновления не меняет.
+    # Копируем применённое состояние из NewDir и пишем уже известный newHash без лишних запусков Конфигуратора и COM.
     try {
-        if ($mode -ne 'asis') { foreach ($mirrorName in $mirrorNames) { $null = Update-Mirror -BaseName $script:ProdBase -Extension $mirrorName } }
+        $entryByName = @{}
+        $knownMirrorHashes = @{}
+        foreach ($entry in @($selected)) {
+            $eName = [string]$entry.Name
+            if (-not $eName) { continue }
+            $entryByName[$eName] = $entry
+            $kh = [string](Get-UiField $entry 'NewHash' '')
+            if (-not $kh -and $mode -notin @('rollback', 'asis')) {
+                if ($mode -eq 'prepared' -and $null -ne (Get-Variable -Name preparedByName -ErrorAction SilentlyContinue) -and $preparedByName.ContainsKey($eName)) {
+                    $kh = [string](Get-JsonValue $preparedByName[$eName] 'tempHash' '')
+                }
+                elseif ($null -ne (Get-Variable -Name tempStates -ErrorAction SilentlyContinue) -and $null -ne $tempStates -and $tempStates.Ok -and $tempStates.Items.ContainsKey($eName)) {
+                    $kh = [string]$tempStates.Items[$eName].Hash
+                }
+            }
+            if ($mode -notin @('rollback', 'asis') -and $kh) { $knownMirrorHashes[$eName] = $kh }
+        }
+        $needComHashNames = New-Object System.Collections.Generic.List[string]
+        foreach ($mirrorName in $mirrorNames) {
+            $prodMirrorDir = Join-Path (Join-Path $mirrorRoot $script:ProdBase) $mirrorName
+            if ($mode -notin @('asis', 'rollback')) {
+                $entry = if ($entryByName.ContainsKey($mirrorName)) { $entryByName[$mirrorName] } else { $null }
+                $srcDir = if ($null -ne $entry) { [string]$entry.NewDir } else { '' }
+                if ($srcDir -and (Test-Path -LiteralPath (Join-Path $srcDir 'Configuration.xml')) -and $srcDir -ine $prodMirrorDir) {
+                    if (Test-Path -LiteralPath $prodMirrorDir) { Remove-Item -LiteralPath $prodMirrorDir -Recurse -Force }
+                    $mirrorParent = Split-Path -Parent $prodMirrorDir
+                    if ($mirrorParent -and -not (Test-Path -LiteralPath $mirrorParent)) { New-Item -ItemType Directory -Path $mirrorParent -Force | Out-Null }
+                    Copy-Item -LiteralPath $srcDir -Destination $prodMirrorDir -Recurse -Force
+                    $staleHash = Join-Path $prodMirrorDir 'hash.txt'
+                    if (Test-Path -LiteralPath $staleHash) { Remove-Item -LiteralPath $staleHash -Force }
+                }
+                else { $null = Update-Mirror -BaseName $script:ProdBase -Extension $mirrorName }
+            }
+            if ($knownMirrorHashes.ContainsKey($mirrorName)) {
+                if (-not (Test-Path -LiteralPath $prodMirrorDir)) { New-Item -ItemType Directory -Path $prodMirrorDir -Force | Out-Null }
+                [System.IO.File]::WriteAllText((Join-Path $prodMirrorDir 'hash.txt'), $knownMirrorHashes[$mirrorName])
+            }
+            else { $needComHashNames.Add($mirrorName) }
+        }
         # Хеш-суммы рабочей после обновления: следующий запуск по ним увидит ручную загрузку («как есть»).
-        Save-MirrorHashes -Names $mirrorNames.ToArray()
+        if ($needComHashNames.Count -gt 0) { Save-MirrorHashes -Names $needComHashNames.ToArray() }
         Complete-DeployPipelineStep -Id mirror
     }
     catch {
@@ -10576,6 +11557,7 @@ $record = [ordered]@{
     processings  = $recordProcessings
     light        = @(foreach ($item in $light) { [ordered]@{ status = $item.Status; name = $item.Name; text = $item.Text } })
     article      = $articleFile
+    gitCommit    = $(if ((Get-Variable -Name currentDeployGitCommit -ErrorAction SilentlyContinue) -and $currentDeployGitCommit) { $currentDeployGitCommit } else { '' })
 }
 # ** Хлебников С.Ю. 20261120 Простой и вход без кода разрешения (#24, #2) - в запись об обновлении.
 if ($null -ne $script:ProdClosedAt -and $null -ne $script:ProdOpenedAt) {

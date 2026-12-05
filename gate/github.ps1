@@ -780,6 +780,62 @@ function Get-GhBlob {
     return , (Get-GhBlobBytes -Gh $Gh -Sha $Sha)
 }
 
+function Get-GhCompare {
+    # Сравнение двух коммитов (base...head) через GitHub API или подставную папку: список изменённых файлов и патчей.
+    param($Gh, [string]$Base, [string]$Head)
+    if (-not $Base -or -not $Head -or $Base -ceq $Head) {
+        return [pscustomobject]@{ Ok = $false; Url = ''; Files = @() }
+    }
+    if ($Gh.FakeDir) {
+        Write-GhFakeLog $Gh ("compare {0}...{1}" -f $Base, $Head)
+        $baseFiles = (Read-GhFakeCommit $Gh $Base).Files
+        $headFiles = (Read-GhFakeCommit $Gh $Head).Files
+        $allPaths = @(@($baseFiles.Keys) + @($headFiles.Keys) | Sort-Object -Unique)
+        $diffFiles = New-Object System.Collections.Generic.List[object]
+        foreach ($p in $allPaths) {
+            $bSha = if ($baseFiles.ContainsKey($p)) { [string]$baseFiles[$p] } else { '' }
+            $hSha = if ($headFiles.ContainsKey($p)) { [string]$headFiles[$p] } else { '' }
+            if ($bSha -ceq $hSha) { continue }
+            $status = if (-not $bSha) { 'added' } elseif (-not $hSha) { 'removed' } else { 'modified' }
+            $patch = ''
+            if ($hSha) {
+                $blobPath = Join-Path (Join-Path $Gh.FakeDir 'blobs') $hSha
+                if (Test-Path -LiteralPath $blobPath) {
+                    $newLines = @([System.IO.File]::ReadAllLines($blobPath, [System.Text.Encoding]::UTF8))
+                    $oldLines = @{}
+                    if ($bSha) {
+                        $oldBlobPath = Join-Path (Join-Path $Gh.FakeDir 'blobs') $bSha
+                        if (Test-Path -LiteralPath $oldBlobPath) {
+                            foreach ($ol in [System.IO.File]::ReadAllLines($oldBlobPath, [System.Text.Encoding]::UTF8)) { $oldLines[$ol] = $true }
+                        }
+                    }
+                    $addedLines = @($newLines | Where-Object { -not $oldLines.ContainsKey($_) } | ForEach-Object { '+' + $_ })
+                    if ($addedLines.Count -gt 0) { $patch = ($addedLines -join "`n") }
+                }
+            }
+            $diffFiles.Add([pscustomobject]@{ filename = [string]$p; status = $status; patch = $patch })
+        }
+        $compareUrl = 'https://github.com/{0}/compare/{1}...{2}' -f $Gh.Repo, $Base, $Head
+        return [pscustomobject]@{ Ok = $true; Url = $compareUrl; Files = $diffFiles.ToArray() }
+    }
+    $answer = Invoke-GhApi -Gh $Gh -Method 'GET' -Path ('/repos/{0}/compare/{1}...{2}' -f $Gh.Repo, $Base, $Head) -AllowStatus @(404)
+    if ($answer.Status -eq 404) {
+        return [pscustomobject]@{ Ok = $false; Url = ''; Files = @() }
+    }
+    $parsed = $answer.Text | ConvertFrom-Json
+    $filesOut = New-Object System.Collections.Generic.List[object]
+    foreach ($f in @($parsed.files)) {
+        if ($null -eq $f -or -not [string]$f.filename) { continue }
+        $filesOut.Add([pscustomobject]@{
+            filename = [string]$f.filename
+            status = [string]$f.status
+            patch = [string]($(if ($f.PSObject.Properties['patch'] -and $null -ne $f.patch) { $f.patch } else { '' }))
+        })
+    }
+    $htmlUrl = if ($parsed.PSObject.Properties['html_url'] -and $parsed.html_url) { [string]$parsed.html_url } else { ('https://github.com/{0}/compare/{1}...{2}' -f $Gh.Repo, $Base, $Head) }
+    return [pscustomobject]@{ Ok = $true; Url = $htmlUrl; Files = $filesOut.ToArray() }
+}
+
 #endregion
 
 #region Портативный git
