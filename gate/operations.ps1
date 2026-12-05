@@ -165,6 +165,35 @@ function ConvertTo-OperationPipeline {
     return $plan
 }
 
+
+# ** Хлебников С.Ю. 20261204 Белый список диагностики модульных тестов, в том числе при повторной отправке.
+function ConvertTo-OperationUnitTests {
+    param($Value, $Secrets)
+    $fields = ConvertTo-OperationFieldMap $Value
+    if ($null -eq $fields -or $fields['code'] -isnot [string] -or $fields['code'] -cnotin @(
+        'catalog_missing','all_disabled','engine_missing','client_no_start','client_exited','timeout',
+        'report_missing','report_invalid','report_empty','report_incomplete','exit_mismatch',
+        'new_failure','baseline_difference','known_failure','passed')) { return }
+    $safe = [ordered]@{code=$fields['code']}
+    foreach ($key in 'reported','expected','passed','failed','skipped','missing','newFailed','knownFailed','gone','changed','disabled','catalogProblems','assertionFailed','runtimeErrors') {
+        if ($null -ne $fields[$key] -and [string]$fields[$key] -cmatch '^[0-9]{1,9}$') { $safe[$key] = [long]$fields[$key] }
+    }
+    if ($null -ne $fields['exitCode'] -and [string]$fields['exitCode'] -cmatch '^-?[0-9]{1,10}$') { $safe.exitCode = [long]$fields['exitCode'] }
+    $ids = @(
+        foreach ($id in @($fields['testIds'])) {
+            if ($id -isnot [string] -or $id.Length -gt 180 -or $id -cnotmatch '^[\p{L}_][\p{L}\p{Nd}_]*\.[\p{L}_][\p{L}\p{Nd}_]*$') { continue }
+            $blocked = $false
+            foreach ($secret in $Secrets) {
+                if ($secret.Value -and $id.Contains([string]$secret.Value)) { $blocked = $true; break }
+            }
+            if (-not $blocked) { $id }
+        }
+    )
+    if ($ids.Count) { $safe.testIds = @($ids | Select-Object -Unique -First 20) }
+    return $safe
+}
+# ** Хлебников С.Ю. 20261204 конец
+
 function Get-OperationPublicFields {
     # Тексты интерфейса передаются как безопасные метки в точке выбора. Свободные
     # ответы, диагностические сообщения, имена пользователей, баз и серверов не копируем.
@@ -177,6 +206,10 @@ function Get-OperationPublicFields {
     foreach ($key in $Fields.Keys) {
         $value = $Fields[$key]
         switch -Regex ($key) {
+            '^unitTests$' {
+                $diagnostic = ConvertTo-OperationUnitTests $value $Secrets
+                if ($null -ne $diagnostic) { $safe.unitTests = $diagnostic }
+            }
             '^pipeline$' {
                 $plan = ConvertTo-OperationPipeline $value $Secrets
                 if ($null -ne $plan) { $safe.pipeline = $plan }
@@ -358,6 +391,10 @@ function Get-OperationSnapshot {
             if ($saved.operationId -eq $Directory.Name -and [long]$saved.lastSeq -ge 0) {
                 $state = @{}
                 foreach ($p in $saved.PSObject.Properties) { $state[$p.Name] = $p.Value }
+                if ($state.ContainsKey('unitTests')) {
+                    $state.unitTests = ConvertTo-OperationUnitTests $state.unitTests $Secrets
+                    if ($null -eq $state.unitTests) { $state.Remove('unitTests') }
+                }
                 if ($state.ContainsKey('pipeline')) {
                     $state.pipeline = ConvertTo-OperationPipeline $state.pipeline $Secrets
                     if ($null -eq $state.pipeline) { throw 'Повреждён план выпуска в снимке.' }
@@ -378,6 +415,8 @@ function Update-OperationSnapshot {
     $State.lastEvent = $Record.event
     $State.lastEventAt = $Record.time
     if ($Record.Contains('pipeline')) { $State.pipeline = $Record.pipeline }
+    # ** Хлебников С.Ю. 20261204 Не терять диагноз при переходе к карте покрытия и ожиданию решения.
+    if ($Record.Contains('unitTests')) { $State.unitTests = $Record.unitTests }
     if ($Record.event -eq 'start') { $State.startedAt = $Record.time }
     if ($Record['status'] -eq 'planned') {
         foreach ($key in 'step','total','done','unitsTotal','title','stepEtaSeconds','etaSeconds','etaUnknown') { $State.Remove($key) }
@@ -510,6 +549,14 @@ function Format-OperationSnapshot {
             "Последний ответ: $($State.lastClosedWait.answer)$selection"
         }
         if ($State.Contains('outcome')) { "Итог: $($State.outcome)" }
+        if ($State['unitTests']) {
+            $ut = $State.unitTests
+            "Модульные тесты: $($ut.code)"
+            foreach ($field in 'expected','reported','passed','failed','assertionFailed','runtimeErrors','skipped','missing','newFailed','knownFailed','gone','changed','disabled','catalogProblems','exitCode') {
+                if ($ut.Contains($field)) { "  ${field}: $($ut[$field])" }
+            }
+            foreach ($id in @($ut['testIds'])) { if ($id) { "  Тест: $id" } }
+        }
         foreach ($artifact in @($State['pendingArtifacts'])) { if ($artifact) { "Ожидается публикация: $artifact" } }
         foreach ($artifact in @($State['artifacts'])) { if ($artifact) { "Артефакт: [$artifact](../../$artifact)" } }
         if ($State['pipeline']) { Format-OperationPipeline $State.pipeline ($State.lastEvent -eq 'finish') }
