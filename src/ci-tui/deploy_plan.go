@@ -146,9 +146,6 @@ func (p deployPlan) waitLabel() string {
 
 func (p deployPlan) entryStatus() string {
 	if !p.DowntimeActive {
-		if p.DowntimeSeconds > 0 {
-			return "Блокировка входа снята"
-		}
 		return ""
 	}
 	if !p.interrupted.IsZero() || p.Phase == "finished" {
@@ -308,11 +305,7 @@ func (m model) viewDeployPlan(width, height int) string {
 		lines = append(lines, strings.Split(row, "\n")...)
 	}
 	if label := p.entryStatus(); label != "" {
-		if p.DowntimeActive {
-			add(styleWarn, "! "+label)
-		} else {
-			add(styleMuted, label)
-		}
+		add(styleWarn, "! "+label)
 	}
 	if label := p.waitLabel(); label != "" {
 		add(styleWarn, label)

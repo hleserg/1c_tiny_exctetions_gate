@@ -252,9 +252,9 @@ func TestDeployTimingSummaryFromOperatorScreen(t *testing.T) {
 	m.deploy.received = time.Now().Add(-10 * time.Second)
 	panel = m.viewPipe(32, 25)
 	checkDeployClocks(t, panel, "31 мин 55 с", "15 мин 5 с")
-	checkDeployText(t, panel, "Блокировка входа снята")
-	checkDeployTextAbsent(t, panel, "закрыт", "Гейт ждёт")
-	checkDeployTextAbsent(t, m.dialog.planNote, "закрыт", "Гейт ждёт")
+	// Гейт измеряет только собственную блокировку. После неё вход может ограничивать кто-то ещё.
+	checkDeployTextAbsent(t, panel, "Блокировка входа снята", "закрыт", "Гейт ждёт")
+	checkDeployTextAbsent(t, m.dialog.planNote, "Блокировка входа снята", "закрыт", "Гейт ждёт")
 }
 
 func TestDeployTimingSummaryFitsNarrowWindow(t *testing.T) {
