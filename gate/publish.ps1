@@ -446,7 +446,7 @@ function New-RunFilesReadme {
     if ($gateVersion) { $lines.Add(('- гейт: {0}' -f $gateVersion)) }
     if ($kit) { $lines.Add(('- комплект: {0}' -f (ConvertTo-InlineCode $kit))) }
     $lines.Add('')
-    $lines.Add('С чего читать: report.txt - разбор прогона, summary.txt - итог по шагам, selfcheck-*.journal.txt - журналы самопроверки, run.log - ход прогона.')
+    $lines.Add('С чего читать: report.txt - разбор прогона, summary.txt - итог по шагам, selfcheck-*.journal.txt - журналы самопроверки, unittests.timings.txt и selfcheck-*.timings.txt - длительности тестов и заданий самопроверки, run.log - ход прогона.')
     if ($List.Skipped.Count -gt 0) {
         $lines.Add('')
         $lines.Add('## Не выложено')

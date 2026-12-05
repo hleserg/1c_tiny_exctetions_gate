@@ -7920,6 +7920,130 @@ $card.use = 'Отключена'
             Check ([string]$failStep.detail -match 'yaxunit\.log') ("в детализации шага нет диагностики yaxunit.log: {0}" -f $failStep.detail)
             Check ($reportText.Contains('Последние строки журнала:') -and $reportText.Contains('Инициализация')) 'в report.txt не попал хвост yaxunit.log'
         }
+    },
+    @{
+        Name = 'gate-timings-unittests-and-selfcheck'
+        Text = 'тайминги каждого теста (unittests.timings.txt) и каждого пункта самопроверки до/после (selfcheck-before.timings.txt, selfcheck-after.timings.txt, @@elapsed и timeline.ps1)'
+        Run = {
+            param($Name)
+            # 1) Write-UtTimings из junit.xml с разными длительностями и статусами.
+            . (Join-Path $ciRoot 'unittests.ps1')
+            $dir = Join-Path $workRoot $Name
+            New-Item -ItemType Directory -Path $dir -Force | Out-Null
+            $junit = Join-Path $dir 'junit.xml'
+            [System.IO.File]::WriteAllText($junit, ('<?xml version="1.0" encoding="UTF-8"?><testsuites><testsuite classname="ОМ_Пример" context="Сервер" name="ОМ_Пример [Сервер]">' +
+                    '<testcase name="Быстрый" classname="ОМ_Пример.Быстрый" context="Сервер" time="0.05"/>' +
+                    '<testcase name="Долгий" classname="ОМ_Пример.Долгий" context="Сервер" time="12.345"><failure message="ошибка"/></testcase>' +
+                    '<testcase name="Пропущен" classname="ОМ_Пример.Пропущен" context="Сервер" time="1.2"><skipped/></testcase>' +
+                    '</testsuite></testsuites>'), $utf8)
+            $parsedUt = Read-UtJUnit $junit
+            $utTimings = Join-Path $dir 'unittests.timings.txt'
+            Write-UtTimings -Results $parsedUt -Path $utTimings
+            $utLines = @([System.IO.File]::ReadAllLines($utTimings, $utf8) | Where-Object { $_ })
+            Check ($utLines.Count -eq 4) ("строк в unittests.timings.txt: {0}, ждали 4" -f $utLines.Count)
+            Check ($utLines[0].TrimStart([char]0xFEFF) -eq "ms`tstatus`tkey") ("неверный заголовок unittests.timings.txt: {0}" -f $utLines[0])
+            Check ($utLines[1] -eq "12345`tFAIL`tОМ_Пример.Долгий [Сервер]") ("первый не самый долгий тест: {0}" -f $utLines[1])
+            Check ($utLines[2] -eq "1200`tSKIP`tОМ_Пример.Пропущен [Сервер]") ("второй не 1200 мс: {0}" -f $utLines[2])
+            Check ($utLines[3] -eq "50`tOK`tОМ_Пример.Быстрый [Сервер]") ("третий не 50 мс: {0}" -f $utLines[3])
+
+            # 2) Полный прогон гейта: самопроверка до и после + модульные тесты.
+            $sb = New-Sandbox $Name -Config $unitConfig
+            $file = Add-InboxFile $sb $cfeName
+            $null = Add-UnitTestSource -Dir (Join-Path $sb 'tests')
+            $beforeTasks = @(
+                @{ key = 'Окружение/База'; title = 'Проверка окружения'; step = 'Окружение' },
+                @{ key = 'Проверка/Документ'; title = 'Проверка документа'; step = 'Проверки документов' }
+            )
+            $afterTasks = @(
+                @{ key = 'Окружение/База'; title = 'Проверка окружения'; step = 'Окружение' },
+                @{ key = 'Форма/Расширение'; title = 'Открытие формы'; step = 'Формы расширений' },
+                @{ key = 'Обмен/Узел'; title = 'Проверка обмена'; step = 'Обмены' }
+            )
+            $fake = @{
+                absent    = @('Тесты')
+                selfcheck = @(@{ tasks = $beforeTasks }, @{ tasks = $afterTasks; fingerprint = 'после' })
+                unittests = @($unitAllOk)
+            }
+            $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f $file) -Fake $fake
+            Check-Common $r; Check-Verdict $r 'GREEN' 0
+            if (-not $r.RunDir) { Check $false 'нет папки прогона'; return }
+
+            $utTxt = Join-Path $r.RunDir 'unittests.txt'
+            $utRunTimings = Join-Path $r.RunDir 'unittests.timings.txt'
+            Check (Test-Path -LiteralPath $utTxt) 'нет unittests.txt'
+            Check (Test-Path -LiteralPath $utRunTimings) 'нет unittests.timings.txt в прогоне'
+            $utTxtLines = @([System.IO.File]::ReadAllLines($utTxt, $utf8) | Where-Object { $_ })
+            Check ($utTxtLines.Count -eq 2 -and $utTxtLines[0] -match '^OK\t') ("формат эталона unittests.txt изменился: {0}" -f $utTxtLines[0])
+            $utRunLines = @([System.IO.File]::ReadAllLines($utRunTimings, $utf8) | Where-Object { $_ })
+            Check ($utRunLines.Count -eq 3 -and $utRunLines[1] -match '^\d+\tOK\t') ("в unittests.timings.txt прогона нет всех тестов: {0}" -f ($utRunLines -join ' | '))
+
+            foreach ($pair in @(@{ Label = 'before'; Expected = 2 }, @{ Label = 'after'; Expected = 3 })) {
+                $scFile = Join-Path $r.RunDir ("selfcheck-{0}.timings.txt" -f $pair.Label)
+                Check (Test-Path -LiteralPath $scFile) ("нет selfcheck-{0}.timings.txt" -f $pair.Label)
+                if (Test-Path -LiteralPath $scFile) {
+                    $scLines = @([System.IO.File]::ReadAllLines($scFile, $utf8) | Where-Object { $_ })
+                    Check ($scLines.Count -eq ($pair.Expected + 1)) ("в selfcheck-{0}.timings.txt строк {1}, ждали {2}" -f $pair.Label, $scLines.Count, ($pair.Expected + 1))
+                    Check ($scLines[0].TrimStart([char]0xFEFF) -eq "ms`tworker`tgroup`tkey`ttitle") ("заголовок selfcheck-{0}.timings.txt не тот: {1}" -f $pair.Label, $scLines[0])
+                    Check ($scLines[1] -match '^-?\d+\tw\d+\t.+\t.+\t.+$') ("формат строки selfcheck-{0}.timings.txt не тот: {1}" -f $pair.Label, $scLines[1])
+                }
+            }
+
+            # 3) Частичный junit.xml: шаг красный, но unittests.timings.txt по выполненным тестам всё равно записан.
+            Reset-FakeState $sb
+            Remove-Item -LiteralPath (Join-Path $sb 'baseline') -Recurse -Force -ErrorAction SilentlyContinue
+            $rPartial = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep' -Fake @{
+                unittests = @(@{ cases = @($unitAllOk.cases[0]) })
+            }
+            Check-Common $rPartial; Check-Verdict $rPartial 'RED' 1
+            if ($rPartial.RunDir) {
+                $partialTimings = Join-Path $rPartial.RunDir 'unittests.timings.txt'
+                Check (Test-Path -LiteralPath $partialTimings) 'при частичном jUnit unittests.timings.txt не записан'
+                if (Test-Path -LiteralPath $partialTimings) {
+                    $pLines = @([System.IO.File]::ReadAllLines($partialTimings, $utf8) | Where-Object { $_ })
+                    Check ($pLines.Count -eq 2 -and $pLines[1] -match '^\d+\tOK\tОМ_Пример\.Сложение') ("содержимое частичного unittests.timings.txt: {0}" -f ($pLines -join ' | '))
+                }
+            }
+
+            # 4) timeline.ps1: поддержка @@elapsed (точные мс), фоллбэка по @@time и топа модульных тестов.
+            $tlRun = Join-Path $sb 'runs\20261205-120000'
+            $tlBeforeTry = Join-Path $tlRun 'selfcheck-before\try1'
+            $tlAfterW2 = Join-Path $tlRun 'selfcheck-after\w2-try1'
+            New-Item -ItemType Directory -Path $tlBeforeTry, $tlAfterW2 -Force | Out-Null
+            [System.IO.File]::WriteAllLines((Join-Path $tlRun 'run.log'), [string[]]@(
+                    '12:00:00 Старт прогона',
+                    '12:01:00 Вердикт: GREEN (60 с)'
+                ), $utf8Bom)
+            [System.IO.File]::WriteAllLines((Join-Path $tlBeforeTry 'p000001.txt'), [string[]]@(
+                    '@@piece=1', '@@time=2026-12-05 12:00:01', '@@n=0', '@@key=До/Быстрый', '@@title=Быстрый до', '@@step=ГруппаДо', '@@journal'
+                ), $utf8Bom)
+            [System.IO.File]::WriteAllLines((Join-Path $tlBeforeTry 'p000002.txt'), [string[]]@(
+                    '@@piece=2', '@@time=2026-12-05 12:00:02', '@@elapsed=250', '@@n=1', '@@key=До/Фоллбэк', '@@title=Фоллбэк до', '@@step=ГруппаДо', '@@journal'
+                ), $utf8Bom)
+            [System.IO.File]::WriteAllLines((Join-Path $tlBeforeTry 'p000003.txt'), [string[]]@(
+                    '@@piece=3', '@@time=2026-12-05 12:00:07', '@@done=1', '@@journal'
+                ), $utf8Bom)
+            [System.IO.File]::WriteAllLines((Join-Path $tlAfterW2 'p000001.txt'), [string[]]@(
+                    '@@piece=1', '@@time=2026-12-05 12:00:10', '@@n=0', '@@key=После/Точный', '@@title=Точный после', '@@step=ГруппаПосле', '@@journal'
+                ), $utf8Bom)
+            [System.IO.File]::WriteAllLines((Join-Path $tlAfterW2 'p000002.txt'), [string[]]@(
+                    '@@piece=2', '@@time=2026-12-05 12:00:11', '@@elapsed=3400', '@@done=1', '@@journal'
+                ), $utf8Bom)
+            Copy-Item -LiteralPath $utTimings -Destination (Join-Path $tlRun 'unittests.timings.txt') -Force
+
+            $tlOut = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $sb 'timeline.ps1') $tlRun -Quiet 2>&1
+            Check ($LASTEXITCODE -eq 0) ("timeline.ps1 упал: {0}" -f (@($tlOut) -join ' | '))
+
+            $beforeTl = @([System.IO.File]::ReadAllLines((Join-Path $tlRun 'selfcheck-before.timings.txt'), $utf8) | Where-Object { $_ })
+            Check ($beforeTl.Count -eq 3) ("строк в selfcheck-before.timings.txt из timeline: {0}" -f $beforeTl.Count)
+            Check ($beforeTl[1] -eq "5000`tw1`tГруппаДо`tДо/Фоллбэк`tФоллбэк до") ("не сработал фоллбэк по @@time: {0}" -f $beforeTl[1])
+            Check ($beforeTl[2] -eq "250`tw1`tГруппаДо`tДо/Быстрый`tБыстрый до") ("не применился @@elapsed=250: {0}" -f $beforeTl[2])
+
+            $afterTl = @([System.IO.File]::ReadAllLines((Join-Path $tlRun 'selfcheck-after.timings.txt'), $utf8) | Where-Object { $_ })
+            Check ($afterTl.Count -eq 2 -and $afterTl[1] -eq "3400`tw2`tГруппаПосле`tПосле/Точный`tТочный после") ("не применился @@elapsed=3400 для w2: {0}" -f ($afterTl -join ' | '))
+
+            $timelineText = [System.IO.File]::ReadAllText((Join-Path $tlRun 'timeline.txt'), $utf8)
+            Check ($timelineText.Contains('Модульные тесты: самые долгие (unittests.timings.txt):') -and $timelineText.Contains('[FAIL] ОМ_Пример.Долгий [Сервер]') -and $timelineText.Contains('(12345 мс)')) 'в timeline.txt не попал топ модульных тестов'
+        }
     }
 )
 

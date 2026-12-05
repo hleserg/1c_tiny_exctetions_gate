@@ -352,8 +352,10 @@ foreach ($labelDir in @(Get-ChildItem -LiteralPath $RunDir -Directory -Filter 's
     $label = $labelDir.Name.Substring(10)
     $groups = [ordered]@{}
     $stepMs = @{}
+    $labelTimings = New-Object System.Collections.Generic.List[object]
     $sessionDirs = @(Get-ChildItem -LiteralPath $labelDir.FullName -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(try|w\d+-try)\d+$' } | Sort-Object Name)
     foreach ($sessionDir in $sessionDirs) {
+        $worker = if ($sessionDir.Name -match '^w(\d+)-') { 'w' + $Matches[1] } else { 'w1' }
         $pieces = @(Get-ChildItem -LiteralPath $sessionDir.FullName -Filter 'p*.txt' -File | Where-Object { $_.Name -match '^p\d{6}\.txt$' } | Sort-Object Name)
         $parsed = @($pieces | ForEach-Object { Read-PieceHeader $_.FullName })
         $resultFile = Join-Path $sessionDir.FullName 'result.txt'
@@ -372,13 +374,27 @@ foreach ($labelDir in @(Get-ChildItem -LiteralPath $RunDir -Directory -Filter 's
                 }
             }
             $header = $parsed[$p].Header
-            if (-not $header.ContainsKey('n') -or -not $header.ContainsKey('time')) { continue }
-            $begin = [datetime]::ParseExact($header['time'], 'yyyy-MM-dd HH:mm:ss', $Invariant)
-            $finish = $null
-            for ($q = $p + 1; $q -lt $parsed.Count; $q++) {
-                if ($parsed[$q].Header.ContainsKey('time')) { $finish = [datetime]::ParseExact($parsed[$q].Header['time'], 'yyyy-MM-dd HH:mm:ss', $Invariant); break }
+            if (-not $header.ContainsKey('n') -or -not $header.ContainsKey('key')) { continue }
+            $elapsedMs = -1
+            $parsedMs = 0
+            $hasElapsed = ($p + 1 -lt $parsed.Count) -and $parsed[$p + 1].Header.ContainsKey('elapsed') -and [int]::TryParse([string]$parsed[$p + 1].Header['elapsed'], [ref]$parsedMs) -and ($parsedMs -ge 0)
+            if ($hasElapsed) { $elapsedMs = $parsedMs }
+            $seconds = $null
+            if ($hasElapsed) {
+                $seconds = $elapsedMs / 1000.0
             }
-            if ($null -eq $finish) { $finish = $sessionEnd }
+            elseif ($header.ContainsKey('time')) {
+                $begin = [datetime]::ParseExact($header['time'], 'yyyy-MM-dd HH:mm:ss', $Invariant)
+                $finish = $null
+                for ($q = $p + 1; $q -lt $parsed.Count; $q++) {
+                    if ($parsed[$q].Header.ContainsKey('time')) { $finish = [datetime]::ParseExact($parsed[$q].Header['time'], 'yyyy-MM-dd HH:mm:ss', $Invariant); break }
+                }
+                if ($null -eq $finish) { $finish = $sessionEnd }
+                if ($null -ne $finish) {
+                    $seconds = [Math]::Max(0.0, ($finish - $begin).TotalSeconds)
+                    $elapsedMs = [int][Math]::Round($seconds * 1000)
+                }
+            }
             $key = [string]$header['key']
             $group = [string]$header['step']
             if (-not $group) { $group = $key.Split('/')[0] }
@@ -386,11 +402,20 @@ foreach ($labelDir in @(Get-ChildItem -LiteralPath $RunDir -Directory -Filter 's
             $entry = $groups[$group]
             $entry.Tasks++
             $entry.Kinds[(Get-TaskKind $key)] = $true
-            if ($null -eq $finish) { $entry.Unfinished++; continue }
-            $seconds = ($finish - $begin).TotalSeconds
+            $title = ([string]$header['title']) -replace '[\r\n\t]+', ' '
+            $labelTimings.Add([pscustomobject]@{ Ms = $elapsedMs; Worker = $worker; Group = ($group -replace '[\r\n\t]+', ' '); Key = ($key -replace '[\r\n\t]+', ' '); Title = $title })
+            if ($null -eq $seconds) { $entry.Unfinished++; continue }
             $entry.Seconds += $seconds
             $entry.Slowest.Add([pscustomobject]@{ Key = $key; Seconds = $seconds })
         }
+    }
+    if ($labelTimings.Count -gt 0) {
+        $timingLines = New-Object System.Collections.Generic.List[string]
+        $timingLines.Add("ms`tworker`tgroup`tkey`ttitle")
+        foreach ($row in @($labelTimings | Sort-Object -Property @{ Expression = { $_.Ms }; Descending = $true }, @{ Expression = { $_.Key }; Ascending = $true })) {
+            $timingLines.Add(("{0}`t{1}`t{2}`t{3}`t{4}" -f $row.Ms, $row.Worker, $row.Group, $row.Key, $row.Title))
+        }
+        [System.IO.File]::WriteAllLines((Join-Path $RunDir ("selfcheck-{0}.timings.txt" -f $label)), $timingLines.ToArray(), $Utf8Bom)
     }
     if ($groups.Count -eq 0) { continue }
     $sum = 0.0
@@ -466,6 +491,28 @@ if ($stepsTimeline.Count -gt 0) {
 if ($groupLines.Count -gt 0) {
     $lines.Add('')
     foreach ($line in $groupLines) { $lines.Add($line) }
+}
+$utTimingsPath = Join-Path $RunDir 'unittests.timings.txt'
+if (Test-Path -LiteralPath $utTimingsPath) {
+    $utRows = New-Object System.Collections.Generic.List[object]
+    foreach ($line in [System.IO.File]::ReadAllLines($utTimingsPath, [System.Text.Encoding]::UTF8)) {
+        if (-not $line) { continue }
+        $cleanLine = $line.TrimStart([char]0xFEFF)
+        if ($cleanLine -eq "ms`tstatus`tkey") { continue }
+        $parts = $cleanLine.Split("`t")
+        if ($parts.Count -lt 3) { continue }
+        $utMs = 0
+        if ([int]::TryParse($parts[0], [ref]$utMs)) {
+            $utRows.Add([pscustomobject]@{ Ms = $utMs; Status = $parts[1]; Key = ($parts[2..($parts.Count - 1)] -join "`t") })
+        }
+    }
+    if ($utRows.Count -gt 0) {
+        $lines.Add('')
+        $lines.Add('Модульные тесты: самые долгие (unittests.timings.txt):')
+        foreach ($utRow in @($utRows | Sort-Object -Property @{ Expression = { $_.Ms }; Descending = $true }, @{ Expression = { $_.Key }; Ascending = $true } | Select-Object -First 10)) {
+            $lines.Add(('  {0,8} ({1} мс)  [{2}] {3}' -f (Format-Seconds ($utRow.Ms / 1000.0)), $utRow.Ms, $utRow.Status, $utRow.Key))
+        }
+    }
 }
 if ($notes.Count -gt 0) {
     $lines.Add('')

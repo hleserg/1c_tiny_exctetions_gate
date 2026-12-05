@@ -4653,6 +4653,7 @@ function Invoke-UtStep {
     }
     # Для карты покрытия: что выполнилось и с каким итогом (одиночный тест кнопкой карту не строит).
     if (-not $Filter) { $script:UtRunResults = @($results) }
+    if ($results.Count -gt 0) { Write-UtTimings -Results $results -Path (Join-Path $RunDir 'unittests.timings.txt') }
     $expectedTests = @($known | Where-Object { $_.Registered -and -not $_.Disabled } | ForEach-Object { $_.Key })
     if ($Filter) { $expectedTests = @($Filter) }
     $reported = @{}
@@ -7533,18 +7534,36 @@ function Invoke-SelfCheck {
     $snapshots = [ordered]@{}
     $metrics = @{}
     $exchange = [ordered]@{}
+    $timings = New-Object System.Collections.Generic.List[object]
+    $timingsInvariant = [System.Globalization.CultureInfo]::InvariantCulture
     $number = 0
     foreach ($session in $sessions) {
         $number++
         if ($sessions.Count -gt 1 -and $session.Lane -gt 0) { $journal.Add(("##### исполнитель {0}, сеанс {1} #####" -f $session.Lane, $number)) }
         elseif ($sessions.Count -gt 1) { $journal.Add(("##### сеанс {0} #####" -f $number)) }
         $key = '(начало)'
+        $worker = if ($session.Lane -gt 0) { 'w' + $session.Lane } else { 'w1' }
+        $prevTask = $null
         foreach ($file in @(Get-SelfCheckPieceFiles $session.Dir)) {
             $piece = $null
             try { $piece = Read-SelfCheckPiece $file.FullName }
             catch {
+                $prevTask = $null
                 $problems.Add(("сеанс {0}: часть журнала {1} не прочитана: {2}. Проверь доступ к файлу." -f $number, $file.FullName, (Get-MaskedLine $_.Exception.Message)))
                 continue
+            }
+            if ($null -ne $prevTask) {
+                $ms = -1
+                $parsedMs = 0
+                $nextTime = [datetime]::MinValue
+                if ($piece.Header.ContainsKey('elapsed') -and [int]::TryParse([string]$piece.Header['elapsed'], [ref]$parsedMs) -and $parsedMs -ge 0) {
+                    $ms = $parsedMs
+                }
+                elseif ($null -ne $prevTask.Time -and $piece.Header.ContainsKey('time') -and [datetime]::TryParseExact([string]$piece.Header['time'], 'yyyy-MM-dd HH:mm:ss', $timingsInvariant, [System.Globalization.DateTimeStyles]::None, [ref]$nextTime)) {
+                    $ms = [int][Math]::Max(0, [Math]::Round(($nextTime - $prevTask.Time).TotalMilliseconds))
+                }
+                $timings.Add([pscustomobject]@{ Ms = $ms; Worker = $prevTask.Worker; Group = $prevTask.Group; Key = $prevTask.Key; Title = $prevTask.Title })
+                $prevTask = $null
             }
             foreach ($line in $piece.Body) { $journal.Add($line) }
             foreach ($record in @(ConvertTo-SelfCheckRecords -Key $key -Lines $piece.Body)) { $records.Add($record) }
@@ -7569,8 +7588,31 @@ function Invoke-SelfCheck {
                 }
                 $snapshots[$snapKey] = Format-SelfCheckSnapshot $piece.Snapshots[$snapKey]
             }
+            if ($piece.Header.ContainsKey('n') -and $piece.Header.ContainsKey('key')) {
+                $taskTime = $null
+                $parsedTime = [datetime]::MinValue
+                if ($piece.Header.ContainsKey('time') -and [datetime]::TryParseExact([string]$piece.Header['time'], 'yyyy-MM-dd HH:mm:ss', $timingsInvariant, [System.Globalization.DateTimeStyles]::None, [ref]$parsedTime)) {
+                    $taskTime = $parsedTime
+                }
+                $taskKey = ([string]$piece.Header['key']) -replace '[\r\n\t]+', ' '
+                $taskGroup = ''
+                if ($piece.Header.ContainsKey('step')) { $taskGroup = ([string]$piece.Header['step']) -replace '[\r\n\t]+', ' ' }
+                if (-not $taskGroup) { $taskGroup = $taskKey.Split('/')[0] }
+                $taskTitle = ''
+                if ($piece.Header.ContainsKey('title')) { $taskTitle = ([string]$piece.Header['title']) -replace '[\r\n\t]+', ' ' }
+                $prevTask = @{ Worker = $worker; Group = $taskGroup; Key = $taskKey; Title = $taskTitle; Time = $taskTime }
+            }
             if ($piece.Header.ContainsKey('key')) { $key = [string]$piece.Header['key'] }
             else { $key = '(конец)' }
+        }
+        if ($null -ne $prevTask) {
+            $ms = -1
+            $resultFile = Join-Path $session.Dir 'result.txt'
+            if ($null -ne $prevTask.Time -and (Test-Path -LiteralPath $resultFile)) {
+                $endStamp = (Get-Item -LiteralPath $resultFile).LastWriteTime
+                $ms = [int][Math]::Max(0, [Math]::Round(($endStamp - $prevTask.Time).TotalMilliseconds))
+            }
+            $timings.Add([pscustomobject]@{ Ms = $ms; Worker = $prevTask.Worker; Group = $prevTask.Group; Key = $prevTask.Key; Title = $prevTask.Title })
         }
         if ($session.State -ne 'result' -and $session.LastN -ge 0) {
             # Задание, на котором сеанс оборвался, считается ошибкой этого задания.
@@ -7595,6 +7637,14 @@ function Invoke-SelfCheck {
     if ($exchange.Count -gt 0) { Write-ExchangeResults -Results $exchange -Path (Join-Path $RunDir ("selfcheck-{0}.exchange.txt" -f $Label)) }
     if ($metrics.Count -gt 0) {
         [System.IO.File]::WriteAllLines((Join-Path $RunDir ("selfcheck-{0}.metrics.txt" -f $Label)), [string[]]@($metrics.Keys | Sort-Object | ForEach-Object { '{0}{1}{2}' -f $metrics[$_], "`t", $_ }), $Utf8Bom)
+    }
+    if ($timings.Count -gt 0) {
+        $timingLines = New-Object System.Collections.Generic.List[string]
+        $timingLines.Add("ms`tworker`tgroup`tkey`ttitle")
+        foreach ($row in @($timings | Sort-Object -Property @{ Expression = { $_.Ms }; Descending = $true }, @{ Expression = { $_.Key }; Ascending = $true })) {
+            $timingLines.Add(("{0}`t{1}`t{2}`t{3}`t{4}" -f $row.Ms, $row.Worker, $row.Group, $row.Key, $row.Title))
+        }
+        [System.IO.File]::WriteAllLines((Join-Path $RunDir ("selfcheck-{0}.timings.txt" -f $Label)), $timingLines.ToArray(), $Utf8Bom)
     }
 
     # Отпечаток состояния базы на начало первого сеанса. Ненадёжный отпечаток не используется вовсе.
