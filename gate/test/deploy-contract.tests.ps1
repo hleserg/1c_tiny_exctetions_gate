@@ -1819,7 +1819,7 @@ function New-ActionsKit {
             }
             $secDir = Join-Path $sb 'secrets'
             New-Item -ItemType Directory -Path $secDir -Force | Out-Null
-            [System.IO.File]::WriteAllText((Join-Path $secDir 'admin.txt'), 'secret', $utf8)
+            [System.IO.File]::WriteAllText((Join-Path $secDir 'admin.txt'), (ConvertFrom-SecureString (ConvertTo-SecureString 'secret' -AsPlainText -Force)), $utf8)
             New-ActionsTemplate $sb
             $src = Join-Path $sb 'tools\src'
             foreach ($toolName in @('ВыполнитьПослеОбновления', 'Канарейка')) {
@@ -1860,7 +1860,7 @@ function New-ActionsKit {
             }
             $secDir = Join-Path $sb 'secrets'
             New-Item -ItemType Directory -Path $secDir -Force | Out-Null
-            [System.IO.File]::WriteAllText((Join-Path $secDir 'admin.txt'), 'secret', $utf8)
+            [System.IO.File]::WriteAllText((Join-Path $secDir 'admin.txt'), (ConvertFrom-SecureString (ConvertTo-SecureString 'secret' -AsPlainText -Force)), $utf8)
             New-ActionsTemplate $sb
             $src = Join-Path $sb 'tools\src'
             foreach ($toolName in @('ВыполнитьПослеОбновления', 'Канарейка')) {
