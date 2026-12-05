@@ -434,3 +434,134 @@ function Copy-VerifiedActionEpf {
         throw ("Контрольная сумма {0} отличается от проверенной в тестовой базе. Сверь файл {1} с комплектом этого прогона и повтори проверку действий в тестовой базе." -f $Destination, $source)
     }
 }
+
+function ConvertTo-ActionJsonString {
+    param([string]$Text)
+    if ($null -eq $Text) { return 'null' }
+    $escaped = $Text.Replace('\', '\\').Replace('"', '\"').Replace("`r", '\r').Replace("`n", '\n').Replace("`t", '\t')
+    if ($escaped -match '[\x00-\x1f]') {
+        $escaped = [regex]::Replace($escaped, '[\x00-\x1f]', { param($found) '\u{0:x4}' -f [int][char]$found.Value })
+    }
+    return '"' + $escaped + '"'
+}
+
+function Format-ActionDependenciesJson {
+    param([Parameter(Mandatory)][System.Collections.IDictionary]$Dependencies)
+    if ($Dependencies.Count -eq 0) { return "{}`n" }
+    $entries = New-Object System.Collections.Generic.List[string]
+    foreach ($key in $Dependencies.Keys) {
+        $keyJson = ConvertTo-ActionJsonString ([string]$key)
+        $deps = @($Dependencies[$key] | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ })
+        if ($deps.Count -eq 0) {
+            $entries.Add(('  {0}: []' -f $keyJson))
+        }
+        else {
+            $items = @($deps | ForEach-Object { '    ' + (ConvertTo-ActionJsonString $_) }) -join ",`n"
+            $entries.Add(("  {0}: [`n{1}`n  ]" -f $keyJson, $items))
+        }
+    }
+    return ("{`n" + ($entries -join ",`n") + "`n}`n")
+}
+
+function ConvertTo-ArchivedActionDependencies {
+    param(
+        [Parameter(Mandatory)][string]$JsonText,
+        [AllowEmptyCollection()][string[]]$ActiveIds = @(),
+        [Parameter(Mandatory)][hashtable]$ArchivedSet
+    )
+    $raw = $JsonText | ConvertFrom-Json
+    Assert-GateActionDependencies $raw $ActiveIds
+    $remainingIds = @($ActiveIds | Where-Object { -not $ArchivedSet.ContainsKey($_) })
+    $next = [ordered]@{}
+    $validationObj = [pscustomobject]@{}
+    foreach ($id in $remainingIds) {
+        $filtered = New-Object System.Collections.Generic.List[string]
+        foreach ($dep in @($raw.$id)) {
+            $depText = [string]$dep
+            if ($depText -cmatch '^after/(.+)$' -and $ArchivedSet.ContainsKey($Matches[1])) { continue }
+            $filtered.Add($depText)
+        }
+        $arr = [string[]]$filtered.ToArray()
+        $next[$id] = $arr
+        Add-Member -InputObject $validationObj -MemberType NoteProperty -Name $id -Value $arr
+    }
+    Assert-GateActionDependencies $validationObj $remainingIds
+    return [pscustomobject]@{
+        Dependencies = $next
+        RemainingIds = $remainingIds
+        Json         = (Format-ActionDependenciesJson $next)
+    }
+}
+
+function Invoke-ArchiveCompletedActions {
+    param(
+        [Parameter(Mandatory)]$Setup,
+        [hashtable]$CompletedIds,
+        [string]$ProdBase = '',
+        [string]$DeployRunId = '',
+        [int]$MaxAttempts = 4
+    )
+    if ($null -eq $CompletedIds -or $CompletedIds.Count -eq 0) {
+        return [pscustomobject]@{ Archived = @(); Commit = ''; Remaining = @(); Skipped = $true }
+    }
+    for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+        $head = Get-GhHead -Gh $Setup.Gh -Branch $Setup.Branch
+        if (-not $head.Sha) {
+            return [pscustomobject]@{ Archived = @(); Commit = ''; Remaining = @(); Skipped = $true }
+        }
+        $headFiles = Get-GhFiles -Gh $Setup.Gh -Commit $head.Sha
+        $actionPaths = @(@($headFiles.Keys) | ForEach-Object { [string]$_ } | Where-Object { $_ -cmatch '^actions/[^/]+\.bsl$' } | Sort-Object)
+        if ($actionPaths.Count -eq 0) {
+            return [pscustomobject]@{ Archived = @(); Commit = ''; Remaining = @(); Skipped = $true }
+        }
+        $activeIds = @($actionPaths | ForEach-Object { [System.IO.Path]::GetFileNameWithoutExtension($_) })
+        $toArchive = @($activeIds | Where-Object { $CompletedIds.ContainsKey($_) })
+        if ($toArchive.Count -eq 0) {
+            return [pscustomobject]@{ Archived = @(); Commit = ''; Remaining = $activeIds; Skipped = $true }
+        }
+        $archivedSet = @{}
+        $changes = New-Object System.Collections.Generic.List[object]
+        foreach ($id in $toArchive) {
+            $archivedSet[$id] = $true
+            $srcPath = 'actions/' + $id + '.bsl'
+            $dstPath = 'actions/archive/' + $id + '.bsl'
+            $bytes = Get-GhBlob -Gh $Setup.Gh -Sha ([string]$headFiles[$srcPath])
+            $changes.Add([pscustomobject]@{ Path = $dstPath; Bytes = $bytes })
+            $changes.Add([pscustomobject]@{ Path = $srcPath; Bytes = $null })
+        }
+        if ($headFiles.ContainsKey('actions/dependencies.json')) {
+            $depsBytes = Get-GhBlob -Gh $Setup.Gh -Sha ([string]$headFiles['actions/dependencies.json'])
+            $depsText = [Text.Encoding]::UTF8.GetString($depsBytes).TrimStart([char]0xFEFF)
+            $updated = ConvertTo-ArchivedActionDependencies -JsonText $depsText -ActiveIds $activeIds -ArchivedSet $archivedSet
+            $remaining = $updated.RemainingIds
+            $newDepsBytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($updated.Json)
+            $changes.Add([pscustomobject]@{ Path = 'actions/dependencies.json'; Bytes = $newDepsBytes })
+        }
+        else {
+            $remaining = @($activeIds | Where-Object { -not $archivedSet.ContainsKey($_) })
+        }
+        $preview = ($toArchive | Select-Object -First 3) -join ', '
+        if ($toArchive.Count -gt 3) { $preview += ', ...' }
+        $msgLines = New-Object System.Collections.Generic.List[string]
+        $baseLabel = if ($ProdBase) { $ProdBase } else { 'рабочей базе' }
+        $msgLines.Add(("Архивировать выполненные в {0} действия ({1}): {2}" -f $baseLabel, $toArchive.Count, $preview))
+        $msgLines.Add('')
+        foreach ($id in $toArchive) { $msgLines.Add('- ' + $id) }
+        if ($DeployRunId) {
+            $msgLines.Add('')
+            $msgLines.Add('Выпуск: ' + $DeployRunId)
+        }
+        $newSha = New-GhCommit -Gh $Setup.Gh -Parent $head.Sha -Changes $changes.ToArray() -Message ($msgLines -join "`n")
+        try {
+            Set-GhBranch -Gh $Setup.Gh -Branch $Setup.Branch -Sha $newSha
+            return [pscustomobject]@{ Archived = $toArchive; Commit = $newSha; Remaining = $remaining; Skipped = $false }
+        }
+        catch {
+            if ($attempt -lt $MaxAttempts -and $_.Exception.Message -match '(?i)422|fast forward|not a fast forward|не перематывается вперёд') {
+                Start-Sleep -Milliseconds (300 * $attempt)
+                continue
+            }
+            throw
+        }
+    }
+}

@@ -7138,6 +7138,48 @@ function Read-ProdActionProgress {
     return Invoke-UiBackground -Script $readDone -Arguments $arguments -Title 'Сверить журнал с регистром выполненных действий' -TimeoutSec $comTimeoutSec
 }
 
+function Read-ProdCompletedActions {
+    param([Parameter(Mandatory)][string]$Register)
+    if ($Register -cnotmatch '^[\p{L}_][\p{L}\p{Nd}_]*$') { throw 'Неверное имя регистра выполненных действий.' }
+    $readAll = {
+        param($Line, $RegisterName, $Library, $FakeScript, $FakeFile)
+        if ($RegisterName -cnotmatch '^[\p{L}_][\p{L}\p{Nd}_]*$') { throw 'Неверное имя регистра выполненных действий.' }
+        if ($FakeScript) {
+            . $FakeScript
+            $connector = New-FakeComConnector $FakeFile
+            $member = { param($Object, $Name, [object[]]$Arguments = $null) if ($null -ne $Arguments) { return , ($Object.$Name.Invoke($Arguments)) }; return , ($Object.$Name) }
+        } else {
+            . $Library
+            $connector = New-Object -ComObject V83.COMConnector
+            $member = ${function:Get-WorkerMember}
+        }
+        $connection = $null
+        try {
+            $connection = $connector.Connect($Line)
+            $metadata = & $member $connection 'Metadata'
+            $registers = & $member $metadata 'InformationRegisters'
+            if ($null -eq (& $member $registers 'Find' @($RegisterName))) { return @{} }
+            $done = @{}
+            $text = "ВЫБРАТЬ РАЗЛИЧНЫЕ Выполненные.Действие КАК Действие ИЗ РегистрСведений.$RegisterName КАК Выполненные"
+            $query = & $member $connection 'NewObject' @('Query', $text)
+            $result = & $member $query 'Execute' @()
+            $rows = & $member $result 'Select' @()
+            while (& $member $rows 'Next' @()) {
+                $actionId = [string](& $member $rows 'Действие')
+                if ($actionId) { $done[$actionId] = $true }
+            }
+            return $done
+        } finally {
+            foreach ($obj in @($connection, $connector)) {
+                if ($null -ne $obj -and [Runtime.InteropServices.Marshal]::IsComObject($obj)) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($obj) }
+            }
+        }
+    }
+    $arguments = @((Get-ComConnectionLine $script:ProdBase $script:ProdUser $script:ProdPassword), $Register,
+        (Join-Path $Root 'delivery-designer.ps1'), $script:FakeComScript, [string]$env:CI_FAKE_COM)
+    return Invoke-UiBackground -Script $readAll -Arguments $arguments -Title 'Прочитать выполненные действия рабочей базы' -TimeoutSec $comTimeoutSec
+}
+
 function Assert-ResumeProgress {
     $progress = Read-ProdActionProgress $prodActions
     if (-not $progress.Ok -or $progress.Result -isnot [hashtable]) { throw ("Продолжение: не прочитан регистр выполненных действий. {0}" -f (Get-MaskedLine $progress.Error)) }
@@ -9872,6 +9914,7 @@ if ($mode -eq 'rollback' -and $outcome -eq 'updated' -and $null -ne $prepared -a
 
 Clear-ProdLocks
 
+$archivedProdActions = $null
 if ($outcome -eq 'updated') {
     # ** Хлебников С.Ю. 20261120 «Обновить все» больше не принимает прогон в эталон молча (после снятия блокировок:
     # вопрос может ждать ответа долго, а пользователи и регламентные задания ждать не должны). Выпуск несмотря на гейт -
@@ -9905,6 +9948,36 @@ if ($outcome -eq 'updated') {
         catch { Write-RunLog ('report.txt прогона не пересобран: ' + $_.Exception.Message) }
     }
     # ** Хлебников С.Ю. 20261120 конец
+    if (-not $Prepare -and $mode -notin @('rollback', 'asis') -and $null -ne $prodActions -and [string]$prodActions.done -and
+        [bool](Get-Setting $cfg 'AutoArchiveProdActions' $true) -and
+        [bool](Get-Setting $cfg 'ExtensionsRepo' '') -and [bool](Get-Setting $cfg 'GitHubTokenPassFile' '')) {
+        try {
+            if (-not (Get-Command New-GhContext -CommandType Function -ErrorAction SilentlyContinue)) {
+                . (Join-Path $Root 'github.ps1')
+            }
+            $doneProgress = Read-ProdCompletedActions -Register ([string]$prodActions.done)
+            if (-not $doneProgress.Ok -or $doneProgress.Result -isnot [hashtable]) {
+                throw ("не прочитан регистр выполненных действий рабочей базы: {0}" -f (Get-MaskedLine $doneProgress.Error))
+            }
+            $gitSetup = Get-GitSetup
+            $archiveResult = Invoke-ArchiveCompletedActions -Setup $gitSetup -CompletedIds $doneProgress.Result -ProdBase $script:ProdBase -DeployRunId $runId
+            if (-not $archiveResult.Skipped -and $archiveResult.Archived.Count -gt 0) {
+                $archivedProdActions = $archiveResult
+                $shortSha = if ($archiveResult.Commit.Length -ge 7) { $archiveResult.Commit.Substring(0, 7) } else { $archiveResult.Commit }
+                $detail = if ($archiveResult.Archived.Count -le 3) {
+                    "{0} (коммит {1})" -f ($archiveResult.Archived -join ', '), $shortSha
+                } else {
+                    "{0} шт. (коммит {1})" -f $archiveResult.Archived.Count, $shortSha
+                }
+                Add-Light 'OK' 'Архив действий' ("перенесено в actions/archive ({0}): {1}" -f $archiveResult.Archived.Count, $detail)
+                if ($archiveResult.Archived.Count -gt 3) {
+                    Write-UiFold -Title ("Перенесены в actions/archive ({0})" -f $archiveResult.Archived.Count) -Summary ("коммит " + $shortSha) -Lines @($archiveResult.Archived) -Style 'ok' -ConsoleLimit 0
+                }
+            }
+        } catch {
+            Add-Light 'WARN' 'Архив действий' ("не удалось перенести выполненные действия в архив: {0}" -f (Get-MaskedLine $_.Exception.Message))
+        }
+    }
 }
 
 $summary = New-Object System.Collections.Generic.List[string]
@@ -10004,6 +10077,7 @@ if ($null -ne $script:ProdClosedAt -and $null -ne $script:ProdOpenedAt) {
     $record['downtimeSec'] = [int][Math]::Max(0, ([datetime]$script:ProdOpenedAt - [datetime]$script:ProdClosedAt).TotalSeconds)
 }
 if ($null -ne $prodActions) { $record['actions'] = [ordered]@{ ids = @($prodActions.ids); sha256 = $prodActions.sha256; gateRun = $lastRun.Name; result = 'actions\result.txt' } }
+if ($null -ne $archivedProdActions) { $record['archivedActions'] = [ordered]@{ ids = @($archivedProdActions.Archived); commit = $archivedProdActions.Commit } }
 if ($null -ne $actionPlan) {
     $record['plannedActionIds'] = @($actionPlan.Ids)
     $record['deferredActions'] = $actionPlan.Deferred
