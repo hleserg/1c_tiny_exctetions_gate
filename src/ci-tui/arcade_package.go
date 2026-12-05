@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 )
@@ -147,7 +148,27 @@ func arcadeGET(ctx context.Context, client *http.Client, addr, token, accept str
 	return resp.Body, nil
 }
 
-func (p arcadePin) ensure(ctx context.Context, cacheRoot, api string, auth func(context.Context) (string, error)) (string, error) {
+const (
+	arcadeCheckCache int32 = iota
+	arcadeGetAccess
+	arcadeCheckRelease
+	arcadeDownload
+	arcadeSave
+)
+
+// Команда загрузки обновляет только состояние своего посещения комнаты.
+type arcadePreparation struct {
+	started  time.Time
+	stage    atomic.Int32
+	received atomic.Int64
+}
+
+func (p *arcadePreparation) Write(data []byte) (int, error) {
+	p.received.Add(int64(len(data)))
+	return len(data), nil
+}
+
+func (p arcadePin) ensure(ctx context.Context, cacheRoot, api string, auth func(context.Context) (string, error), progress *arcadePreparation) (string, error) {
 	if !p.valid() {
 		return "", errors.New("неверное описание игрового пакета")
 	}
@@ -160,10 +181,12 @@ func (p arcadePin) ensure(ctx context.Context, cacheRoot, api string, auth func(
 	if p.matches(path) {
 		return path, nil
 	}
+	progress.stage.Store(arcadeGetAccess)
 	token, err := auth(ctx)
 	if err != nil {
 		return "", err
 	}
+	progress.stage.Store(arcadeCheckRelease)
 	client := arcadeHTTP(api)
 	base := api + "/repos/" + p.Repo + "/releases/"
 	meta, err := arcadeGET(ctx, client, base+"tags/"+p.Tag, token, "application/vnd.github+json")
@@ -192,6 +215,7 @@ func (p arcadePin) ensure(ctx context.Context, cacheRoot, api string, auth func(
 	if id == 0 {
 		return "", errors.New("в релизе нет ожидаемого игрового файла")
 	}
+	progress.stage.Store(arcadeDownload)
 	body, err := arcadeGET(ctx, client, fmt.Sprintf("%sassets/%d", base, id), token, "application/octet-stream")
 	if err != nil {
 		return "", err
@@ -206,7 +230,8 @@ func (p arcadePin) ensure(ctx context.Context, cacheRoot, api string, auth func(
 	}
 	defer os.Remove(tmp.Name())
 	hash := sha256.New()
-	n, copyErr := io.Copy(io.MultiWriter(tmp, hash), io.LimitReader(body, p.Size+1))
+	n, copyErr := io.Copy(io.MultiWriter(tmp, hash, progress), io.LimitReader(body, p.Size+1))
+	progress.stage.Store(arcadeSave)
 	closeErr := tmp.Close()
 	if copyErr != nil || closeErr != nil || n != p.Size || hex.EncodeToString(hash.Sum(nil)) != p.SHA256 {
 		return "", errors.New("файл игры не прошёл проверку размера и SHA-256")

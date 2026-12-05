@@ -89,7 +89,7 @@ func TestSiteArcadeCacheRejectsTamperAndKeepsTokenOnAPI(t *testing.T) {
 	defer api.Close()
 	auth := func(context.Context) (string, error) { return "test-token", nil }
 	ctx := context.Background()
-	path, err := p.ensure(ctx, dir, api.URL, auth)
+	path, err := p.ensure(ctx, dir, api.URL, auth, new(arcadePreparation))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,18 +100,18 @@ func TestSiteArcadeCacheRejectsTamperAndKeepsTokenOnAPI(t *testing.T) {
 		t.Fatal("исправный кэш потребовал токен")
 		return "", nil
 	}
-	if hit, err := p.ensure(ctx, dir, api.URL, offline); hit != path || err != nil {
+	if hit, err := p.ensure(ctx, dir, api.URL, offline, new(arcadePreparation)); hit != path || err != nil {
 		t.Fatalf("кэш %s %v", hit, err)
 	}
 	if err := os.WriteFile(path, []byte(strings.Repeat("x", len(body))), 0600); err != nil {
 		t.Fatal(err)
 	}
 	content = strings.Repeat("y", len(body))
-	if bad, err := p.ensure(ctx, dir, api.URL, auth); err == nil || bad != "" {
+	if bad, err := p.ensure(ctx, dir, api.URL, auth, new(arcadePreparation)); err == nil || bad != "" {
 		t.Fatal("непроверенный EXE доступен для запуска")
 	}
 	content = body
-	if _, err := p.ensure(ctx, dir, api.URL, auth); err != nil {
+	if _, err := p.ensure(ctx, dir, api.URL, auth, new(arcadePreparation)); err != nil {
 		t.Fatal(err)
 	}
 }

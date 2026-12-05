@@ -33,6 +33,7 @@ type siteArcade struct {
 	visit    uint64
 	cancel   context.CancelFunc
 	ctx      context.Context
+	progress *arcadePreparation
 	playing  bool
 	issue    string
 	keyDown  func(int) bool
@@ -70,6 +71,7 @@ func (s *siteArcade) close() {
 	}
 	s.open = false
 	s.playing = false
+	s.progress = nil
 }
 
 // Версия без каталога площадки сохраняет штатную терминальную игру.
@@ -91,6 +93,8 @@ func (s *siteArcade) start() tea.Cmd {
 	s.visit++
 	ctx, cancel := context.WithCancel(context.Background())
 	s.ctx, s.cancel = ctx, cancel
+	progress := &arcadePreparation{started: time.Now()}
+	s.progress = progress
 	s.issue = ""
 	visit, pin, dir := s.visit, s.pin, s.dir
 	return func() tea.Msg {
@@ -98,7 +102,7 @@ func (s *siteArcade) start() tea.Cmd {
 		if err != nil {
 			return siteArcadeResult{visit: visit, err: errors.New("не удалось найти папку кэша игр")}
 		}
-		path, err := pin.ensure(ctx, root, "https://api.github.com", func(c context.Context) (string, error) { return siteArcadeToken(c, dir) })
+		path, err := pin.ensure(ctx, root, "https://api.github.com", func(c context.Context) (string, error) { return siteArcadeToken(c, dir) }, progress)
 		return siteArcadeResult{visit: visit, path: path, err: err}
 	}
 }
@@ -121,6 +125,7 @@ func (s *siteArcade) finish(result siteArcadeResult) tea.Cmd {
 	s.captureGameKeys()
 	s.cancel()
 	s.cancel = nil
+	s.progress = nil
 	s.playing = false
 	if result.err != nil {
 		s.issue = result.err.Error()
@@ -241,7 +246,21 @@ func (s *siteArcade) menu(w, h int) arcadeMenuLayout {
 		if s.playing {
 			add("Открыто окно · "+s.pin.Games[s.selected].Name, -1)
 		} else {
-			add(spin+" Проверяю и подготавливаю игру…", -1)
+			p := s.progress
+			stage := p.stage.Load()
+			label := [...]string{"Проверяю кэш игры", "Получаю доступ к релизу", "Проверяю состав релиза", "Скачиваю игру", "Проверяю и сохраняю файл"}
+			add(spin+" "+formatDuration(time.Since(p.started).Seconds())+" · "+label[stage], -1)
+			if stage == arcadeDownload && len(l.lines) < h {
+				total := s.pin.Size
+				done := min(p.received.Load(), total)
+				percent := done * 100 / total
+				add(fmt.Sprintf("%d%% · %d / %d Б", percent, done, total), -1)
+				if len(l.lines) < h-1 {
+					width := min(32, box)
+					filled := int(done * int64(width) / total)
+					add(styleAccentBold.Render(strings.Repeat("█", filled))+styleHelp.Render(strings.Repeat("░", width-filled)), -1)
+				}
+			}
 		}
 	}
 	if len(l.lines) < h {
