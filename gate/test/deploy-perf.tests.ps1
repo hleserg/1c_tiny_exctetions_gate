@@ -1,4 +1,5 @@
-﻿@(
+﻿#requires -Version 5.1
+@(
     @{
         Name = 'deploy-perf-report-git-default'
         Text = 'отчёт об изменениях по умолчанию (DeployReportProcessingDiff=git): без выгрузок обработок через Конфигуратор, сравнивает по GitHub compare и сохраняет gitCommit в deploy.json'
