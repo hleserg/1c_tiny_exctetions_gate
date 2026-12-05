@@ -6012,7 +6012,8 @@ function Invoke-GateActionPrecheckProcess {
         [string]$Register,
         [string]$DesignerLib,
         [int]$TimeoutSec = 15,
-        [string]$WorkerFile = ''
+        [string]$WorkerFile = '',
+        [string]$ProgressTitle = 'Проверяю выполненные действия'
     )
     $tempScript = ''
     $outFile = Join-Path ([System.IO.Path]::GetTempPath()) ('gate-actions-' + [guid]::NewGuid().ToString('N') + '.json')
@@ -6079,6 +6080,13 @@ finally {
     $psi.EnvironmentVariables['CI_GATE_ACTION_LIB'] = $DesignerLib
 
     $proc = $null
+    $progressShown = $false
+    $hasUiProgress = [bool](Get-Command Write-UiProgress -ErrorAction SilentlyContinue)
+    $hasUiStop = [bool](Get-Command Test-UiStop -ErrorAction SilentlyContinue)
+    $limitSec = [Math]::Max(1, $TimeoutSec)
+    if ($ProgressTitle) {
+        Write-Host ("  ...  {0}: старт в {1}, жду не дольше {2} с" -f $ProgressTitle, (Get-Date -Format 'HH:mm:ss'), $limitSec) -ForegroundColor DarkGray
+    }
     try {
         $proc = New-Object System.Diagnostics.Process
         $proc.StartInfo = $psi
@@ -6086,10 +6094,13 @@ finally {
         $outTask = $proc.StandardOutput.ReadToEndAsync()
         $errTask = $proc.StandardError.ReadToEndAsync()
         $watch = [Diagnostics.Stopwatch]::StartNew()
-        $limitSec = [Math]::Max(1, $TimeoutSec)
         while (-not $proc.HasExited -and $watch.Elapsed.TotalSeconds -lt $limitSec) {
-            if (Get-Command Test-UiStop -ErrorAction SilentlyContinue) { Test-UiStop }
-            Start-Sleep -Milliseconds 100
+            if ($hasUiStop) { Test-UiStop }
+            if ($hasUiProgress -and $ProgressTitle) {
+                Write-UiProgress -Title $ProgressTitle -Elapsed $watch.Elapsed.TotalSeconds -Expected $limitSec -Detail ("жду до {0} с" -f $limitSec)
+                $progressShown = $true
+            }
+            Start-Sleep -Milliseconds 200
         }
         if (-not $proc.HasExited) {
             try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch { }
@@ -6116,6 +6127,9 @@ finally {
         return [pscustomobject]@{ Ok = $true; TimedOut = $false; Done = $done; Error = '' }
     }
     finally {
+        if ($progressShown -and (Get-Command Complete-UiProgress -ErrorAction SilentlyContinue)) {
+            try { Complete-UiProgress } catch { }
+        }
         if ($null -ne $proc) {
             if (-not $proc.HasExited) {
                 try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch { }

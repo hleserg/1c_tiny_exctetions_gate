@@ -304,7 +304,11 @@ $ok = ($line -eq 'Srvr="s";Ref="b";Pwd="secret";' -and $reg -eq 'РегДейс�
             $resOk = Invoke-GateActionPrecheckProcess -ConnLine 'Srvr="s";Ref="b";Pwd="secret";' -Register 'РегДействий' -DesignerLib 'stub.ps1' -TimeoutSec 10 -WorkerFile $okWorker
             Check ($resOk.Ok -and -not $resOk.TimedOut -and $resOk.Done.ContainsKey('20261201-01-Тест')) 'быстрый воркер Invoke-GateActionPrecheckProcess не вернул ожидаемый результат'
 
-            # 2) Зависший воркер (sleep 30s) должен быть убит за <= 4s.
+            # 2) Зависший воркер (sleep 30s) должен быть убит за <= 4s, а индикатор ожидания — показан и завершён.
+            $script:UiProgressCount = 0
+            $script:UiProgressDoneCount = 0
+            function Write-UiProgress { param([string]$Title, [double]$Elapsed, [double]$Expected = 0, [int]$Done = -1, [int]$Total = 0, [string]$Detail = '') $script:UiProgressCount++ }
+            function Complete-UiProgress { $script:UiProgressDoneCount++ }
             $slowWorker = Join-Path $dir 'slow-worker.ps1'
             $marker = Join-Path $dir 'slow.pid'
             [IO.File]::WriteAllText($slowWorker, ("`[IO.File]::WriteAllText('{0}', [string]`$PID)`r`nStart-Sleep -Seconds 30" -f $marker), $utf8Bom)
@@ -312,6 +316,7 @@ $ok = ($line -eq 'Srvr="s";Ref="b";Pwd="secret";' -and $reg -eq 'РегДейс�
             $resSlow = Invoke-GateActionPrecheckProcess -ConnLine 'stub' -Register 'РегДействий' -DesignerLib 'stub.ps1' -TimeoutSec 1 -WorkerFile $slowWorker
             $sw.Stop()
             Check (-not $resSlow.Ok -and $resSlow.TimedOut) 'зависший воркер не вернул TimedOut=$true'
+            Check ($script:UiProgressCount -gt 0 -and $script:UiProgressDoneCount -ge 1) ("не отработал индикатор ожидания Write-UiProgress/Complete-UiProgress: progress={0}, complete={1}" -f $script:UiProgressCount, $script:UiProgressDoneCount)
             Check ($sw.Elapsed.TotalSeconds -lt 6) ("таймаут длился слишком долго: {0:F1} с" -f $sw.Elapsed.TotalSeconds)
             if (Test-Path -LiteralPath $marker) {
                 $slowPid = [int]([IO.File]::ReadAllText($marker).Trim())

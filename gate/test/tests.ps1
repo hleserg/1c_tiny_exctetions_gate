@@ -8463,7 +8463,7 @@ if ($env:CI_FAKE_HTTP) {
                 [System.IO.File]::WriteAllBytes((Join-Path $b 'ibcmd.exe'), [byte[]]@(0x4D, 0x5A))
             }
             $foundBest = Get-GateIbcmdPath -V8Exe $v8NoIb
-            Check ($foundBest -eq (Join-Path $bin2140 'ibcmd.exe')) ("ожидался ibcmd из 8.3.27.2140, получено: {0}" -f $foundBest)
+            Check ($foundBest -and (Test-Path -LiteralPath $foundBest -PathType Leaf) -and $foundBest.EndsWith('\gate-meta-ib-epf-and-fallback\1cv8\8.3.27.2140\bin\ibcmd.exe', [StringComparison]::OrdinalIgnoreCase)) ("ожидался ibcmd из 8.3.27.2140, получено: {0}" -f $foundBest)
             $explicitExe = Join-Path $dir 'custom-ibcmd.exe'
             [System.IO.File]::WriteAllBytes($explicitExe, [byte[]]@(0x4D, 0x5A))
             $foundExp = Get-GateIbcmdPath -V8Exe $v8NoIb -ExplicitPath $explicitExe
