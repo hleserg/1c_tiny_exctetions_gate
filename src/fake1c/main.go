@@ -161,6 +161,7 @@ type actionsRun struct {
 	Mismatch bool     `json:"mismatch"`
 	NoStart  bool     `json:"nostart"`
 	NoResult bool     `json:"noresult"`
+	Canary   *canary  `json:"canary"`
 }
 
 type scenario struct {
@@ -532,7 +533,7 @@ func client(sc scenario, args []string, state map[string]int) int {
 		unitRun1(u, p["config"])
 	case "actions":
 		a, _ := pick(sc.Actions, state, "actions")
-		actionsRun1(a, p["in"], p["out"])
+		actionsRun1(sc, state, a, p["in"], p["out"], p)
 	case "precheck":
 		c, ok := pick(sc.Precheck, state, "precheck")
 		if !ok {
@@ -687,6 +688,7 @@ func laneTasks(tasks []task, dir string, p map[string]string) []task {
 	deferred := []task{}
 	plan := []string{}
 	k := 0
+	bgActive := p["bgmode"] == "1" || (p["bgworkers"] != "" && p["bgworkers"] != "0")
 	for i, t := range picked {
 		lane := 1
 		if canSplit && inGroup(t) {
@@ -694,6 +696,9 @@ func laneTasks(tasks []task, dir string, p map[string]string) []task {
 				strings.HasPrefix(t.Key, "КомпиляцияМодулей/ОбщийМодуль|") || strings.HasPrefix(t.Key, "КомпиляцияМодулей/Менеджер|"))
 			if t.compileOnly {
 				lane = 2
+			} else if bgActive && (t.Step == "Обмены" || t.Step == "ПечатныеФормы" || t.Step == "Отчеты" ||
+				strings.HasPrefix(t.Key, "ПечатныеФормы/") || strings.HasPrefix(t.Key, "Отчеты/")) {
+				lane = 1
 			} else {
 				lane = k%2 + 1
 				k++
@@ -903,13 +908,56 @@ func selfcheckRun(s selfcheck, dir, known string, start int, p map[string]string
 		status, fingerprint, pieces, ok, errs, warns, skips))
 }
 
-// actionsRun1 - как обработка «Действия после обновления»: отметка запуска, действия по порядку из файла параметров,
-// первое упавшее останавливает остальные, итог.
-func actionsRun1(a actionsRun, in, out string) {
+// actionsRun1 - как обработка «Действия после обновления»: отметка запуска, при canaryout= сначала
+// канареечная проверка (и отказ с status=canary_failed при сбое), затем действия и итог.
+func actionsRun1(sc scenario, state map[string]int, a actionsRun, in, out string, p map[string]string) {
 	if a.NoStart || out == "" {
 		return
 	}
+	canaryOut := p["canaryout"]
+	if canaryOut != "" {
+		writeUTF8(canaryOut+".started", "started=1")
+	}
 	writeUTF8(out+".started", "started=1")
+	if canaryOut != "" {
+		var c canary
+		if a.Canary != nil {
+			c = *a.Canary
+		} else {
+			var ok bool
+			c, ok = pick(sc.Canary, state, "canary")
+			if !ok {
+				c = canary{Status: "ok"}
+			}
+		}
+		if c.NoResult {
+			time.Sleep(time.Hour)
+		}
+		if c.Status == "" {
+			c.Status = "ok"
+		}
+		cLines := []string{"canary=20261117.999999", "canarymode=fused", "status=" + c.Status}
+		if c.User == nil {
+			cLines = append(cLines, "user=Тест")
+		} else if *c.User != "" {
+			cLines = append(cLines, "user="+*c.User)
+		}
+		canaryFail := c.Status != "ok"
+		for _, e := range c.Ext {
+			cLines = append(cLines, "ext="+e)
+			if strings.HasSuffix(e, "|NOT_APPLIED") {
+				canaryFail = true
+			}
+		}
+		for _, s := range c.Sessions {
+			cLines = append(cLines, "session="+s)
+		}
+		writeUTF8(canaryOut, strings.Join(cLines, "\n"))
+		if canaryFail {
+			writeUTF8(out, "actions=20261117.999999\nstatus=canary_failed\nerror=канареечная проверка не пройдена, действия не выполнялись")
+			return
+		}
+	}
 	if a.NoResult {
 		time.Sleep(time.Hour)
 	}

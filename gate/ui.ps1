@@ -456,7 +456,7 @@ function Stop-UiAskLog {
 function Request-UiAnswer {
     # Вопрос в ci.exe и ожидание ответа. Poll - проверка раз в 3 секунды: вернула непустое - вопрос снимается,
     # ответ - объект с полем polled.
-    param([hashtable]$Question, [scriptblock]$Poll = $null)
+    param([hashtable]$Question, [scriptblock]$Poll = $null, [scriptblock]$OnIdle = $null)
     Test-UiStop
     $script:UiQuestionId++
     $id = $script:UiQuestionId
@@ -499,6 +499,8 @@ function Request-UiAnswer {
                 }
                 return $answer
             }
+            # Уведомление дополняет открытый вопрос, сохраняя выбор и его номер. Сначала принимаем ввод.
+            if ($null -ne $OnIdle -and (& $OnIdle $id)) { $OnIdle = $null }
             if ($null -ne $Poll -and (Get-Date) -ge $nextPoll) {
                 $nextPoll = (Get-Date).AddSeconds(3)
                 $polled = ''
@@ -730,17 +732,19 @@ function Select-UiOne {
     # пункта не зависит от того, какие пункты показаны сейчас (меню гейта). Hints - пояснение пункта: переменное
     # (какой прогон, какая версия) и подробности серым рядом с подписью, сама подпись при этом не меняется; пустое -
     # нет. Все три действуют, только если их столько же, сколько пунктов.
-    param([string]$Header, [string[]]$Items, [string[]]$Notes = @(), [int[]]$Danger = @(), [string[]]$Sections = @(), [string[]]$Keys = @(), [string[]]$Hints = @())
+    param([string]$Header, [string[]]$Items, [string[]]$Notes = @(), [int[]]$Danger = @(), [string[]]$Sections = @(), [string[]]$Keys = @(), [string[]]$Hints = @(),
+        [switch]$MainMenu, [scriptblock]$OnIdle = $null)
     if ($Items.Count -eq 0) { return -1 }
     $hasSections = ($Sections.Count -eq $Items.Count)
     $hasKeys = ($Keys.Count -eq $Items.Count)
     $hasHints = ($Hints.Count -eq $Items.Count)
     if ($script:UiChannelDir) {
         $question = @{ kind = 'one'; header = $Header; items = @($Items); notes = @($Notes | Where-Object { $_ }); danger = @($Danger) }
+        if ($MainMenu) { $question['style'] = 'main-menu' }
         if ($hasSections) { $question['sections'] = @($Sections) }
         if ($hasKeys) { $question['keys'] = @($Keys) }
         if ($hasHints) { $question['hints'] = @($Hints) }
-        $answer = Request-UiAnswer -Question $question
+        $answer = Request-UiAnswer -Question $question -OnIdle $OnIdle
         if ([bool](Get-UiField $answer 'cancel' $false)) { return -1 }
         $index = [int](Get-UiField $answer 'index' -1)
         if ($index -ge 0 -and $index -lt $Items.Count) { return $index }

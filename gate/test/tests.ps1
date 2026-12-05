@@ -187,7 +187,7 @@ function Invoke-Script {
     # Запускает скрипт гейта в песочнице, как ci.exe: вывод читается построчно, на вопросы @@ui отвечают правила.
     # Com - состояние подставного COM (test\fakecom.ps1) для deploy.ps1; $null - без него. Состояние после
     # прогона и строки com.log - в ответе (ComState, ComLog); повторный запуск с $null продолжает то же состояние.
-    param([string]$Sandbox, [string]$Script = 'run.ps1', [string]$Arguments = '', [hashtable]$Fake = @{}, $Answers = @(), $Com = $null, [string]$StopAtProgress = '', [string]$StopAfterFile = '')
+    param([string]$Sandbox, [string]$Script = 'run.ps1', [string]$Arguments = '', [hashtable]$Fake = @{}, $Answers = @(), $Com = $null, [string]$StopAtProgress = '', [string]$StopAfterFile = '', [switch]$WaitForMenuNote)
     $channel = Join-Path $Sandbox 'chan'
     New-Item -ItemType Directory -Path $channel -Force | Out-Null
     $scenarioFile = Join-Path $Sandbox 'fake\scenario.json'
@@ -226,6 +226,7 @@ function Invoke-Script {
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
     $stopWatch = $null
     $timedOut = $false
+    $pendingMenu = $null
     while ($true) {
         $read = $process.StandardOutput.ReadLineAsync()
         while (-not $read.Wait(50)) {
@@ -242,6 +243,17 @@ function Invoke-Script {
             (-not $StopAfterFile -or [IO.File]::Exists((Join-Path $Sandbox $StopAfterFile)))) {
             $stopWatch = [Diagnostics.Stopwatch]::StartNew()
             [IO.File]::WriteAllText((Join-Path $channel 'stop'), 'stop')
+        }
+        if ($WaitForMenuNote -and $message.kind -eq 'one' -and $message.header -like 'Гейт расширений:*') {
+            # Имитируем оператора, который остался в первом меню и хочет воспользоваться предложением.
+            $WaitForMenuNote = $false
+            $pendingMenu = $message
+            [IO.File]::WriteAllText((Join-Path $channel 'menu-visible'), '1')
+            continue
+        }
+        if ($message.kind -eq 'menu-note' -and $null -ne $pendingMenu -and $pendingMenu.id -eq $message.id) {
+            $message = $pendingMenu
+            $pendingMenu = $null
         }
         if (@('one', 'many', 'confirm', 'text', 'view') -notcontains [string]$message.kind) { continue }
         $questions.Add(('{0}: {1}' -f $message.kind, $message.header))
@@ -2483,6 +2495,28 @@ function Original-Save-ProcessWindows {
             $r = Invoke-Script -Sandbox $sb -Script 'nightly.ps1' -Arguments '-Install -At 03:00'
             Check ($r.ExitCode -eq 1) ("код возврата {0}, ждали 1" -f $r.ExitCode)
             Check (@($r.Output | Where-Object { $_ -match 'часы 02:00-05:00' }).Count -gt 0) 'нет объяснения про часы 02:00-05:00'
+        }
+    },
+    @{
+        Name = 'deploy-all-menu-processings'
+        Text = 'первый пункт упоминает выбранные обработки, только когда после него доступен их выбор'
+        Run = {
+            param($Name)
+            $old = New-PrintProcessing '1' $printOld
+            $new = New-PrintProcessing '2' $printNew
+            $label = 'Обновить все расширения из erp_temp_test в erp_base (Адаптация)'
+            foreach ($case in @(
+                @{ Name = 'same'; Temp = $old; Expected = $label }
+                @{ Name = 'changed'; Temp = $new; Expected = "$label и выбранные обработки" }
+            )) {
+                $sb = New-Sandbox ($Name + '-' + $case.Name) -Config $deployConfig
+                $com = New-ComState -TempProcessings @($case.Temp) -ProdProcessings @($old)
+                $r = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Com $com -Answers @(
+                    @{ Kind = 'one'; Header = 'Обновление erp_base'; Cancel = $true })
+                Check-DeployCommon $r
+                $menu = @($r.Output | Where-Object { $_.StartsWith('@@ui:') } | ForEach-Object { $_.Substring(5) | ConvertFrom-Json } | Where-Object { $_.kind -eq 'one' -and $_.header -eq 'Обновление erp_base' })
+                Check ($menu.Count -eq 1 -and $menu[0].items[0] -eq $case.Expected) ("ожидался первый пункт «{0}»" -f $case.Expected)
+            }
         }
     },
     @{
@@ -5713,9 +5747,9 @@ exit $LASTEXITCODE
             $dumps['Адаптация']['Configuration.xml'] = $xml.Replace('>1<','>local<')
             $save = Invoke-Script @argsGit -Arguments '-GitImport' -Answers @(
                 @{Kind='one'; Header='правки после прошлой загрузки'; Item='^Выгрузить правки'},
-                @{Kind='one'; Header='сохранены в PR'; Item='Продолжить загрузку из Git'},
-                @{Kind='confirm'; Header='Загрузить в erp_temp_test из main'; Yes=$true})
+                @{Kind='one'; Header='сохранены в PR'; Item='Продолжить загрузку из Git'})
             Check-DeployCommon $save -LocksExpected $false
+            Check ($save.Unexpected.Count -eq 0 -and $save.UnusedAnswers -eq 0) ("после «Продолжить загрузку из Git» возникли лишние вопросы: " + ($save.Unexpected -join ' | '))
             $state = Read-GitStateFile $sb
             Check ($state.commit -eq $head -and -not $state.pendingCommit) 'продолжение после выгрузки не завершило загрузку main'
             $last = Get-Content -Raw -Encoding UTF8 (Join-Path $sb 'git/ext/last-import.json') | ConvertFrom-Json
@@ -5836,10 +5870,9 @@ exit $LASTEXITCODE
                 @{Kind='one'; Header='ещё не в main'; Item='Отмена'})
             Check ($cancel.ExitCode -eq 0 -and (Read-GitStateFile $sb).pendingCommit -eq $pending) 'отмена сняла ожидание PR'
             $load = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport' -Fake @{dumps=$dumps} -Com $com -Answers @(
-                @{Kind='one'; Header='ещё не в main'; Item='Загрузить main всё равно'},
-                @{Kind='confirm'; Header='Загрузить в erp_temp_test из main'; Yes=$true})
+                @{Kind='one'; Header='ещё не в main'; Item='Загрузить main всё равно'})
             $state = Read-GitStateFile $sb
-            Check ($load.ExitCode -eq 0 -and $state.commit -eq $head -and -not $state.pendingCommit) 'после загрузки main гейт продолжает ждать PR'
+            Check ($load.ExitCode -eq 0 -and $load.Unexpected.Count -eq 0 -and $load.UnusedAnswers -eq 0 -and $state.commit -eq $head -and -not $state.pendingCommit) 'после загрузки main гейт продолжает ждать PR или спросил лишнее подтверждение'
         }
     },
     @{
@@ -5939,6 +5972,148 @@ exit $LASTEXITCODE
             [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $state -Depth 6), $utf8Bom)
             $realMod = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
             Check ($realMod.ExitCode -eq 0 -and (Read-GitStateFile $sb).pendingCommit -and ($realMod.Output -match 'ObjectModule\.bsl')) 'ручная правка поверх промежуточного коммита была пропущена'
+        }
+    },
+    @{
+        Name = 'git-drift-readme-command-and-confirm'
+        Text = 'Не-1С файлы (README.md, tests/*) внутри processings/<папка>/ не вызывают дрифт и не удаляются; перестановка свойств <Command>/<Attribute> в Form.xml и промежуточная обработка с обновлёнными version/fileHash не создают ложный PR (но реальные правки и version на том же коммите ловятся); после «Загрузить main всё равно» повторный вопрос «Загрузить» не показывается, кроме случаев с предупреждением.'
+        Run = {
+            param($Name)
+            $sb = New-GitSandbox $Name
+            $gh = Get-FakeGh $sb
+            $com = New-ComState -TempProcessings @((New-PrintProcessing '1' $printOld))
+            $dumps = New-GitDumps
+            $boot = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{dumps=$dumps} -Com $com -Answers $gitBootstrapAnswers
+            Check-DeployCommon $boot -LocksExpected $false
+            $base = (Read-GitStateFile $sb).pendingCommit
+            $epfReadme = 'processings/Печать/README.md'
+            $epfTest = 'processings/Печать/tests/check.py'
+            $epfModule = 'processings/Печать/Печать/Ext/ObjectModule.bsl'
+            $epfFormDesc = 'processings/Печать/Печать/Forms/Форма.xml'
+            $epfForm = 'processings/Печать/Печать/Forms/Форма/Ext/Form.xml'
+            $formDesc = "<?xml version=`"1.0`" encoding=`"UTF-8`"?>`r`n<MetaDataObject xmlns=`"http://v8.1c.ru/8.3/MDClasses`"><Form><Properties><Name>Форма</Name></Properties></Form></MetaDataObject>`r`n"
+            $formV2Main = '<?xml version="1.0" encoding="UTF-8"?><Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core"><Attributes><Attribute name="Адрес" id="1"><Type><v8:Type>xs:string</v8:Type></Type></Attribute></Attributes><Commands><Command name="Догрузить" id="2"><Action>Догрузить</Action><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Догрузить</v8:content></v8:item></Title></Command></Commands></Form>'
+            $formV2Dump = '<?xml version="1.0" encoding="UTF-8"?><Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core"><Attributes><Attribute name="Адрес" id="1"><Type><v8:Type>xs:string</v8:Type></Type></Attribute></Attributes><Commands><Command name="Догрузить" id="2"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Догрузить</v8:content></v8:item></Title><Action>Догрузить</Action></Command></Commands></Form>'
+            $withDocs = New-GhCommit -Gh $gh -Parent $base -Changes @(
+                [pscustomobject]@{Path=$epfReadme; Bytes=$utf8.GetBytes("# Описание`n")},
+                [pscustomobject]@{Path=$epfTest; Bytes=$utf8.GetBytes("assert True`n")},
+                [pscustomobject]@{Path=$epfFormDesc; Bytes=$utf8.GetBytes($formDesc)},
+                [pscustomobject]@{Path=$epfForm; Bytes=$utf8.GetBytes($formV2Main)}) -Message 'Документация и форма'
+            Set-GhBranch -Gh $gh -Branch 'main' -Sha $withDocs
+            $stateFile = Join-Path $sb 'git/ext/state.json'
+            $work = Join-Path $sb 'git/ext/work'
+            $cacheMod = Join-Path $work $epfModule
+            $cacheFormDesc = Join-Path $work $epfFormDesc
+            $cacheForm = Join-Path $work $epfForm
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($cacheFormDesc))
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($cacheForm))
+            [IO.File]::WriteAllText($cacheFormDesc, $formDesc, $utf8Bom)
+            [IO.File]::WriteAllText($cacheForm, $formV2Dump, $utf8Bom)
+            $state = Read-GitStateFile $sb
+            $state.commit = $withDocs; $state.pendingBranch = ''; $state.pendingCommit = ''; $state.pendingUrl = ''; $state.pendingNumber = 0
+            [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $state -Depth 6), $utf8Bom)
+            [IO.File]::WriteAllText((Join-Path $sb 'run.ps1'), $gitRunStub, $utf8Bom)
+            # 1. README.md и tests/* в Git при совпадении 1С-дампа (с переставленными тегами <Command>) не вызывают дрифт и перезагрузку.
+            $sameImp = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
+            Check ($sameImp.ExitCode -eq 0 -and ($sameImp.Output -match 'загружать нечего')) 'README.md или порядок тегов <Command> вызвали ложную загрузку или PR'
+            $sameExp = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{dumps=$dumps} -Com $com
+            Check ($sameExp.ExitCode -eq 0 -and ($sameExp.Output -match 'выгружать нечего')) 'README.md или порядок тегов <Command> вызвали ложный PR при выгрузке'
+            # Изменение только README.md в main не требует пересборки/перезагрузки обработки.
+            $readmeOnly = New-GhCommit -Gh $gh -Parent $withDocs -Changes @(
+                [pscustomobject]@{Path=$epfReadme; Bytes=$utf8.GetBytes("# Обновлённое описание`n")}) -Message 'Правка README'
+            Set-GhBranch -Gh $gh -Branch 'main' -Sha $readmeOnly
+            $onlyReadmeImp = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
+            Check ($onlyReadmeImp.ExitCode -eq 0 -and ($onlyReadmeImp.Output -match 'загружать нечего')) 'изменение только README.md вызвало перезагрузку обработки'
+            # При реальной правке модуля в temp в PR попадает только ObjectModule.bsl, без удаления README.md и tests/*.
+            $modV2 = "Процедура Печать()`n// v2`nКонецПроцедуры`n"
+            $com.bases.erp_temp_test.processings[0].content = $modV2
+            $realEdit = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
+            $editPrSha = (Read-GitStateFile $sb).pendingCommit
+            Check ($realEdit.ExitCode -eq 0 -and $editPrSha -and ($realEdit.Output -match 'ObjectModule\.bsl') -and -not ($realEdit.Output -match 'README\.md|check\.py')) 'в PR с правкой модуля попало удаление README.md или tests/*'
+            $editPrFiles = Get-GhFiles $gh $editPrSha
+            Check ($editPrFiles.ContainsKey($epfReadme) -and $editPrFiles.ContainsKey($epfTest)) 'PR удалил README.md или tests/* из дерева'
+            # 2. Точный репро PR #293: промежуточная версия с README.md, переставленным <Command>, и новыми version/fileHash без loadedProcessings.
+            $modV2Ver = $modV2 + "Процедура СведенияОВнешнейОбработке()`n`tПараметрыРегистрации.Версия = `"02.12.2026.1`";`nКонецПроцедуры`n"
+            $middle = New-GhCommit -Gh $gh -Parent $readmeOnly -Changes @(
+                [pscustomobject]@{Path=$epfModule; Bytes=$utf8.GetBytes($modV2Ver)}) -Message 'Промежуточная v2'
+            $modV3 = "Процедура Печать()`n// v3`nКонецПроцедуры`n"
+            $head = New-GhCommit -Gh $gh -Parent $middle -Changes @(
+                [pscustomobject]@{Path=$epfModule; Bytes=$utf8.GetBytes($modV3)}) -Message 'Новая v3'
+            Set-GhBranch -Gh $gh -Branch 'main' -Sha $head
+            $com.bases.erp_temp_test.processings[0].content = $modV2Ver
+            $com.bases.erp_temp_test.processings[0].version = '02.12.2026'
+            $sha256 = [Security.Cryptography.SHA256]::Create()
+            try { $newDash = [BitConverter]::ToString($sha256.ComputeHash($utf8.GetBytes($modV2Ver))) } finally { $sha256.Dispose() }
+            $cacheFile = Join-Path $sb 'git/ext/work/processings.cache.json'
+            $cacheObj = [IO.File]::ReadAllText($cacheFile, $utf8).TrimStart([char]0xFEFF) | ConvertFrom-Json
+            $cacheObj.'Печать' = $cacheObj.'Печать' -replace '^[^|]+', $newDash
+            [IO.File]::WriteAllText($cacheFile, (ConvertTo-Json $cacheObj), $utf8Bom)
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($cacheFormDesc))
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($cacheForm))
+            [IO.File]::WriteAllText($cacheMod, $modV2Ver.Replace("`n", "`r`n"), $utf8)
+            [IO.File]::WriteAllText($cacheFormDesc, $formDesc, $utf8Bom)
+            [IO.File]::WriteAllText($cacheForm, $formV2Dump, $utf8Bom)
+            $state = Read-GitStateFile $sb
+            $state.commit = $readmeOnly; $state.pendingBranch = ''; $state.pendingCommit = ''; $state.pendingUrl = ''; $state.pendingNumber = 0
+            $state.loadedProcessings = @{}
+            [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $state -Depth 6), $utf8Bom)
+            Reset-FakeState $sb
+            $repro = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport' -Fake @{dumps=$dumps} -Com $com -Answers @(
+                @{Kind='confirm'; Header='Загрузить в erp_temp_test из main'; Yes=$true})
+            Check-DeployCommon $repro -LocksExpected $false
+            Check ((Read-GitStateFile $sb).commit -eq $head -and -not (Read-GitStateFile $sb).pendingCommit) 'промежуточная обработка с README.md, <Command> и обновлённой карточкой создала ложный PR'
+            # Контроль: изменение значения <Action> в <Command> на том же коммите обязано попасть в PR.
+            [IO.File]::WriteAllText($cacheForm, $formV2Dump.Replace('<Action>Догрузить</Action>', '<Action>ДругаяКоманда</Action>'), $utf8Bom)
+            $state = Read-GitStateFile $sb
+            $state.commit = $middle; $state.pendingBranch = ''; $state.pendingCommit = ''; $state.pendingUrl = ''; $state.pendingNumber = 0
+            [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $state -Depth 6), $utf8Bom)
+            $realCmd = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
+            Check ($realCmd.ExitCode -eq 0 -and (Read-GitStateFile $sb).pendingCommit -and ($realCmd.Output -match 'Form\.xml')) 'реальное изменение <Action> в <Command> было пропущено'
+            # Контроль: изменение title карточки при промежуточной версии кода обязано попасть в PR (manifest.json).
+            [IO.File]::WriteAllText($cacheForm, $formV2Dump, $utf8Bom)
+            $com.bases.erp_temp_test.processings[0].title = 'Изменённый заголовок'
+            $state = Read-GitStateFile $sb
+            $state.commit = $readmeOnly; $state.pendingBranch = ''; $state.pendingCommit = ''; $state.pendingUrl = ''; $state.pendingNumber = 0
+            [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $state -Depth 6), $utf8Bom)
+            $realCard = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
+            Check ($realCard.ExitCode -eq 0 -and (Read-GitStateFile $sb).pendingCommit -and ($realCard.Output -match 'manifest\.json')) 'реальное изменение title карточки при промежуточной версии обработки было пропущено'
+            # Контроль: ручная правка version карточки при промежуточных исходниках (отсутствующая в manifest.json и коде) обязана попасть в PR.
+            $com.bases.erp_temp_test.processings[0].title = 'Печать актов'
+            $com.bases.erp_temp_test.processings[0].version = '9.99'
+            $state = Read-GitStateFile $sb
+            $state.commit = $readmeOnly; $state.pendingBranch = ''; $state.pendingCommit = ''; $state.pendingUrl = ''; $state.pendingNumber = 0
+            [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $state -Depth 6), $utf8Bom)
+            $realVer = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
+            $verPrSha = (Read-GitStateFile $sb).pendingCommit
+            Check ($realVer.ExitCode -eq 0 -and $verPrSha -and ($realVer.Output -match 'manifest\.json')) 'ручная правка version при промежуточных исходниках была пропущена'
+            $verRows = @($utf8.GetString((Get-GhBlob $gh (Get-GhFiles $gh $verPrSha)['processings/manifest.json'])) | ConvertFrom-Json)
+            Check (@($verRows | Where-Object { $_.folder -eq 'Печать' -and $_.version -ceq '9.99' }).Count -eq 1) 'ручная версия 9.99 не сохранилась в manifest.json PR'
+            $com.bases.erp_temp_test.processings[0].version = '02.12.2026'
+            # 3. После «Загрузить main всё равно» повторный Confirm-Ui «Загрузить» не показывается (кроме предупреждений).
+            $com.bases.erp_temp_test.processings[0].title = 'Печать актов'
+            $com.bases.erp_temp_test.processings[0].content = '// ручная правка без main'
+            $state = Read-GitStateFile $sb
+            $state.commit = $readmeOnly; $state.pendingBranch = ''; $state.pendingCommit = ''; $state.pendingUrl = ''; $state.pendingNumber = 0
+            [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $state -Depth 6), $utf8Bom)
+            Reset-FakeState $sb
+            $noRepeat = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport' -Fake @{dumps=$dumps} -Com $com -Answers @(
+                @{Kind='one'; Header='правки после прошлой загрузки'; Item='^Загрузить main всё равно'})
+            Check-DeployCommon $noRepeat -LocksExpected $false
+            Check ($noRepeat.Unexpected.Count -eq 0 -and $noRepeat.UnusedAnswers -eq 0 -and (Read-GitStateFile $sb).commit -eq $head) ("после «Загрузить main всё равно» показан лишний вопрос: " + ($noRepeat.Unexpected -join ' | '))
+            # Контроль: при наличии предупреждения (в main удалено расширение, которое было в known) Confirm-Ui всё же показывается.
+            $headFilesNow = Get-GhFiles $gh $head
+            $delExt = @($headFilesNow.Keys | Where-Object { $_.StartsWith('extensions/Доработки/') } | ForEach-Object { [pscustomobject]@{Path=$_; Bytes=$null} })
+            $headNoExt = New-GhCommit -Gh $gh -Parent $head -Changes $delExt -Message 'Убрать Доработки из main'
+            Set-GhBranch -Gh $gh -Branch 'main' -Sha $headNoExt
+            $state = Read-GitStateFile $sb
+            $state.commit = $readmeOnly; $state.pendingBranch = ''; $state.pendingCommit = ''; $state.pendingUrl = ''; $state.pendingNumber = 0
+            [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $state -Depth 6), $utf8Bom)
+            Reset-FakeState $sb
+            $warnAsk = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport' -Fake @{dumps=$dumps} -Com $com -Answers @(
+                @{Kind='one'; Header='правки после прошлой загрузки'; Item='^Загрузить main всё равно'},
+                @{Kind='confirm'; Header='Загрузить в erp_temp_test из main'; Yes=$true})
+            Check-DeployCommon $warnAsk -LocksExpected $false
+            Check ($warnAsk.Unexpected.Count -eq 0 -and $warnAsk.UnusedAnswers -eq 0 -and (Read-GitStateFile $sb).commit -eq $headNoExt) 'при предупреждении о пропавшем расширении не запрошено подтверждение «Загрузить»'
         }
     },
     @{
@@ -6703,6 +6878,36 @@ $card.use = 'Отключена'
             [IO.File]::WriteAllText((Join-Path $sb 'git/ext/state.json'), (ConvertTo-Json $state -Depth 6), $utf8Bom)
             $same = Invoke-Script @git -Arguments '-GitImport -GitUnattended'
             Check ($same.ExitCode -eq 0 -and (Read-GitStateFile $sb).commit -eq $head -and -not (Read-GitStateFile $sb).pendingCommit) 'старый закрытый PR снова стал основой снимка'
+            # Подтверждение отключённой карточки через GitProcessingCardProofs работает и после переноса действия в actions/archive/.
+            $proofState = Read-GitStateFile $sb
+            $retiredFp = [string]$proofState.retiredCards.($card.ref)
+            Check ([bool]$retiredFp) 'в state.json отсутствует отпечаток отключённой карточки'
+            $actionBlob = (Get-GhFiles $gh $head)['actions/01-Архив.bsl']
+            $archivedActionCommit = New-GhCommit $gh $head @(
+                [pscustomobject]@{Path='actions/01-Архив.bsl'; Bytes=$null},
+                [pscustomobject]@{Path='actions/archive/01-Архив.bsl'; Bytes=(Get-GhBlob $gh $actionBlob)}) 'Перенести выполненное действие в архив'
+            Set-GhBranch $gh main $archivedActionCommit
+            $proofState.commit = $archivedActionCommit
+            $proofState.retiredCards = @{}
+            [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $proofState -Depth 6), $utf8Bom)
+            $proofRule = @{ Repo='owner/ext'; Ref=$card.ref; Fingerprint=$retiredFp; Action='01-Архив'; ActionBlob=$actionBlob }
+            [IO.File]::WriteAllText((Join-Path $sb 'config.site.psd1'), (ConvertTo-Psd1 @{GitProcessingCardProofs=@($proofRule)}), $utf8Bom)
+            foreach ($mode in '-GitImport -GitUnattended','-GitExport') {
+                $archSame = Invoke-Script @git -Arguments $mode
+                Check ($archSame.ExitCode -eq 0 -and ($archSame.Output -match '(загружать|выгружать) нечего') -and -not (Read-GitStateFile $sb).pendingCommit) ("архивное действие в actions/archive/ не подтвердило отключённую карточку при " + $mode)
+            }
+            # Контроль: при изменении содержимого файла в actions/archive/ proof перестаёт действовать.
+            $tamperedArchive = New-GhCommit $gh $archivedActionCommit @(
+                [pscustomobject]@{Path='actions/archive/01-Архив.bsl'; Bytes=$utf8.GetBytes('// другое содержимое')}) 'Изменить архивное действие'
+            Set-GhBranch $gh main $tamperedArchive
+            $tamperedImp = Invoke-Script @git -Arguments '-GitImport -GitUnattended'
+            Check ($tamperedImp.ExitCode -eq 0 -and [bool](Read-GitStateFile $sb).pendingCommit) 'изменённое архивное действие всё равно скрыло отключённую карточку'
+            $restoredArchiveCommit = New-GhCommit $gh $tamperedArchive @(
+                [pscustomobject]@{Path='actions/archive/01-Архив.bsl'; Bytes=(Get-GhBlob $gh $actionBlob)}) 'Вернуть архивное действие'
+            Set-GhBranch $gh main $restoredArchiveCommit
+            $proofState = Read-GitStateFile $sb
+            $proofState.commit = $restoredArchiveCommit; $proofState.pendingBranch = ''; $proofState.pendingCommit = ''; $proofState.pendingUrl = ''; $proofState.pendingNumber = 0
+            [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $proofState -Depth 6), $utf8Bom)
             $card.deleted = $true
             $card.use = 'Отключена'
             $other.title = 'Ручная настройка'
@@ -6780,10 +6985,9 @@ $card.use = 'Отключена'
             [System.IO.File]::WriteAllText((Join-Path $sb 'run.ps1'), $gitRunStub, $utf8Bom)
             Reset-FakeState $sb
             $imp = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport' -Fake @{ dumps = (New-GitDumps) } -Com $com2 -Answers @(
-                @{ Kind = 'one'; Header = 'правки после прошлой загрузки'; Item = 'Загрузить main всё равно' },
-                @{ Kind = 'confirm'; Header = 'Загрузить в erp_temp_test из main'; Yes = $true })
+                @{ Kind = 'one'; Header = 'правки после прошлой загрузки'; Item = 'Загрузить main всё равно' })
             Check-DeployCommon $imp -LocksExpected $false
-            Check ($imp.Unexpected.Count -eq 0) ("при загрузке неожиданные вопросы: " + ($imp.Unexpected -join ' | '))
+            Check ($imp.Unexpected.Count -eq 0 -and $imp.UnusedAnswers -eq 0) ("при загрузке неожиданные или неиспользованные вопросы: " + ($imp.Unexpected -join ' | '))
             Check (@($imp.Output | Where-Object { $_ -match 'Печать~aaaaaaaa.*не основной элемент' }).Count -eq 1) 'не сказано, что правка не основного элемента не грузится'
             $stubs = @(Get-ChildItem -LiteralPath (Join-Path $sb 'runs') -Recurse -Filter 'stub.txt' -ErrorAction SilentlyContinue)
             Check ($stubs.Count -eq 1) 'загрузки не было'
@@ -7314,22 +7518,107 @@ $card.use = 'Отключена'
     },
     @{
         Name = 'menu-startup-update'
-        Text = 'при запуске ci предлагается новая версия; отказ оставляет обычное меню и не ставит комплект'
+        Text = 'главное меню доступно до ответа GitHub; обновление предлагается без перехвата ввода и устанавливается только после согласия'
         Run = {
             param($Name)
-            $sb = New-Sandbox $Name -Config @{ UpdateRepo = 'owner/repo'; GitHubTokenPassFile = 'secrets\github.txt' }
+            $sb = New-Sandbox $Name -Config @{ UpdateRepo = 'owner/repo'; GitHubTokenPassFile = 'secrets\github.txt'; RunFilesRepo = 'owner/private'; PublishOperations = $true }
+            Disable-TestOperationSender $sb
             $null = New-FakeGateRelease -Sandbox $sb -Name $Name
+            # Сервер отвечает только после первого меню. Синхронный запуск здесь воспроизводимо проигрывает.
+            $updatePath = Join-Path $sb 'update.ps1'
+            $original = [IO.File]::ReadAllText($updatePath)
+            $barrier = @'
+if ($env:CI_FAKE_HTTP) {
+            [IO.File]::WriteAllText((Join-Path $Root 'chan\query-started'), '1')
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            while (-not [IO.File]::Exists((Join-Path $Root 'chan\menu-visible'))) {
+                if ($watch.Elapsed.TotalSeconds -ge 10) {
+                    [IO.File]::WriteAllText((Join-Path $Root 'chan\query-expired'), '1')
+                    throw 'Гейт ждёт ответ GitHub до первого меню.'
+                }
+                Start-Sleep -Milliseconds 20
+            }
+'@
+            [IO.File]::WriteAllText($updatePath, $original.Replace('if ($env:CI_FAKE_HTTP) {', $barrier), $utf8Bom)
             $r = Invoke-Script -Sandbox $sb -Arguments '-CheckUpdate' -Answers @(
-                @{ Kind = 'confirm'; Header = 'Доступен гейт'; Yes = $false },
+                @{ Kind = 'one'; Header = 'Гейт расширений'; Item = '^Выход$'; BeforeAnswer = {
+                    $watch = [Diagnostics.Stopwatch]::StartNew()
+                    while (-not [IO.File]::Exists((Join-Path $sb 'chan\query-started')) -and $watch.Elapsed.TotalSeconds -lt 8) { Start-Sleep -Milliseconds 20 }
+                } })
+            Check ($r.ExitCode -eq 0 -and $r.Questions.Count -eq 1 -and [IO.File]::Exists((Join-Path $sb 'chan\query-started')) -and
+                -not [IO.File]::Exists((Join-Path $sb 'chan\query-expired'))) 'выход в первом меню дождался сети или прервался'
+            $menuUpdate = @{ Kind = 'one'; Header = 'Гейт расширений'; Item = '^Обновить гейт из GitHub' }
+            $r = Invoke-Script -Sandbox $sb -Arguments '-CheckUpdate' -WaitForMenuNote -Answers @(
+                $menuUpdate, @{ Kind = 'one'; Header = 'Доступен гейт'; Item = '^Позже' },
                 @{ Kind = 'one'; Header = 'Гейт расширений'; Item = '^Выход$' })
-            Check ($r.UnusedAnswers -eq 0 -and $r.Unexpected.Count -eq 0) ('неверный порядок вопросов: ' + ($r.Unexpected -join ' | '))
+            Check ($r.ExitCode -eq 0 -and $r.UnusedAnswers -eq 0 -and $r.Unexpected.Count -eq 0) ('неверный порядок вопросов: ' + ($r.Unexpected -join ' | '))
+            Check (@($r.Output | Where-Object { $_ -match '"menu-note"' -and $_ -match '20991231\.000000' }).Count -eq 1) 'уведомление не пришло в открытое меню'
+            $events = @(Read-TestEntryEvents $sb 'update-gate')
+            Check (@($events | Where-Object { $_.event -eq 'finish' -and $_.status -eq 'available' }).Count -eq 1) 'у фоновой проверки нет итога available'
+            Check (@($events | Where-Object { $_.event -eq 'finish' -and $_.status -eq 'cancelled' }).Count -ge 1) 'отказ от предложения не попал в журнал'
             Check (-not (Test-Path -LiteralPath (Join-Path $sb 'installed-marker.txt'))) 'комплект установлен после отказа'
+            $req = Join-Path $sb 'fake-http\requests.log'
+            if ([IO.File]::Exists($req)) { [IO.File]::Delete($req) }
+            $r = Invoke-Script -Sandbox $sb -Arguments '-CheckUpdate' -WaitForMenuNote -Answers @(
+                $menuUpdate, @{ Kind = 'one'; Header = 'Доступен гейт'; Item = '^Обновить до 20991231' },
+                @{ Kind = 'one'; Header = 'Гейт обновлён'; Item = '^Закрыть ci' })
+            Check ($r.ExitCode -eq 0 -and $r.UnusedAnswers -eq 0 -and $r.Unexpected.Count -eq 0) 'не пройден путь подтверждения и перезапуска'
+            Check (Test-Path -LiteralPath (Join-Path $sb 'installed-marker.txt')) 'явное согласие не установило предложенную версию'
+            if ([IO.File]::Exists($req)) { Check (@([IO.File]::ReadAllLines($req) -match 'releases\?per_page').Count -eq 1) 'предложенный релиз запросили повторно' }
+
+            # Между обнаружением версии и нажатием m оператор сменил профиль в отдельном сеансе.
+            [IO.File]::Delete((Join-Path $sb 'installed-marker.txt'))
+            $cfgPath = Join-Path $sb 'config.psd1'
+            $cfgOriginal = [IO.File]::ReadAllText($cfgPath)
+            $r = Invoke-Script -Sandbox $sb -Arguments '-CheckUpdate' -WaitForMenuNote -Answers @(
+                @{ Kind = 'one'; Header = 'Гейт расширений'; Item = '^Обновить гейт'; BeforeAnswer = {
+                    [IO.File]::WriteAllText($cfgPath, $cfgOriginal.Replace('owner/repo', 'owner/changed'), $utf8Bom)
+                } },
+                @{ Kind = 'one'; Header = 'Результат - выше'; Index = 0 },
+                @{ Kind = 'one'; Header = 'Гейт расширений'; Item = '^Выход$' })
+            Check ($r.ExitCode -eq 0 -and $r.UnusedAnswers -eq 0 -and $r.Unexpected.Count -eq 0 -and ($r.Output -join ' ') -match 'Предложение обновления устарело') 'смена профиля не остановила ранее найденный релиз'
+            Check (-not [IO.File]::Exists((Join-Path $sb 'installed-marker.txt'))) 'после смены профиля установлен прежний комплект'
+            $r = Invoke-Script -Sandbox $sb -Arguments '-CheckUpdate' -WaitForMenuNote -Answers @(
+                @{ Kind = 'one'; Header = 'Гейт расширений'; Item = '^Выход$' })
+            Check ($r.ExitCode -eq 0 -and $r.Questions.Count -eq 1 -and @($r.Output | Where-Object { $_ -match '"menu-note"' -and $_ -match 'Не удалось проверить' }).Count -eq 1) 'ошибка сети прервала меню или не была показана'
             $off = New-Sandbox ($Name + '-off') -Config @{ CheckUpdatesOnStartup = $false; UpdateRepo = 'owner/repo'; GitHubTokenPassFile = 'secrets\github.txt' }
             $release = New-FakeGateRelease -Sandbox $off -Name ($Name + '-off')
             $r = Invoke-Script -Sandbox $off -Arguments '-CheckUpdate' -Answers @(
                 @{ Kind = 'one'; Header = 'Гейт расширений'; Item = '^Выход$' })
             Check ($r.UnusedAnswers -eq 0 -and $r.Unexpected.Count -eq 0) 'при выключенной настройке ожидалось только меню'
             Check (-not (Test-Path -LiteralPath (Join-Path $release.Http 'requests.log'))) 'при выключенной настройке был сетевой запрос'
+        }
+    },
+    @{
+        Name = 'menu-startup-update-repo-case'
+        Text = 'разный регистр владельца и репозитория в ответе GitHub; комплект разрешён только с доверенного пути и числовым ID'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name @{ UpdateRepo = 'OwNeR/RePo'; GitHubTokenPassFile = 'secrets\github.txt' }
+            $fake = New-FakeGateRelease $sb $Name
+            $update = @{ Kind = 'one'; Header = 'Гейт расширений'; Item = '^Обновить гейт из GitHub' }
+            $r = Invoke-Script -Sandbox $sb -Arguments '-CheckUpdate' -WaitForMenuNote -Answers @(
+                $update, @{ Kind = 'one'; Header = 'Доступен гейт'; Item = '^Обновить до 20991231' },
+                @{ Kind = 'one'; Header = 'Гейт обновлён'; Item = '^Закрыть ci' })
+            $marker = Join-Path $sb 'installed-marker.txt'
+            Check ($r.ExitCode -eq 0 -and $r.UnusedAnswers -eq 0 -and $r.Unexpected.Count -eq 0 -and [IO.File]::Exists($marker)) 'каноническое имя owner/repo не принято для профиля OwNeR/RePo'
+            [IO.File]::Delete($marker)
+
+            $catalogFile = Join-Path $fake.Http 'https___api.github.com_repos_owner_repo_releases_per_page_30'
+            $catalog = [IO.File]::ReadAllText($catalogFile)
+            $asset = 'https://api.github.com/repos/owner/repo/releases/assets/1'
+            foreach ($badUrl in @('https://outside.example/repos/owner/repo/releases/assets/1',
+                'https://api.github.com/repos/owner/other/releases/assets/1',
+                'https://api.github.com/repos/owner/repo/releases/assets/abc')) {
+                [IO.File]::WriteAllText($catalogFile, $catalog.Replace($asset, $badUrl), $utf8)
+                $requests = Join-Path $fake.Http 'requests.log'
+                [IO.File]::Delete($requests)
+                $r = Invoke-Script -Sandbox $sb -Arguments '-CheckUpdate' -WaitForMenuNote -Answers @(
+                    $update, @{ Kind = 'one'; Header = 'Результат - выше'; Index = 0 },
+                    @{ Kind = 'one'; Header = 'Гейт расширений'; Item = '^Выход$' })
+                Check ($r.UnusedAnswers -eq 0 -and $r.Unexpected.Count -eq 0 -and ($r.Output -join ' ') -match 'Предложение обновления устарело') "допущена ссылка $badUrl"
+                Check ([IO.File]::ReadAllLines($requests).Count -eq 1 -and -not [IO.File]::Exists($marker)) "запрошен посторонний комплект $badUrl"
+            }
         }
     },
     @{
@@ -7358,6 +7647,12 @@ $card.use = 'Отключена'
             Check ($r.Unexpected.Count -eq 0) ("неожиданные вопросы: " + ($r.Unexpected -join ' | '))
             Check ($r.UnusedAnswers -eq 0) ("тест ждал вопросов, а их не было: {0}" -f $r.UnusedAnswers)
             Check (@($r.Output | Where-Object { $_ -match '^Остановлено: |ParserError' }).Count -eq 0) 'скрипт упал'
+            $events = @($r.Output | Where-Object { $_.StartsWith('@@ui:') } | ForEach-Object { $_.Substring(5) | ConvertFrom-Json })
+            $installSteps = @($events | Where-Object { $_.kind -eq 'progress' -and $_.title -eq 'Обновление гейта' })
+            Check ((@($installSteps | ForEach-Object { $_.done }) -join ',') -eq '0,1,2,3') 'на экране должны смениться четыре этапа установки'
+            Check (@($installSteps | Where-Object { $_.total -ne 4 -or -not $_.detail }).Count -eq 0) 'у каждого этапа есть название и общее количество'
+            $lastStep = [array]::IndexOf($events, ($installSteps | Select-Object -Last 1))
+            Check ($lastStep -ge 0 -and @($events | Select-Object -Skip ($lastStep + 1) | Where-Object { $_.kind -eq 'progress-end' }).Count -gt 0) 'после установки индикатор должен исчезнуть'
             Check (Test-Path -LiteralPath (Join-Path $sb 'installed-marker.txt')) 'установщик комплекта не запускался'
             $closes = & $getCloses $r
             Check ($closes.Count -eq 1) ("событий close для ci.exe {0}, ждали 1" -f $closes.Count)
@@ -7779,6 +8074,130 @@ $card.use = 'Отключена'
             $reportText = [IO.File]::ReadAllText((Join-Path $rFail.RunDir 'report.txt'), $utf8)
             Check ([string]$failStep.detail -match 'yaxunit\.log') ("в детализации шага нет диагностики yaxunit.log: {0}" -f $failStep.detail)
             Check ($reportText.Contains('Последние строки журнала:') -and $reportText.Contains('Инициализация')) 'в report.txt не попал хвост yaxunit.log'
+        }
+    },
+    @{
+        Name = 'gate-timings-unittests-and-selfcheck'
+        Text = 'тайминги каждого теста (unittests.timings.txt) и каждого пункта самопроверки до/после (selfcheck-before.timings.txt, selfcheck-after.timings.txt, @@elapsed и timeline.ps1)'
+        Run = {
+            param($Name)
+            # 1) Write-UtTimings из junit.xml с разными длительностями и статусами.
+            . (Join-Path $ciRoot 'unittests.ps1')
+            $dir = Join-Path $workRoot $Name
+            New-Item -ItemType Directory -Path $dir -Force | Out-Null
+            $junit = Join-Path $dir 'junit.xml'
+            [System.IO.File]::WriteAllText($junit, ('<?xml version="1.0" encoding="UTF-8"?><testsuites><testsuite classname="ОМ_Пример" context="Сервер" name="ОМ_Пример [Сервер]">' +
+                    '<testcase name="Быстрый" classname="ОМ_Пример.Быстрый" context="Сервер" time="0.05"/>' +
+                    '<testcase name="Долгий" classname="ОМ_Пример.Долгий" context="Сервер" time="12.345"><failure message="ошибка"/></testcase>' +
+                    '<testcase name="Пропущен" classname="ОМ_Пример.Пропущен" context="Сервер" time="1.2"><skipped/></testcase>' +
+                    '</testsuite></testsuites>'), $utf8)
+            $parsedUt = Read-UtJUnit $junit
+            $utTimings = Join-Path $dir 'unittests.timings.txt'
+            Write-UtTimings -Results $parsedUt -Path $utTimings
+            $utLines = @([System.IO.File]::ReadAllLines($utTimings, $utf8) | Where-Object { $_ })
+            Check ($utLines.Count -eq 4) ("строк в unittests.timings.txt: {0}, ждали 4" -f $utLines.Count)
+            Check ($utLines[0].TrimStart([char]0xFEFF) -eq "ms`tstatus`tkey") ("неверный заголовок unittests.timings.txt: {0}" -f $utLines[0])
+            Check ($utLines[1] -eq "12345`tFAIL`tОМ_Пример.Долгий [Сервер]") ("первый не самый долгий тест: {0}" -f $utLines[1])
+            Check ($utLines[2] -eq "1200`tSKIP`tОМ_Пример.Пропущен [Сервер]") ("второй не 1200 мс: {0}" -f $utLines[2])
+            Check ($utLines[3] -eq "50`tOK`tОМ_Пример.Быстрый [Сервер]") ("третий не 50 мс: {0}" -f $utLines[3])
+
+            # 2) Полный прогон гейта: самопроверка до и после + модульные тесты.
+            $sb = New-Sandbox $Name -Config $unitConfig
+            $file = Add-InboxFile $sb $cfeName
+            $null = Add-UnitTestSource -Dir (Join-Path $sb 'tests')
+            $beforeTasks = @(
+                @{ key = 'Окружение/База'; title = 'Проверка окружения'; step = 'Окружение' },
+                @{ key = 'Проверка/Документ'; title = 'Проверка документа'; step = 'Проверки документов' }
+            )
+            $afterTasks = @(
+                @{ key = 'Окружение/База'; title = 'Проверка окружения'; step = 'Окружение' },
+                @{ key = 'Форма/Расширение'; title = 'Открытие формы'; step = 'Формы расширений' },
+                @{ key = 'Обмен/Узел'; title = 'Проверка обмена'; step = 'Обмены' }
+            )
+            $fake = @{
+                absent    = @('Тесты')
+                selfcheck = @(@{ tasks = $beforeTasks }, @{ tasks = $afterTasks; fingerprint = 'после' })
+                unittests = @($unitAllOk)
+            }
+            $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f $file) -Fake $fake
+            Check-Common $r; Check-Verdict $r 'GREEN' 0
+            if (-not $r.RunDir) { Check $false 'нет папки прогона'; return }
+
+            $utTxt = Join-Path $r.RunDir 'unittests.txt'
+            $utRunTimings = Join-Path $r.RunDir 'unittests.timings.txt'
+            Check (Test-Path -LiteralPath $utTxt) 'нет unittests.txt'
+            Check (Test-Path -LiteralPath $utRunTimings) 'нет unittests.timings.txt в прогоне'
+            $utTxtLines = @([System.IO.File]::ReadAllLines($utTxt, $utf8) | Where-Object { $_ })
+            Check ($utTxtLines.Count -eq 2 -and $utTxtLines[0] -match '^OK\t') ("формат эталона unittests.txt изменился: {0}" -f $utTxtLines[0])
+            $utRunLines = @([System.IO.File]::ReadAllLines($utRunTimings, $utf8) | Where-Object { $_ })
+            Check ($utRunLines.Count -eq 3 -and $utRunLines[1] -match '^\d+\tOK\t') ("в unittests.timings.txt прогона нет всех тестов: {0}" -f ($utRunLines -join ' | '))
+
+            foreach ($pair in @(@{ Label = 'before'; Expected = 2 }, @{ Label = 'after'; Expected = 3 })) {
+                $scFile = Join-Path $r.RunDir ("selfcheck-{0}.timings.txt" -f $pair.Label)
+                Check (Test-Path -LiteralPath $scFile) ("нет selfcheck-{0}.timings.txt" -f $pair.Label)
+                if (Test-Path -LiteralPath $scFile) {
+                    $scLines = @([System.IO.File]::ReadAllLines($scFile, $utf8) | Where-Object { $_ })
+                    Check ($scLines.Count -eq ($pair.Expected + 1)) ("в selfcheck-{0}.timings.txt строк {1}, ждали {2}" -f $pair.Label, $scLines.Count, ($pair.Expected + 1))
+                    Check ($scLines[0].TrimStart([char]0xFEFF) -eq "ms`tworker`tgroup`tkey`ttitle") ("заголовок selfcheck-{0}.timings.txt не тот: {1}" -f $pair.Label, $scLines[0])
+                    Check ($scLines[1] -match '^-?\d+\tw\d+\t.+\t.+\t.+$') ("формат строки selfcheck-{0}.timings.txt не тот: {1}" -f $pair.Label, $scLines[1])
+                }
+            }
+
+            # 3) Частичный junit.xml: шаг красный, но unittests.timings.txt по выполненным тестам всё равно записан.
+            Reset-FakeState $sb
+            Remove-Item -LiteralPath (Join-Path $sb 'baseline') -Recurse -Force -ErrorAction SilentlyContinue
+            $rPartial = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep' -Fake @{
+                unittests = @(@{ cases = @($unitAllOk.cases[0]) })
+            }
+            Check-Common $rPartial; Check-Verdict $rPartial 'RED' 1
+            if ($rPartial.RunDir) {
+                $partialTimings = Join-Path $rPartial.RunDir 'unittests.timings.txt'
+                Check (Test-Path -LiteralPath $partialTimings) 'при частичном jUnit unittests.timings.txt не записан'
+                if (Test-Path -LiteralPath $partialTimings) {
+                    $pLines = @([System.IO.File]::ReadAllLines($partialTimings, $utf8) | Where-Object { $_ })
+                    Check ($pLines.Count -eq 2 -and $pLines[1] -match '^\d+\tOK\tОМ_Пример\.Сложение') ("содержимое частичного unittests.timings.txt: {0}" -f ($pLines -join ' | '))
+                }
+            }
+
+            # 4) timeline.ps1: поддержка @@elapsed (точные мс), фоллбэка по @@time и топа модульных тестов.
+            $tlRun = Join-Path $sb 'runs\20261205-120000'
+            $tlBeforeTry = Join-Path $tlRun 'selfcheck-before\try1'
+            $tlAfterW2 = Join-Path $tlRun 'selfcheck-after\w2-try1'
+            New-Item -ItemType Directory -Path $tlBeforeTry, $tlAfterW2 -Force | Out-Null
+            [System.IO.File]::WriteAllLines((Join-Path $tlRun 'run.log'), [string[]]@(
+                    '12:00:00 Старт прогона',
+                    '12:01:00 Вердикт: GREEN (60 с)'
+                ), $utf8Bom)
+            [System.IO.File]::WriteAllLines((Join-Path $tlBeforeTry 'p000001.txt'), [string[]]@(
+                    '@@piece=1', '@@time=2026-12-05 12:00:01', '@@n=0', '@@key=До/Быстрый', '@@title=Быстрый до', '@@step=ГруппаДо', '@@journal'
+                ), $utf8Bom)
+            [System.IO.File]::WriteAllLines((Join-Path $tlBeforeTry 'p000002.txt'), [string[]]@(
+                    '@@piece=2', '@@time=2026-12-05 12:00:02', '@@elapsed=250', '@@n=1', '@@key=До/Фоллбэк', '@@title=Фоллбэк до', '@@step=ГруппаДо', '@@journal'
+                ), $utf8Bom)
+            [System.IO.File]::WriteAllLines((Join-Path $tlBeforeTry 'p000003.txt'), [string[]]@(
+                    '@@piece=3', '@@time=2026-12-05 12:00:07', '@@done=1', '@@journal'
+                ), $utf8Bom)
+            [System.IO.File]::WriteAllLines((Join-Path $tlAfterW2 'p000001.txt'), [string[]]@(
+                    '@@piece=1', '@@time=2026-12-05 12:00:10', '@@n=0', '@@key=После/Точный', '@@title=Точный после', '@@step=ГруппаПосле', '@@journal'
+                ), $utf8Bom)
+            [System.IO.File]::WriteAllLines((Join-Path $tlAfterW2 'p000002.txt'), [string[]]@(
+                    '@@piece=2', '@@time=2026-12-05 12:00:11', '@@elapsed=3400', '@@done=1', '@@journal'
+                ), $utf8Bom)
+            Copy-Item -LiteralPath $utTimings -Destination (Join-Path $tlRun 'unittests.timings.txt') -Force
+
+            $tlOut = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $sb 'timeline.ps1') $tlRun -Quiet 2>&1
+            Check ($LASTEXITCODE -eq 0) ("timeline.ps1 упал: {0}" -f (@($tlOut) -join ' | '))
+
+            $beforeTl = @([System.IO.File]::ReadAllLines((Join-Path $tlRun 'selfcheck-before.timings.txt'), $utf8) | Where-Object { $_ })
+            Check ($beforeTl.Count -eq 3) ("строк в selfcheck-before.timings.txt из timeline: {0}" -f $beforeTl.Count)
+            Check ($beforeTl[1] -eq "5000`tw1`tГруппаДо`tДо/Фоллбэк`tФоллбэк до") ("не сработал фоллбэк по @@time: {0}" -f $beforeTl[1])
+            Check ($beforeTl[2] -eq "250`tw1`tГруппаДо`tДо/Быстрый`tБыстрый до") ("не применился @@elapsed=250: {0}" -f $beforeTl[2])
+
+            $afterTl = @([System.IO.File]::ReadAllLines((Join-Path $tlRun 'selfcheck-after.timings.txt'), $utf8) | Where-Object { $_ })
+            Check ($afterTl.Count -eq 2 -and $afterTl[1] -eq "3400`tw2`tГруппаПосле`tПосле/Точный`tТочный после") ("не применился @@elapsed=3400 для w2: {0}" -f ($afterTl -join ' | '))
+
+            $timelineText = [System.IO.File]::ReadAllText((Join-Path $tlRun 'timeline.txt'), $utf8)
+            Check ($timelineText.Contains('Модульные тесты: самые долгие (unittests.timings.txt):') -and $timelineText.Contains('[FAIL] ОМ_Пример.Долгий [Сервер]') -and $timelineText.Contains('(12345 мс)')) 'в timeline.txt не попал топ модульных тестов'
         }
     }
 )
