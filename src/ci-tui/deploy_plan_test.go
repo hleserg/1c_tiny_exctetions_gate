@@ -9,6 +9,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/muesli/termenv"
 )
 
 func deployEvent(t *testing.T, m model, wire string) model {
@@ -266,6 +267,74 @@ func TestDeployTimingSummaryFitsNarrowWindow(t *testing.T) {
 			t.Errorf("счётчики не поместились в %d колонок: %q", m.width, line)
 		}
 	}
+}
+
+func TestDeployTimingAndStageLegend(t *testing.T) {
+	m := deployEvent(t, testModel(120, 35), `{"kind":"deployPlan","phase":"execution","nodes":[{"id":"compare","title":"Сверка","status":"done"},{"id":"load","title":"Загрузка","status":"active"},{"id":"save","title":"Запись","status":"pending"}],"done":1,"total":3,"elapsedSeconds":1895,"downtimeSeconds":895,"downtimeActive":true,"etaSeconds":815,"etaUnknown":1}`)
+	panel := ansi.Strip(m.viewPipe(32, 25))
+	checkDeployClocks(t, panel, "31 мин 35 с", "14 мин 55 с")
+	checkDeployText(t, panel, "с ожиданиями", "из них без входа", "√ готово", "● текущий", "○ впереди", "√ Сверка", "● Загрузка", "○ Запись")
+	if lipgloss.Width(panel) > 32 {
+		t.Errorf("легенда вышла за 32 колонки:\n%s", panel)
+	}
+	clockHeader := strings.Index(panel, "С начала")
+	lockStatus := strings.Index(panel, "Вход в базу временно закрыт")
+	for _, explanation := range []string{"с ожиданиями", "из них без входа"} {
+		at := strings.Index(panel, explanation)
+		if at <= clockHeader || at >= lockStatus {
+			t.Errorf("пояснение %q должно стоять возле часов:\n%s", explanation, panel)
+		}
+	}
+
+	// До появления легенды в этой панели помещалась ровно одна строка этапа.
+	short := m.viewPipe(32, 8)
+	checkDeployText(t, short, "● Загрузка", "Вход в базу временно закрыт")
+	if lipgloss.Height(short) > 8 {
+		t.Errorf("низкая панель вытеснила журнал:\n%s", short)
+	}
+}
+
+func TestDeployStageLegendANSI256(t *testing.T) {
+	previous := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.ANSI256)
+	t.Cleanup(func() { lipgloss.SetColorProfile(previous) })
+	m := deployEvent(t, testModel(120, 35), `{"kind":"deployPlan","phase":"execution","nodes":[{"id":"compare","title":"Сверка","status":"done"},{"id":"load","title":"Загрузка","status":"active"},{"id":"save","title":"Запись","status":"pending"}],"done":1,"total":3}`)
+	for _, overdue := range []bool{false, true} {
+		m.deploy.Nodes[1].Overdue = overdue
+		panel := m.viewPipe(64, 25)
+		// В панели каждый знак встречается дважды: в ключе и в строке этапа.
+		for _, marker := range []string{"38;5;42m√", "38;5;117m●", "38;5;248m○"} {
+			if got := strings.Count(panel, marker); got != 2 {
+				t.Errorf("при overdue=%t код цвета и маркер %q встретились %d раз:\n%q", overdue, marker, got, panel)
+			}
+		}
+		checkDeployText(t, panel, "√ готово", "● текущий", "○ впереди")
+		if overdue && !strings.Contains(panel, "38;5;214mЗагрузка · дольше оценки") {
+			t.Errorf("превышение оценки не выделено жёлтым:\n%q", panel)
+		}
+	}
+}
+
+func TestDeployTimingLegendFitsLongClocks(t *testing.T) {
+	m := deployEvent(t, testModel(19, 60), `{"kind":"deployPlan","phase":"execution","nodes":[{"id":"load","title":"Загрузка","status":"active"}],"total":1,"elapsedSeconds":374399,"downtimeSeconds":370738,"downtimeActive":true}`)
+	panel := ansi.Strip(m.narrowETA())
+	checkDeployText(t, panel, "С начала", "с ожиданиями", "103 ч 59 мин 59 с", "Простой базы", "из них без входа", "102 ч 58 мин 58 с", "● Загрузка")
+	if lipgloss.Width(panel) > 19 {
+		t.Errorf("таймеры с пояснениями вышли за 19 колонок:\n%s", panel)
+	}
+}
+
+func TestDeployTerminalStageLegend(t *testing.T) {
+	m := deployEvent(t, testModel(120, 35), `{"kind":"deployPlan","phase":"finished","nodes":[{"id":"load","title":"Загрузка","status":"failed"}],"total":1}`)
+	panel := ansi.Strip(m.viewPipe(32, 25))
+	checkDeployText(t, panel, "× Загрузка", "ошибка")
+	checkDeployTextAbsent(t, panel, "● текущий", "○ впереди", "√ готово")
+
+	m = deployEvent(t, testModel(120, 35), `{"kind":"deployPlan","phase":"execution","nodes":[{"id":"load","title":"Загрузка","status":"active"}],"total":1}`)
+	next, _ := m.Update(exitMsg{code: 1})
+	panel = ansi.Strip(next.(model).viewPipe(32, 25))
+	checkDeployText(t, strings.Join(strings.Fields(panel), " "), "? Загрузка", "результат неизвестен")
+	checkDeployTextAbsent(t, panel, "● текущий", "○ впереди", "√ готово")
 }
 
 func TestDeployClosedEntryAtLastSnapshot(t *testing.T) {
