@@ -5796,30 +5796,6 @@ function Get-EmptyBuildIb {
     return ''
 }
 
-function Test-EpfXmlNeedsConfigMetadata {
-    # ** Хлебников С.Ю. 20261202 Если XML выгрузки обработки ссылается на типы основной конфигурации (cfg:), сборка
-    # должна идти через основную базу; иначе обработка гарантированно собирается в локальной пустой базе за ~1 с.
-    # Игнорируем объявление пространства имён xmlns:cfg= и собственный тип внешней обработки/отчёта
-    # (cfg:ExternalDataProcessorObject.* / cfg:ExternalReportObject.*), присутствующие в каждой форме.
-    param([string]$Xml)
-    if (-not $Xml -or -not (Test-Path -LiteralPath $Xml -PathType Leaf)) { return $true }
-    $files = @(Get-Item -LiteralPath $Xml)
-    $dir = Join-Path (Split-Path -Parent $Xml) ([System.IO.Path]::GetFileNameWithoutExtension($Xml))
-    if (Test-Path -LiteralPath $dir -PathType Container) {
-        $files += @(Get-ChildItem -LiteralPath $dir -Recurse -File -Filter '*.xml')
-    }
-    foreach ($file in $files) {
-        try {
-            $text = [System.IO.File]::ReadAllText($file.FullName, [System.Text.Encoding]::UTF8)
-            if ($text.Contains('cfg:') -and [regex]::IsMatch($text, 'cfg:(?!ExternalDataProcessorObject\.|ExternalReportObject\.)[A-Za-z0-9_.\p{IsCyrillic}]+')) {
-                return $true
-            }
-        }
-        catch { return $true }
-    }
-    return $false
-}
-
 function Invoke-EmptyIbDesigner {
     param([string[]]$Command, [string]$LogName, [int]$TimeoutSec, [string]$Title = '')
     $ibDir = Get-EmptyBuildIb
