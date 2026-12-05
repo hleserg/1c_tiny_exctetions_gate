@@ -150,6 +150,7 @@ param(
     [Parameter(ParameterSetName = 'Run')]
     [string]$ActionsDir = '',
     [string]$GitCardWatchFile = '',
+    [string]$CompletedActionsFile = '',
 
     # Папка канала интерфейса ci.exe: его задаёт сам ci.exe, руками не нужен.
     [Parameter(ParameterSetName = 'Run')]
@@ -5499,6 +5500,8 @@ $checkOnly = @(Get-Setting $cfg 'CheckOnly' @() | Where-Object { $_ })
 if ($FullCheckConfig) { $checkOnly = @() }
 $fastEpfBuild = [bool](Get-Setting $cfg 'FastEpfBuild' $true)
 $useIbcmdMetaIb = [bool](Get-Setting $cfg 'UseIbcmdMetaIb' $true)
+$ibcmdExe = [string](Get-Setting $cfg 'IbcmdExe' '')
+$script:IbcmdMissingLogged = $false
 $script:MetaIbNeedsSync = $false
 $script:DetectedConfigVersion = ''
 $cacheProcessingBuilds = [bool](Get-Setting $cfg 'CacheProcessingBuilds' $true)
@@ -6003,9 +6006,175 @@ function New-GateActionsSource {
     return (Join-Path $Target 'ДействияПослеОбновления.xml')
 }
 
+function Invoke-GateActionPrecheckProcess {
+    param(
+        [string]$ConnLine,
+        [string]$Register,
+        [string]$DesignerLib,
+        [int]$TimeoutSec = 15,
+        [string]$WorkerFile = '',
+        [string]$ProgressTitle = 'Проверяю выполненные действия'
+    )
+    $tempScript = ''
+    $outFile = Join-Path ([System.IO.Path]::GetTempPath()) ('gate-actions-' + [guid]::NewGuid().ToString('N') + '.json')
+    $createdScript = $false
+    if (-not $WorkerFile) {
+        $tempScript = Join-Path ([System.IO.Path]::GetTempPath()) ('gate-actions-' + [guid]::NewGuid().ToString('N') + '.ps1')
+        $createdScript = $true
+        $workerCode = @'
+$ErrorActionPreference = 'Stop'
+$line = [Environment]::GetEnvironmentVariable('CI_GATE_ACTION_LINE', 'Process')
+$regName = [Environment]::GetEnvironmentVariable('CI_GATE_ACTION_REG', 'Process')
+$outPath = [Environment]::GetEnvironmentVariable('CI_GATE_ACTION_OUT', 'Process')
+$libPath = [Environment]::GetEnvironmentVariable('CI_GATE_ACTION_LIB', 'Process')
+. $libPath
+$connector = New-Object -ComObject V83.COMConnector
+$connection = $null
+try {
+    $connection = $connector.Connect($line)
+    $metadata = Get-WorkerMember $connection 'Metadata'
+    $registers = Get-WorkerMember $metadata 'InformationRegisters'
+    $doneIds = New-Object System.Collections.Generic.List[string]
+    if ($null -ne (Get-WorkerMember $registers 'Find' @($regName))) {
+        $text = "ВЫБРАТЬ РАЗЛИЧНЫЕ Выполненные.Действие КАК Действие ИЗ РегистрСведений.$regName КАК Выполненные"
+        $query = Get-WorkerMember $connection 'NewObject' @('Query', $text)
+        $result = Get-WorkerMember $query 'Execute' @()
+        $rows = Get-WorkerMember $result 'Select' @()
+        while (Get-WorkerMember $rows 'Next' @()) {
+            $actionId = [string](Get-WorkerMember $rows 'Действие')
+            if ($actionId) { $doneIds.Add($actionId) }
+        }
+    }
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($outPath, (ConvertTo-Json -InputObject @{ ok = $true; ids = @($doneIds.ToArray()) } -Depth 4), $utf8NoBom)
+}
+catch {
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($outPath, (ConvertTo-Json -InputObject @{ ok = $false; error = [string]$_.Exception.Message } -Depth 4), $utf8NoBom)
+    exit 1
+}
+finally {
+    foreach ($obj in @($connection, $connector)) {
+        if ($null -ne $obj -and [Runtime.InteropServices.Marshal]::IsComObject($obj)) {
+            [void][Runtime.InteropServices.Marshal]::ReleaseComObject($obj)
+        }
+    }
+}
+'@
+        [System.IO.File]::WriteAllText($tempScript, $workerCode, (New-Object System.Text.UTF8Encoding($true)))
+    }
+    else {
+        $tempScript = $WorkerFile
+    }
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = 'powershell.exe'
+    $psi.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}"' -f $tempScript
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.EnvironmentVariables['CI_GATE_ACTION_LINE'] = $ConnLine
+    $psi.EnvironmentVariables['CI_GATE_ACTION_REG'] = $Register
+    $psi.EnvironmentVariables['CI_GATE_ACTION_OUT'] = $outFile
+    $psi.EnvironmentVariables['CI_GATE_ACTION_LIB'] = $DesignerLib
+
+    $proc = $null
+    $progressShown = $false
+    $hasUiProgress = [bool](Get-Command Write-UiProgress -ErrorAction SilentlyContinue)
+    $hasUiStop = [bool](Get-Command Test-UiStop -ErrorAction SilentlyContinue)
+    $limitSec = [Math]::Max(1, $TimeoutSec)
+    if ($ProgressTitle) {
+        Write-Host ("  ...  {0}: старт в {1}, жду не дольше {2} с" -f $ProgressTitle, (Get-Date -Format 'HH:mm:ss'), $limitSec) -ForegroundColor DarkGray
+    }
+    try {
+        $proc = New-Object System.Diagnostics.Process
+        $proc.StartInfo = $psi
+        [void]$proc.Start()
+        $outTask = $proc.StandardOutput.ReadToEndAsync()
+        $errTask = $proc.StandardError.ReadToEndAsync()
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        while (-not $proc.HasExited -and $watch.Elapsed.TotalSeconds -lt $limitSec) {
+            if ($hasUiStop) { Test-UiStop }
+            if ($hasUiProgress -and $ProgressTitle) {
+                Write-UiProgress -Title $ProgressTitle -Elapsed $watch.Elapsed.TotalSeconds -Expected $limitSec -Detail ("жду до {0} с" -f $limitSec)
+                $progressShown = $true
+            }
+            Start-Sleep -Milliseconds 200
+        }
+        if (-not $proc.HasExited) {
+            try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch { }
+            try { [void]$proc.WaitForExit(2000) } catch { }
+            return [pscustomobject]@{ Ok = $false; TimedOut = $true; Done = $null; Error = ("таймаут {0} с" -f $limitSec) }
+        }
+        $proc.WaitForExit()
+        $stderrText = ''
+        try { if ($errTask.Wait(1000)) { $stderrText = [string]$errTask.Result } } catch { }
+        $null = $outTask
+        if (-not (Test-Path -LiteralPath $outFile -PathType Leaf)) {
+            $errMsg = if ($stderrText) { $stderrText.Trim() } else { "код $($proc.ExitCode)" }
+            return [pscustomobject]@{ Ok = $false; TimedOut = $false; Done = $null; Error = $errMsg }
+        }
+        $parsed = [System.IO.File]::ReadAllText($outFile, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF) | ConvertFrom-Json
+        if (-not [bool]$parsed.ok) {
+            return [pscustomobject]@{ Ok = $false; TimedOut = $false; Done = $null; Error = [string]$parsed.error }
+        }
+        $done = @{}
+        foreach ($aid in @($parsed.ids)) {
+            $s = [string]$aid
+            if ($s) { $done[$s] = $true }
+        }
+        return [pscustomobject]@{ Ok = $true; TimedOut = $false; Done = $done; Error = '' }
+    }
+    finally {
+        if ($progressShown -and (Get-Command Complete-UiProgress -ErrorAction SilentlyContinue)) {
+            try { Complete-UiProgress } catch { }
+        }
+        if ($null -ne $proc) {
+            if (-not $proc.HasExited) {
+                try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch { }
+            }
+            $proc.Dispose()
+        }
+        if ($createdScript -and $tempScript -and (Test-Path -LiteralPath $tempScript)) {
+            Remove-Item -LiteralPath $tempScript -Force -ErrorAction SilentlyContinue
+        }
+        if ($outFile -and (Test-Path -LiteralPath $outFile)) {
+            Remove-Item -LiteralPath $outFile -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 function Get-GateCompletedActions {
     param([string]$Register)
     if (-not $Register -or $Register -cnotmatch '^[\p{L}_][\p{L}\p{Nd}_]*$') { return $null }
+    if ($CompletedActionsFile -and (Test-Path -LiteralPath $CompletedActionsFile -PathType Leaf)) {
+        try {
+            $snap = [System.IO.File]::ReadAllText($CompletedActionsFile, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF) | ConvertFrom-Json
+            $snapReg = if ($snap.PSObject.Properties['register']) { [string]$snap.register } else { '' }
+            $snapBase = if ($snap.PSObject.Properties['baseKey']) { [string]$snap.baseKey } else { '' }
+            $snapUtcRaw = if ($snap.PSObject.Properties['capturedUtc']) { [string]$snap.capturedUtc } else { '' }
+            $fresh = $true
+            if ($snapUtcRaw) {
+                $parsedUtc = [DateTime]::MinValue
+                if ([DateTime]::TryParse($snapUtcRaw, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind, [ref]$parsedUtc)) {
+                    if (([DateTime]::UtcNow - $parsedUtc.ToUniversalTime()).TotalMinutes -gt 30) { $fresh = $false }
+                }
+            }
+            if ($fresh -and $snapReg -ceq $Register -and (-not $snapBase -or $snapBase -ieq $baseKey)) {
+                $done = @{}
+                foreach ($aid in @($snap.ids)) {
+                    $s = [string]$aid
+                    if ($s) { $done[$s] = $true }
+                }
+                Write-RunLog ("Выполненные действия получены из снимка GitImport: {0}" -f $done.Count)
+                return $done
+            }
+        }
+        catch {
+            Write-RunLog ("Снимок выполненных действий не прочитан ({0}), читаю из базы." -f $_.Exception.Message)
+        }
+    }
     $fakeFile = [string]$env:CI_FAKE_COM
     $v8Info = (Get-Item -LiteralPath $v8).VersionInfo
     $isReal1c = [bool]($v8Info.CompanyName -or $v8Info.ProductName)
@@ -6043,68 +6212,23 @@ function Get-GateCompletedActions {
     if ($adminUser) { $connLine += 'Usr="{0}";' -f $adminUser.Replace('"', '""') }
     if ($adminPassword) { $connLine += 'Pwd="{0}";' -f $adminPassword.Replace('"', '""') }
     if ($script:UnlockCode) { $connLine += 'UC="{0}";' -f $script:UnlockCode.Replace('"', '""') }
-    $runspace = $null
-    $ps = $null
+    $precheckTimeoutSec = [Math]::Max(1, [int](Get-Setting $cfg 'ActionsPrecheckTimeoutSec' 15))
     try {
-        $runspace = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace()
-        $runspace.ApartmentState = [System.Threading.ApartmentState]::STA
-        $runspace.Open()
-        $ps = [System.Management.Automation.PowerShell]::Create()
-        $ps.Runspace = $runspace
-        $workerScript = @'
-param($Line, $RegisterName, $DesignerLib)
-$ErrorActionPreference = 'Stop'
-. $DesignerLib
-$connector = New-Object -ComObject V83.COMConnector
-$connection = $null
-try {
-    $connection = $connector.Connect($Line)
-    $metadata = Get-WorkerMember $connection 'Metadata'
-    $registers = Get-WorkerMember $metadata 'InformationRegisters'
-    if ($null -eq (Get-WorkerMember $registers 'Find' @($RegisterName))) { return @{} }
-    $done = @{}
-    $text = "ВЫБРАТЬ РАЗЛИЧНЫЕ Выполненные.Действие КАК Действие ИЗ РегистрСведений.$RegisterName КАК Выполненные"
-    $query = Get-WorkerMember $connection 'NewObject' @('Query', $text)
-    $result = Get-WorkerMember $query 'Execute' @()
-    $rows = Get-WorkerMember $result 'Select' @()
-    while (Get-WorkerMember $rows 'Next' @()) {
-        $actionId = [string](Get-WorkerMember $rows 'Действие')
-        if ($actionId) { $done[$actionId] = $true }
-    }
-    return $done
-} finally {
-    foreach ($obj in @($connection, $connector)) {
-        if ($null -ne $obj -and [Runtime.InteropServices.Marshal]::IsComObject($obj)) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($obj) }
-    }
-}
-'@
-        $null = $ps.AddScript($workerScript).AddArgument($connLine).AddArgument($Register).AddArgument((Join-Path $Root 'delivery-designer.ps1'))
-        $async = $ps.BeginInvoke()
-        $watch = [Diagnostics.Stopwatch]::StartNew()
-        while (-not $async.IsCompleted -and $watch.Elapsed.TotalSeconds -lt 20) {
-            Test-UiStop
-            Start-Sleep -Milliseconds 100
-        }
-        if (-not $async.IsCompleted) {
-            $ps.Stop()
-            Write-RunLog 'Чтение выполненных действий перед стартом не ответило за 20 с.'
+        $res = Invoke-GateActionPrecheckProcess -ConnLine $connLine -Register $Register -DesignerLib (Join-Path $Root 'delivery-designer.ps1') -TimeoutSec $precheckTimeoutSec
+        if ($res.TimedOut) {
+            Write-RunLog ("Чтение выполненных действий перед стартом не ответило за {0} с." -f $precheckTimeoutSec)
             return $null
         }
-        $out = $ps.EndInvoke($async)
-        if ($ps.HadErrors -or $null -eq $out -or $out.Count -eq 0 -or $out[-1] -isnot [hashtable]) {
-            if ($ps.HadErrors) { Write-RunLog ('Чтение выполненных действий перед стартом: ' + ($ps.Streams.Error -join '; ')) }
+        if (-not $res.Ok) {
+            if ($res.Error) { Write-RunLog ("Чтение выполненных действий перед стартом не удалось: {0}" -f (Get-MaskedLine $res.Error)) }
             return $null
         }
-        return $out[-1]
+        return $res.Done
     }
     catch [OperationCanceledException] { throw }
     catch {
         Write-RunLog ("Чтение выполненных действий перед стартом не удалось: {0}" -f (Get-MaskedLine $_.Exception.Message))
         return $null
-    }
-    finally {
-        if ($null -ne $ps) { $ps.Dispose() }
-        if ($null -ne $runspace) { $runspace.Dispose() }
     }
 }
 
@@ -8303,23 +8427,39 @@ function Invoke-FastEpfBuild {
     $useMeta = [bool](Get-Variable -Name 'useIbcmdMetaIb' -Scope Script -ErrorAction SilentlyContinue | ForEach-Object { $_.Value })
     $v8Path = [string](Get-Variable -Name 'v8' -Scope Script -ErrorAction SilentlyContinue | ForEach-Object { $_.Value })
     if (-not $v8Path) { $v8Path = [string](Get-Variable -Name 'v8' -ErrorAction SilentlyContinue | ForEach-Object { $_.Value }) }
+    $ibcmdPath = [string](Get-Variable -Name 'ibcmdExe' -Scope Script -ErrorAction SilentlyContinue | ForEach-Object { $_.Value })
     if ($useMeta -and $v8Path -and $XmlPath -and (Get-Command Invoke-IbcmdImportEpf -ErrorAction SilentlyContinue)) {
         $ibLog = Join-Path $RunDir ('ibcmd_' + $LogName)
         if ($AllowEmptyIb) {
-            $ibEmpty = Invoke-IbcmdImportEpf -RootDir $Root -V8Exe $v8Path -XmlPath $XmlPath -OutFile $OutFile -LogPath $ibLog -TimeoutSec $TimeoutSec -UseEmptyIb
+            $ibEmpty = Invoke-IbcmdImportEpf -RootDir $Root -V8Exe $v8Path -IbcmdExe $ibcmdPath -XmlPath $XmlPath -OutFile $OutFile -LogPath $ibLog -TimeoutSec $TimeoutSec -UseEmptyIb
             if ($ibEmpty.Ok -and (Test-Path -LiteralPath $OutFile -PathType Leaf)) {
                 Write-RunLog ("{0}: собрано через ibcmd (empty-ib, {1} с)" -f $Title, $ibEmpty.Seconds)
                 return [pscustomobject]@{ ExitCode = 0; TimedOut = $false; Seconds = $ibEmpty.Seconds; Log = $ibEmpty.Log; Lines = $ibEmpty.Lines }
             }
+            if ($ibEmpty.Reason -eq 'no-ibcmd') {
+                if (-not $script:IbcmdMissingLogged) {
+                    $script:IbcmdMissingLogged = $true
+                    Write-RunLog 'ibcmd.exe не найден (искал рядом с 1cv8.exe и в каталогах 1cv8) — сборка обработок идёт через Конфигуратор; для ускорения установите компонент «Автономный сервер»'
+                }
+            }
+            elseif ($ibEmpty.Reason) {
+                Write-RunLog ("{0}: ibcmd (empty-ib) не смог собрать ({1}), переключаюсь на Конфигуратор" -f $Title, $ibEmpty.Reason)
+            }
         }
         else {
-            $ib = Invoke-IbcmdImportEpf -RootDir $Root -V8Exe $v8Path -XmlPath $XmlPath -OutFile $OutFile -LogPath $ibLog -TimeoutSec $TimeoutSec
+            $ib = Invoke-IbcmdImportEpf -RootDir $Root -V8Exe $v8Path -IbcmdExe $ibcmdPath -XmlPath $XmlPath -OutFile $OutFile -LogPath $ibLog -TimeoutSec $TimeoutSec
             if ($ib.Ok -and (Test-Path -LiteralPath $OutFile -PathType Leaf)) {
                 Write-RunLog ("{0}: собрано через ibcmd (meta-ib, {1} с)" -f $Title, $ib.Seconds)
                 return [pscustomobject]@{ ExitCode = 0; TimedOut = $false; Seconds = $ib.Seconds; Log = $ib.Log; Lines = $ib.Lines }
             }
             if ($ib.NeedsSync) { $script:MetaIbNeedsSync = $true }
-            if ($ib.Reason -and $ib.Reason -ne 'no-ibcmd') {
+            if ($ib.Reason -eq 'no-ibcmd') {
+                if (-not $script:IbcmdMissingLogged) {
+                    $script:IbcmdMissingLogged = $true
+                    Write-RunLog 'ibcmd.exe не найден (искал рядом с 1cv8.exe и в каталогах 1cv8) — сборка обработок идёт через Конфигуратор; для ускорения установите компонент «Автономный сервер»'
+                }
+            }
+            elseif ($ib.Reason) {
                 Write-RunLog ("{0}: ibcmd не смог собрать ({1}), переключаюсь на Конфигуратор" -f $Title, $ib.Reason)
             }
         }
@@ -9719,7 +9859,7 @@ for ($procIndex = 0; $procIndex -lt $kitProcessings.Count; $procIndex++) {
                     $nextBuild = Get-ProcessingBuildArgs $nextProcessing
                     $nextCache = [string](Get-Setting $nextBuild 'CachePath' '')
                     $nextCanIbcmd = $false
-                    if ($useIbcmdMetaIb -and $v8 -and (Get-Command Get-GateIbcmdPath -ErrorAction SilentlyContinue) -and (Get-GateIbcmdPath $v8)) {
+                    if ($useIbcmdMetaIb -and $v8 -and (Get-Command Get-GateIbcmdPath -ErrorAction SilentlyContinue) -and (Get-GateIbcmdPath -V8Exe $v8 -ExplicitPath $ibcmdExe)) {
                         if ($nextBuild.UseEmptyIb) {
                             $nextCanIbcmd = $true
                         }
