@@ -1712,5 +1712,175 @@ function New-ActionsKit {
                 Check ($runLog.Contains('ОбработкаТест7') -and $runLog.Contains($kitDir)) 'полные пути комплекта не сохранились в run.log'
             }
         }
+    },
+    @{
+        Name = 'gate-empty-ib-fallback-log-and-disable'
+        Text = 'сбой empty-ib пишется в отдельный .emptyib.log, сборка отходит в основную базу, а повторные попытки empty-ib в том же прогоне отключаются'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name
+            $src = Join-Path $sb 'tools\src'
+            foreach ($toolName in @('ВыполнитьПослеОбновления', 'Канарейка')) {
+                $toolEpf = Join-Path $sb ('tools\' + $toolName + '.epf')
+                if (Test-Path -LiteralPath $toolEpf) { (Get-Item -LiteralPath $toolEpf).LastWriteTime = (Get-Date).AddMinutes(-10) }
+                New-Item -ItemType Directory -Path (Join-Path $src ($toolName + '\Ext')) -Force | Out-Null
+                [System.IO.File]::WriteAllText((Join-Path $src ($toolName + '.xml')), ('<MetaDataObject><ExternalDataProcessor><Properties><Name>' + $toolName + '</Name></Properties></ExternalDataProcessor></MetaDataObject>'), $utf8)
+                [System.IO.File]::WriteAllText((Join-Path $src ($toolName + '\Ext\ObjectModule.bsl')), 'Процедура А() КонецПроцедуры', $utf8)
+            }
+            $kitDir = Join-Path $sb 'inbox\fallback-kit'
+            New-Item -ItemType Directory -Path $kitDir -Force | Out-Null
+            [System.IO.File]::WriteAllText((Join-Path $kitDir $cfeName), 'fake', $utf8Bom)
+            $pDir = Join-Path $kitDir 'БыстраяБезCfg'
+            New-Item -ItemType Directory -Path $pDir -Force | Out-Null
+            [System.IO.File]::WriteAllText((Join-Path $pDir 'БыстраяБезCfg.xml'), $epfDump.Replace('Печать', 'БыстраяБезCfg'), $utf8)
+
+            $fake = @{ designer = @(@{ match = @('/LoadExternalDataProcessorOrReportFromFiles', '\tools\empty-ib'); exit = 1; log = 'empty-ib-load-boom' }) }
+            $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -SkipChecks -SkipCanary -SkipSelfCheck -OnNotGreen Keep' -f $kitDir) -Fake $fake
+            Check-Common $r
+            Check ($r.ExitCode -in @(0, 2)) ("ожидался код возврата 0 или 2, получили {0}" -f $r.ExitCode)
+            Check-Step $r 'Собрать БыстраяБезCfg из файлов' 'OK'
+
+            $loads = Get-Calls $r @('/LoadExternalDataProcessorOrReportFromFiles')
+            $emptyLoads = @($loads | Where-Object { $_.Line.Contains('\tools\empty-ib') })
+            $mainLoads = @($loads | Where-Object { -not $_.Line.Contains('\tools\empty-ib') -and $_.Line.Contains('erp_temp_test') })
+            Check ($emptyLoads.Count -eq 1) ("ожидали ровно 1 попытку empty-ib с последующим отключением, было {0}" -f $emptyLoads.Count)
+            Check ($mainLoads.Count -ge 3) ("после отката empty-ib в основной базе собрано обработок: {0}, ждали >=3" -f $mainLoads.Count)
+
+            if ($r.RunDir) {
+                $emptyLogs = @(Get-ChildItem -LiteralPath $r.RunDir -Filter '*.emptyib.log' -Recurse)
+                Check ($emptyLogs.Count -eq 1) ("ожидали 1 файл .emptyib.log, нашли {0}" -f $emptyLogs.Count)
+                if ($emptyLogs.Count -ge 1) {
+                    $emptyText = [System.IO.File]::ReadAllText($emptyLogs[0].FullName, $utf8)
+                    Check ($emptyText.Contains('empty-ib-load-boom')) 'в .emptyib.log не сохранилась диагностика сбоя empty-ib'
+                }
+                $runLog = [System.IO.File]::ReadAllText((Join-Path $r.RunDir 'run.log'), $utf8)
+                Check ($runLog -match 'отключаю empty-ib|откат на основную базу') 'в run.log не зафиксирован откат и отключение empty-ib'
+            }
+        }
+    },
+    @{
+        Name = 'gate-selfcheck-bgworkers-args'
+        Text = 'самопроверка: при SelfCheckBgWorkers передаются bgworkers/bgmod/epfb64 первому исполнителю и bgmode=1 второму, selfcheck.b64 удаляется; на localhost настройку из config.site.psd1 отключает'
+        Run = {
+            param($Name)
+            # A) Файловая база: два исполнителя + фоновые задания.
+            $sb1 = New-Sandbox ($Name + '-file') -Config @{
+                SelfCheckWorkers = 2
+                SelfCheckSplitGroup = 'Формы расширений'
+                SelfCheckBgWorkers = 3
+                SelfCheckBgModule = 'АГБТ_ФонТест'
+            }
+            $f1 = Add-InboxFile $sb1 $cfeName
+            $r1 = Invoke-Script -Sandbox $sb1 -Arguments ('-Kit "{0}" -SkipChecks -SkipCanary -OnNotGreen Keep' -f $f1)
+            Check-Common $r1
+            Check ($r1.ExitCode -in @(0, 2)) ("ожидался код возврата 0 или 2, получили {0}" -f $r1.ExitCode)
+            Check-Step $r1 'Самопроверка до загрузки' 'OK'
+            Check-Step $r1 'Самопроверка после загрузки' 'OK'
+
+            $scCalls = Get-Calls $r1 @('selfcheck;')
+            $firstBg = @($scCalls | Where-Object { $_.Line.Contains('bgworkers=3') -and $_.Line.Contains('bgmod=АГБТ_ФонТест') -and $_.Line.Contains('epfb64=') -and -not $_.Line.Contains('bgmode=1') })
+            $secondBg = @($scCalls | Where-Object { $_.Line.Contains('split=Формы расширений') -and $_.Line.Contains('bgmode=1') -and -not $_.Line.Contains('bgworkers=') })
+            Check ($firstBg.Count -ge 1) 'первому исполнителю самопроверки не переданы bgworkers=3, bgmod и epfb64='
+            Check ($secondBg.Count -ge 1) 'второму исполнителю (split=Формы расширений) не передан bgmode=1 без bgworkers='
+            if ($r1.RunDir) {
+                $leftB64 = @(Get-ChildItem -LiteralPath $r1.RunDir -Filter 'selfcheck.b64' -Recurse -ErrorAction SilentlyContinue)
+                Check ($leftB64.Count -eq 0) ("после самопроверки остался временный файл selfcheck.b64 ({0})" -f $leftB64.Count)
+            }
+
+            # B) Сервер localhost + SelfCheckBgWorkers из config.site.psd1: ограничивается в 0.
+            $sb2 = New-Sandbox ($Name + '-local') -Config @{ File = ''; Server = 'localhost'; Base = 'erp_temp_test' }
+            [System.IO.File]::WriteAllText((Join-Path $sb2 'config.site.psd1'), (ConvertTo-Psd1 @{ SelfCheckBgWorkers = 3; SelfCheckBgModule = 'АГБТ_ФонТест' }), $utf8Bom)
+            $f2 = Add-InboxFile $sb2 $cfeName
+            $r2 = Invoke-Script -Sandbox $sb2 -Arguments ('-Kit "{0}" -SkipChecks -SkipCanary -OnNotGreen Keep' -f $f2) -Com (New-ComState)
+            Check-Common $r2
+            Check ($r2.ExitCode -in @(0, 2)) ("localhost: ожидался код возврата 0 или 2, получили {0}" -f $r2.ExitCode)
+            Check-Step $r2 'Самопроверка после загрузки' 'OK'
+
+            $scLocal = Get-Calls $r2 @('selfcheck;')
+            Check (@($scLocal | Where-Object { $_.Line -match 'bgworkers=|bgmode=1' }).Count -eq 0) 'на localhost не был отключён SelfCheckBgWorkers из config.site.psd1'
+            if ($r2.RunDir) {
+                $runLog2 = [System.IO.File]::ReadAllText((Join-Path $r2.RunDir 'run.log'), $utf8)
+                Check ($runLog2.Contains('ограничиваю SelfCheckBgWorkers (3 -> 0)')) 'в run.log нет записи об ограничении SelfCheckBgWorkers на localhost'
+            }
+        }
+    },
+    @{
+        Name = 'gate-fused-canary-actions-ok'
+        Text = 'совмещение канарейки и действий (FuseCanaryWithActions): Канарейка.epf не собирается и не запускается, actions получает canaryout=/canarywait=, оба шага OK'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name -Config @{
+                ActionsRegister = 'ВыполненныеДействия'
+                HistoryRegister = 'ИсторияЗагрузок'
+                AdminUser = 'Админ'
+                AdminPassFile = 'secrets\admin.txt'
+                PriorityCanaryUsers = @(@{ Name = 'Админ'; PassFile = 'secrets\admin.txt' })
+                FuseCanaryWithActions = $true
+            }
+            $secDir = Join-Path $sb 'secrets'
+            New-Item -ItemType Directory -Path $secDir -Force | Out-Null
+            [System.IO.File]::WriteAllText((Join-Path $secDir 'admin.txt'), 'secret', $utf8)
+            New-ActionsTemplate $sb
+            $src = Join-Path $sb 'tools\src'
+            foreach ($toolName in @('ВыполнитьПослеОбновления', 'Канарейка')) {
+                New-Item -ItemType Directory -Path (Join-Path $src ($toolName + '\Ext')) -Force | Out-Null
+                [System.IO.File]::WriteAllText((Join-Path $src ($toolName + '.xml')), ('<MetaDataObject><ExternalDataProcessor><Properties><Name>' + $toolName + '</Name></Properties></ExternalDataProcessor></MetaDataObject>'), $utf8)
+                [System.IO.File]::WriteAllText((Join-Path $src ($toolName + '\Ext\ObjectModule.bsl')), 'Процедура А() КонецПроцедуры', $utf8)
+            }
+            $kit = New-ActionsKit $sb 'kit' -Cfe -Actions @{ '20261205-01-тест' = (New-ActionText 'Тест' 'Значение = 1;') }
+            $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f $kit) -Fake @{
+                canary = @(@{ status = 'ok'; user = 'Админ' })
+                actions = @(@{ log = @('ок') })
+            }
+            Check-Common $r
+            Check-Verdict $r 'GREEN' 0
+            Check-Step $r 'Канареечный вход: Админ' 'OK'
+            Check-Step $r 'Действия после обновления' 'OK'
+            Check ((Get-Calls $r @('Канарейка')).Count -eq 0) 'при совмещении канарейки и действий Канарейка.epf не должна собираться и запускаться'
+            $actCalls = Get-Calls $r @('ENTERPRISE', 'actions;in=')
+            Check ($actCalls.Count -eq 1 -and $actCalls[0].Line.Contains('canaryout=') -and $actCalls[0].Line.Contains('canarywait=')) 'в вызове действий нет canaryout= и canarywait='
+            if ($r.RunDir) {
+                $verdict = Get-Content -LiteralPath (Join-Path $r.RunDir 'verdict.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+                Check ($null -ne $verdict.verifiedActions) 'в verdict.json отсутствует verifiedActions после совмещённого прогона'
+            }
+        }
+    },
+    @{
+        Name = 'gate-fused-canary-actions-fail-blocks-actions'
+        Text = 'совмещение канарейки и действий: неприменённое расширение в канарейке даёт FAIL канарейке и SKIP действиям (status=canary_failed) без verifiedActions'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name -Config @{
+                ActionsRegister = 'ВыполненныеДействия'
+                HistoryRegister = 'ИсторияЗагрузок'
+                AdminUser = 'Админ'
+                AdminPassFile = 'secrets\admin.txt'
+                PriorityCanaryUsers = @(@{ Name = 'Админ'; PassFile = 'secrets\admin.txt' })
+                FuseCanaryWithActions = $true
+            }
+            $secDir = Join-Path $sb 'secrets'
+            New-Item -ItemType Directory -Path $secDir -Force | Out-Null
+            [System.IO.File]::WriteAllText((Join-Path $secDir 'admin.txt'), 'secret', $utf8)
+            New-ActionsTemplate $sb
+            $src = Join-Path $sb 'tools\src'
+            foreach ($toolName in @('ВыполнитьПослеОбновления', 'Канарейка')) {
+                New-Item -ItemType Directory -Path (Join-Path $src ($toolName + '\Ext')) -Force | Out-Null
+                [System.IO.File]::WriteAllText((Join-Path $src ($toolName + '.xml')), ('<MetaDataObject><ExternalDataProcessor><Properties><Name>' + $toolName + '</Name></Properties></ExternalDataProcessor></MetaDataObject>'), $utf8)
+                [System.IO.File]::WriteAllText((Join-Path $src ($toolName + '\Ext\ObjectModule.bsl')), 'Процедура А() КонецПроцедуры', $utf8)
+            }
+            $kit = New-ActionsKit $sb 'kit' -Cfe -Actions @{ '20261205-01-тест' = (New-ActionText 'Тест' 'Значение = 1;') }
+            $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -SkipSelfCheck -OnNotGreen Keep' -f $kit) -Fake @{
+                canary = @(@{ status = 'ok'; user = 'Админ'; ext = @('Адаптация|1|NOT_APPLIED') })
+                actions = @(@{ already = @('20261205-01-тест') })
+            }
+            Check-Common $r
+            Check ($r.ExitCode -ne 0) ("при падении канарейки код возврата должен быть ненулевым, получили {0}" -f $r.ExitCode)
+            Check-Step $r 'Канареечный вход: Админ' 'FAIL'
+            Check-Step $r 'Действия после обновления' 'SKIP'
+            if ($r.RunDir) {
+                $verdict = Get-Content -LiteralPath (Join-Path $r.RunDir 'verdict.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+                Check ($null -eq $verdict.verifiedActions) 'при сбое канарейки в verdict.json не должно быть verifiedActions'
+            }
+        }
     }
 )

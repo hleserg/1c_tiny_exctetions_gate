@@ -418,7 +418,7 @@ function Start-RunPlatformProcess {
 
 function Invoke-V8 {
     # Запускает 1С и ждёт завершения не дольше таймаута. По таймауту процесс снимается.
-    param([string]$Exe, [string[]]$Arguments, [int]$TimeoutSec, [string]$Title = '')
+    param([string]$Exe, [string[]]$Arguments, [int]$TimeoutSec, [string]$Title = '', [switch]$NoStat)
 
     $argLine = $Arguments -join ' '
     $shown = [regex]::Replace([regex]::Replace($argLine, '/P"[^"]*"', '/P"***"'), '/UC"[^"]*"', '/UC"***"')
@@ -446,7 +446,7 @@ function Invoke-V8 {
 
     $seconds = [int]$watch.Elapsed.TotalSeconds
     Write-RunLog ("  код={0} таймаут={1} секунд={2}" -f $exitCode, (-not $finished), $seconds)
-    if ($Title) {
+    if ($Title -and -not $NoStat) {
         $statStatus = 'FAIL'
         if (-not $finished) { $statStatus = 'TIMEOUT' } elseif ($exitCode -eq 0) { $statStatus = 'OK' }
         Add-StatFact -Title $Title -Seconds $watch.Elapsed.TotalSeconds -Status $statStatus
@@ -5563,6 +5563,16 @@ if ($SelfCheckWorkers -gt 0) { $selfCheckWorkerCount = $SelfCheckWorkers }
 $selfCheckSplit = ([string](Get-Setting $cfg 'SelfCheckSplitGroup' '')).Trim()
 if ($selfCheckWorkerCount -lt 1 -or $selfCheckWorkerCount -gt 2) { throw "SelfCheckWorkers: допустимо 1 или 2, а стоит $selfCheckWorkerCount." }
 if (($selfCheckSplit + $SelfCheckGroup) -match '[;"]') { throw 'В SelfCheckSplitGroup и -SelfCheckGroup не должно быть точки с запятой и кавычек.' }
+$fuseCanaryWithActions = [bool](Get-Setting $cfg 'FuseCanaryWithActions' $false)
+$selfCheckBgWorkers = [int](Get-Setting $cfg 'SelfCheckBgWorkers' 0)
+if ($selfCheckBgWorkers -lt 0 -or $selfCheckBgWorkers -gt 8) { throw "SelfCheckBgWorkers: допустимо от 0 до 8, а стоит $selfCheckBgWorkers." }
+$selfCheckBgModule = ([string](Get-Setting $cfg 'SelfCheckBgModule' 'АГБТ_ФоновыйЗапускСамопроверки')).Trim()
+if ($selfCheckBgModule -match '[;"]') { throw 'В SelfCheckBgModule не должно быть точки с запятой и кавычек.' }
+$isLocalServer = ($script:Server -match '^(localhost|127\.0\.0\.1|\.)($|:)')
+if ($selfCheckBgWorkers -gt 0 -and $isLocalServer -and ($script:SiteSettingKeys -contains 'SelfCheckBgWorkers')) {
+    Write-RunLog ("Локальный сервер ({0}): ограничиваю SelfCheckBgWorkers ({1} -> 0) из-за лимита сеансов лицензии разработчика" -f $script:Server, $selfCheckBgWorkers)
+    $selfCheckBgWorkers = 0
+}
 # ** Хлебников С.Ю. 20261120 конец
 
 # Эталон самопроверки базы: записи последнего состояния, в котором не было ничего нового.
@@ -5711,8 +5721,10 @@ function Invoke-Designer {
 # Get-ToolSourceHash — в common.ps1.
 
 # ** Хлебников С.Ю. 20261202 Локальная пустая файловая база для быстрой сборки EPF/ERF (~1 с вместо ~45-60 с на сервере).
+$script:EmptyBuildIbDisabled = $false
+
 function Get-EmptyBuildIb {
-    if (-not $fastEpfBuild) { return '' }
+    if (-not $fastEpfBuild -or $script:EmptyBuildIbDisabled) { return '' }
     if ($null -ne $script:EmptyBuildIbPath) { return [string]$script:EmptyBuildIbPath }
     $ibDir = Resolve-RootPath 'tools\empty-ib'
     if ((Test-Path -LiteralPath (Join-Path $ibDir '1Cv8.1CD')) -or (Test-Path -LiteralPath (Join-Path $ibDir 'fake1c-created.txt'))) {
@@ -5723,7 +5735,7 @@ function Get-EmptyBuildIb {
         New-Item -ItemType Directory -Path $ibDir -Force | Out-Null
         $createLog = Join-Path $RunDir 'empty_ib_create.log'
         $created = Invoke-V8 -Exe $v8 -Arguments @('CREATEINFOBASE', ('File="{0}"' -f $ibDir), '/DisableStartupDialogs', '/Out', ('"{0}"' -f $createLog)) `
-            -TimeoutSec 120 -Title 'Создать локальную базу для сборки обработок'
+            -TimeoutSec 120 -Title 'Создать локальную базу для сборки обработок' -NoStat
         if ($created.ExitCode -eq 0 -and ((Test-Path -LiteralPath (Join-Path $ibDir '1Cv8.1CD')) -or (Test-Path -LiteralPath (Join-Path $ibDir 'fake1c-created.txt')))) {
             $script:EmptyBuildIbPath = $ibDir
             return $ibDir
@@ -5733,6 +5745,7 @@ function Get-EmptyBuildIb {
     catch {
         Write-RunLog ("Локальная база сборки недоступна ({0}), сборка пойдёт через основную базу" -f $_.Exception.Message)
     }
+    $script:EmptyBuildIbDisabled = $true
     $script:EmptyBuildIbPath = ''
     return ''
 }
@@ -5760,15 +5773,23 @@ function Invoke-EmptyIbDesigner {
     param([string[]]$Command, [string]$LogName, [int]$TimeoutSec, [string]$Title = '')
     $ibDir = Get-EmptyBuildIb
     if (-not $ibDir) { return $null }
-    $logPath = Join-Path $RunDir $LogName
+    $emptyLogName = [System.IO.Path]::ChangeExtension($LogName, '.emptyib.log')
+    $logPath = Join-Path $RunDir $emptyLogName
     $argList = @('DESIGNER', ('/F"{0}"' -f $ibDir), '/DisableStartupDialogs', '/DisableStartupMessages') + $Command + @('/Out', ('"{0}"' -f $logPath))
-    $result = Invoke-V8 -Exe $v8 -Arguments $argList -TimeoutSec $TimeoutSec -Title $Title
+    $result = Invoke-V8 -Exe $v8 -Arguments $argList -TimeoutSec $TimeoutSec -Title $Title -NoStat
+    $lines = @(Read-V8Log $logPath)
+    if ($result.TimedOut -or $result.ExitCode -ne 0) {
+        $why = (@($lines | Where-Object { $_ -and $_.Trim() }) | Select-Object -First 2) -join ' | '
+        if (-not $why) { $why = 'лог пуст' }
+        Write-RunLog ("Локальная база сборки не сработала (код {0}, лог {1}): {2} — отключаю empty-ib на остаток прогона" -f $result.ExitCode, $emptyLogName, $why)
+        $script:EmptyBuildIbDisabled = $true
+    }
     return [pscustomobject]@{
         ExitCode = $result.ExitCode
         TimedOut = $result.TimedOut
         Seconds  = $result.Seconds
         Log      = $logPath
-        Lines    = @(Read-V8Log $logPath)
+        Lines    = $lines
     }
 }
 # ** Хлебников С.Ю. 20261202 конец
@@ -6026,12 +6047,91 @@ function Get-GateActionsKind {
     return 'комплект'
 }
 
+function Complete-CanaryStepResult {
+    # Разбирает итог канарейки из файла outFile (обычного или совмещённого с действиями) и пишет шаг.
+    # Возвращает $true, если вход прошёл (OK или WARN без NOT_APPLIED), иначе $false (FAIL).
+    param(
+        $User,
+        [int]$UserNumber,
+        [string]$OutFile,
+        $Process = $null,
+        [double]$ElapsedSeconds = 0,
+        [bool]$FileAppeared = $false,
+        [bool]$ProcessExited = $false,
+        [int]$TimeoutSec = 300
+    )
+    $stepName = "Канареечный вход: $($User.Label)"
+    $seconds = [int]$ElapsedSeconds
+    if ($FileAppeared) {
+        $content = @(Get-Content -LiteralPath $OutFile -Encoding UTF8)
+        $statusLine = @($content | Where-Object { $_ -like 'status=*' } | Select-Object -First 1)
+        $status = ''
+        if ($statusLine.Count -gt 0) { $status = ([string]$statusLine[0]).Substring(7).Trim() }
+        $notApplied = @($content | Where-Object { $_ -like 'ext=*|NOT_APPLIED' } | ForEach-Object { ($_.Substring(4) -split '\|')[0] })
+        $activeCount = @($content | Where-Object { $_ -like 'ext=*|active' }).Count
+        $extensionError = @($content | Where-Object { $_ -like 'exterror=*' } | Select-Object -First 1)
+        $identityError = Test-GateCanaryIdentity $User $content
+        $canaryStat = 'FAIL'
+        if ($status -eq 'ok' -and -not $identityError -and $notApplied.Count -eq 0) { $canaryStat = 'OK' }
+        Add-StatFact -Title $stepName -Seconds $ElapsedSeconds -Status $canaryStat
+
+        if ($identityError) {
+            Add-StepResult -Name $stepName -Status 'FAIL' -Detail $identityError -Log $OutFile -Seconds $seconds
+            return $false
+        }
+        elseif ($status -ne 'ok') {
+            Add-StepResult -Name $stepName -Status 'FAIL' -Detail ("сеанс стартовал, но канарейка сообщила: {0}" -f ($content -join ' | ')) -Log $OutFile -Seconds $seconds
+            return $false
+        }
+        elseif ($notApplied.Count -gt 0) {
+            Add-StepResult -Name $stepName -Status 'FAIL' -Detail ("Расширения есть в базе, но не применились в сеансе: {0}. Сверь шаг «Проверка применимости» и журнал регистрации под этим пользователем." -f ($notApplied -join ', ')) -Log $OutFile -Seconds $seconds
+            return $false
+        }
+        elseif ($extensionError.Count -gt 0) {
+            Add-StepResult -Name $stepName -Status 'WARN' -Detail ("вошёл за {0} с, но применение расширений не проверено: состав расширений не прочитан ({1})" -f $seconds, ([string]$extensionError[0]).Substring(9).Trim()) -Log $OutFile -Seconds $seconds
+            return $true
+        }
+        else {
+            Add-StepResult -Name $stepName -Status 'OK' -Detail ("вошёл за {0} с, расширений в сеансе: {1}" -f $seconds, $activeCount) -Log $OutFile -Seconds $seconds
+            return $true
+        }
+    }
+    elseif ($ProcessExited) {
+        $code = if ($null -ne $Process) { $Process.ExitCode } else { 0 }
+        Add-StepResult -Name $stepName -Status 'FAIL' -Detail ("Клиент закрылся сам, результата нет (код {0}). Проверь вход под пользователем этого шага и журнал регистрации базы за время запуска." -f $code) -Seconds $seconds
+        return $false
+    }
+    else {
+        $windows = @()
+        if ($null -ne $Process) {
+            $windows = @(Save-ProcessWindows -ProcessId $Process.Id -FilePrefix (Join-Path $RunDir ("canary_{0}" -f $UserNumber)))
+            try { Stop-Process -Id $Process.Id -Force -ErrorAction Stop } catch { }
+            [System.IO.File]::WriteAllLines((Join-Path $RunDir ("canary_{0}_windows.txt" -f $UserNumber)), [string[]]$windows, $Utf8Bom)
+        }
+        if (Test-Path -LiteralPath ($OutFile + '.started')) {
+            $stage = 'обработка открылась и разобрала параметр запуска, но результат не записала'
+        }
+        else {
+            $stage = 'обработка не открылась, либо не сработал её обработчик ПриОткрытии, либо до неё не дошёл параметр запуска'
+        }
+        $detail = "За {0} с результата нет: {1}. Проверь журнал регистрации за время входа и список окон клиента canary_{2}_windows.txt." -f $TimeoutSec, $stage, $UserNumber
+        if ($windows.Count -gt 0) { $detail += (' Окна клиента: ' + ($windows -join ' | ')) }
+        Add-StepResult -Name $stepName -Status 'FAIL' -Detail $detail -Seconds $seconds
+        return $false
+    }
+}
+
 function Invoke-GateActionsStep {
     # Запуск обработки «Действия после обновления» тонким клиентом и разбор её итога: шаг «Действия после
     # обновления», журнал действий - actions\log.txt, итог обработки - actions.txt.
+    # При совмещении с канарейкой ($script:FusedCanaryActive) сначала выполняется канареечная проверка и
+    # сохраняется canary_N.txt; если она не пройдена, действия не выполняются.
     $stepName = 'Действия после обновления'
     $paramsFile = Join-Path $RunDir 'actions\params.txt'
     $outFile = Join-Path $RunDir 'actions.txt'
+    $fused = [bool]$script:FusedCanaryActive
+    $canaryOutFile = ''
+    if ($fused) { $canaryOutFile = Join-Path $RunDir ("canary_{0}.txt" -f $script:FusedCanaryIndex) }
     $commit = ''
     if ($KitSource -match '@([0-9a-fA-F]{7,40})\s*$') { $commit = $Matches[1] }
     $items = @(@($kitItems | ForEach-Object { if ($_.Version) { '{0} {1}' -f $_.Name, $_.Version } else { $_.Name } }) + @($kitProcessings | ForEach-Object { $_.Name })) -join ', '
@@ -6052,26 +6152,49 @@ function Invoke-GateActionsStep {
 
     $testedHash = (Get-FileHash -LiteralPath $script:GateActionsEpf -Algorithm SHA256).Hash
     $timeoutSec = [int](Get-Setting $cfg 'ActionsTimeoutSec' 1800)
+    if ($fused) { $timeoutSec = [Math]::Max($timeoutSec, $canaryTimeoutSec + 60) }
+    $cParam = 'actions;in={0};out={1}' -f $paramsFile, $outFile
+    if ($fused) { $cParam += (';canaryout={0};canarywait={1}' -f $canaryOutFile, $canaryWaitSec) }
     $argList = @('ENTERPRISE') + @(Get-ConnectionArgs -User $adminUser -Password $adminPassword) + @(
         '/DisableStartupDialogs', '/DisableStartupMessages',
         '/Execute', ('"{0}"' -f $script:GateActionsEpf),
-        ('/C"actions;in={0};out={1}"' -f $paramsFile, $outFile))
+        ('/C"{0}"' -f $cParam))
     $argLine = $argList -join ' '
     Write-RunLog ("> 1cv8c.exe {0}" -f (Get-MaskedLine $argLine))
-    Write-Host ("  ...  {0}: клиент запущен в {1}, жду не дольше {2} с" -f $stepName, (Get-Date -Format 'HH:mm:ss'), $timeoutSec) -ForegroundColor DarkGray
+    $progressTitle = if ($fused) { "Канареечный вход и действия" } else { $stepName }
+    Write-Host ("  ...  {0}: клиент запущен в {1}, жду не дольше {2} с" -f $progressTitle, (Get-Date -Format 'HH:mm:ss'), $timeoutSec) -ForegroundColor DarkGray
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
-    $process = Start-RunPlatformProcess -Exe $v8c -ArgumentLine $argLine -Title $stepName
+    $process = Start-RunPlatformProcess -Exe $v8c -ArgumentLine $argLine -Title $progressTitle
     $null = $process.Handle
     $appeared = $false
     while ($watch.Elapsed.TotalSeconds -lt $timeoutSec) {
         if (Test-Path -LiteralPath $outFile) { $appeared = $true; break }
         if ($process.HasExited) { break }
-        Write-UiProgress -Title $stepName -Elapsed $watch.Elapsed.TotalSeconds -Expected (Get-ExpectedStepSeconds $stepName)
+        Write-UiProgress -Title $progressTitle -Elapsed $watch.Elapsed.TotalSeconds -Expected (Get-ExpectedStepSeconds $stepName)
         Start-Sleep -Milliseconds 250
     }
     Complete-UiProgress
     if (-not $appeared -and (Test-Path -LiteralPath $outFile)) { $appeared = $true }
     $seconds = [int]$watch.Elapsed.TotalSeconds
+    $canaryOk = $true
+    if ($fused) {
+        $canaryAppeared = (Test-Path -LiteralPath $canaryOutFile)
+        if ($appeared -or $canaryAppeared) {
+            if (-not (Wait-UiProcess -Process $process -TimeoutSec 60)) { try { Stop-Process -Id $process.Id -Force -ErrorAction Stop } catch { } }
+        }
+        $phaseBeforeCanary = $script:StepPhase
+        $script:StepPhase = 'canary'
+        $canaryOk = Complete-CanaryStepResult -User $script:FusedCanaryUserObj -UserNumber $script:FusedCanaryIndex `
+            -OutFile $canaryOutFile -Process $process -ElapsedSeconds $watch.Elapsed.TotalSeconds `
+            -FileAppeared $canaryAppeared -ProcessExited ($process.HasExited) -TimeoutSec $timeoutSec
+        Set-PhaseState 'canary' 'done'
+        $script:StepPhase = $phaseBeforeCanary
+        if (-not $appeared -and -not $canaryOk) {
+            $script:FusedActionsPhaseState = 'skipped'
+            Add-StepResult -Name $stepName -Status 'SKIP' -Detail 'пропущено: канареечный вход не прошёл' -Seconds $seconds
+            return
+        }
+    }
     if (-not $appeared) {
         $exitedBeforeStop = $process.HasExited
         if (-not $exitedBeforeStop) {
@@ -6092,6 +6215,11 @@ function Invoke-GateActionsStep {
     $result = @([System.IO.File]::ReadAllLines($outFile, [System.Text.Encoding]::UTF8) | ForEach-Object { $_.TrimStart([char]0xFEFF) })
     $value = { param([string]$Key) $row = @($result | Where-Object { $_.StartsWith($Key + '=') } | Select-Object -Last 1); if ($row.Count -eq 0) { return '' }; return $row[0].Substring($Key.Length + 1) }
     $status = & $value 'status'
+    if ($status -eq 'canary_failed') {
+        $script:FusedActionsPhaseState = 'skipped'
+        Add-StepResult -Name $stepName -Status 'SKIP' -Detail 'пропущено: канареечная проверка не пройдена, действия не выполнялись' -Log $outFile -Seconds $seconds
+        return
+    }
     $register = & $value 'done-register'
     $history = & $value 'history'
     $done = New-Object System.Collections.Generic.List[string]
@@ -6942,9 +7070,9 @@ function Start-SelfCheckLane {
 function Invoke-SelfCheckLanes {
     # Самопроверка двумя исполнителями. Ответ: Sessions - сеансы первого, потом второго (как у одного исполнителя),
     # Problems, State (как у Invoke-SelfCheck), Lanes - исполнители для сверки заданий.
-    param([string]$BaseDir, [string]$Known, [string]$Title, [string]$ExchangeSetFile, [string]$Group, [string[]]$Extra)
-    $first = New-SelfCheckLane -Number 1 -Extra (@($Extra) + @(("split={0}" -f $Group), 'worker=1')) -Known $Known
-    $second = New-SelfCheckLane -Number 2 -Extra (@($Extra) + @(("split={0}" -f $Group), 'worker=2')) -Known ''
+    param([string]$BaseDir, [string]$Known, [string]$Title, [string]$ExchangeSetFile, [string]$Group, [string[]]$Extra, [string[]]$ExtraFirst = @(), [string[]]$ExtraSecond = @())
+    $first = New-SelfCheckLane -Number 1 -Extra (@($Extra) + @($ExtraFirst) + @(("split={0}" -f $Group), 'worker=1')) -Known $Known
+    $second = New-SelfCheckLane -Number 2 -Extra (@($Extra) + @($ExtraSecond) + @(("split={0}" -f $Group), 'worker=2')) -Known ''
     $lanes = @($first, $second)
     # ** Хлебников С.Ю. 20261123 В полном прогоне начинают с общей очереди независимых чтений.
     $earlyReads = ($Extra -contains 'earlyreads=1')
@@ -7182,14 +7310,25 @@ function Invoke-SelfCheck {
         # ** Хлебников С.Ю. 20261123 Два сеанса делят чтения до перехода к операциям с документами.
         $extraParts += @('earlyreads=1', 'overlapcompile=1')
     }
+    $extraFirst = @()
+    $extraSecond = @()
+    $b64TempFile = ''
+    if ($selfCheckBgWorkers -gt 0 -and -not $OnlyGroup -and (Test-Path -LiteralPath $selfCheckEpf)) {
+        New-Item -ItemType Directory -Path $baseDir -Force | Out-Null
+        $b64TempFile = Join-Path $baseDir 'selfcheck.b64'
+        [System.IO.File]::WriteAllText($b64TempFile, [Convert]::ToBase64String([System.IO.File]::ReadAllBytes($selfCheckEpf)), [System.Text.Encoding]::ASCII)
+        $extraFirst = @(("bgworkers={0}" -f $selfCheckBgWorkers), ("bgmod={0}" -f $selfCheckBgModule), ("epfb64={0}" -f $b64TempFile))
+        $extraSecond = @('bgmode=1')
+    }
     $laneRun = $null
     # ** Хлебников С.Ю. 20261120 конец
 
     Write-Host ("  ...  {0}: начато в {1}; сеанс не дольше {2} мин, без движения не дольше {3} мин" -f $Title, (Get-Date -Format 'HH:mm:ss'), [int]($selfCheckTimeoutSec / 60), [int]($selfCheckStallSec / 60)) -ForegroundColor DarkGray
 
+    try {
     # ** Хлебников С.Ю. 20261120 Два исполнителя - свой цикл сеансов (Invoke-SelfCheckLanes), сборка журнала та же.
     if ($workerCount -ge 2 -and $splitGroup) {
-        $laneRun = Invoke-SelfCheckLanes -BaseDir $baseDir -Known $Known -Title $Title -ExchangeSetFile $ExchangeSetFile -Group $splitGroup -Extra $extraParts
+        $laneRun = Invoke-SelfCheckLanes -BaseDir $baseDir -Known $Known -Title $Title -ExchangeSetFile $ExchangeSetFile -Group $splitGroup -Extra $extraParts -ExtraFirst $extraFirst -ExtraSecond $extraSecond
         foreach ($item in $laneRun.Sessions) { $sessions.Add($item) }
         foreach ($item in $laneRun.Problems) { $problems.Add($item) }
         $state = $laneRun.State
@@ -7200,7 +7339,7 @@ function Invoke-SelfCheck {
         $attempt++
         $knownNow = ''
         if ($attempt -eq 1) { $knownNow = $Known }
-        $session = Invoke-SelfCheckSession -OutDir (Join-Path $baseDir ("try{0}" -f $attempt)) -Known $knownNow -StartFrom $startFrom -Title $Title -ExchangeSetFile $ExchangeSetFile -Extra $extraParts
+        $session = Invoke-SelfCheckSession -OutDir (Join-Path $baseDir ("try{0}" -f $attempt)) -Known $knownNow -StartFrom $startFrom -Title $Title -ExchangeSetFile $ExchangeSetFile -Extra (@($extraParts) + @($extraFirst))
         $sessions.Add($session)
 
         if ($session.State -eq 'result') {
@@ -7222,6 +7361,12 @@ function Invoke-SelfCheck {
         if ($session.State -eq 'timeout' -or $session.LastN -lt 0 -or $attempt -gt $selfCheckRestarts) { $state = 'incomplete'; break }
         $startFrom = $session.LastN + 1
         Write-Host ("       {0} {1}. Перезапускаю со следующего задания" -f $what, $place) -ForegroundColor Yellow
+    }
+    }
+    finally {
+        if ($b64TempFile -and (Test-Path -LiteralPath $b64TempFile)) {
+            Remove-Item -LiteralPath $b64TempFile -Force -ErrorAction SilentlyContinue
+        }
     }
 
     # Обработка открылась, но не дошла ни до одного задания: это не «неполный прогон», а «не выполнялась».
@@ -7864,7 +8009,10 @@ function Complete-ProcessingBuild {
     Write-RunLog ("  Фоновая сборка {0}: секунд={1} ждали={2} код={3} таймаут={4}" -f $build.Title, [int]$seconds, [int]$wait.Elapsed.TotalSeconds, $code, $timedOut)
     $lines = @(Read-V8Log $build.Log)
     if ($usedEmptyIb -and (Test-EmptyIbBuildNeedsFallback -ExitCode $code -TimedOut $timedOut -Lines $lines -OutputFile $outFile)) {
-        Write-RunLog ("{0}: фоновая сборка в локальной базе не удалась, повторяю через основную базу" -f $build.Title)
+        $why = (@($lines | Where-Object { $_ -and $_.Trim() }) | Select-Object -First 2) -join ' | '
+        if (-not $why) { $why = 'лог пуст' }
+        Write-RunLog ("{0}: фоновая сборка в локальной базе не удалась (код {1}: {2}), отключаю empty-ib и повторяю через основную базу" -f $build.Title, $code, $why)
+        $script:EmptyBuildIbDisabled = $true
         return (Invoke-Designer -Command $BuildArgs.Command -LogName $BuildArgs.LogName -TimeoutSec $BuildArgs.TimeoutSec -Title $BuildArgs.Title)
     }
     if (-not $timedOut -and $code -ne 0 -and (Test-DesignerBusy $lines)) {
@@ -8573,11 +8721,19 @@ $parallelCheckConfig = ([bool](Get-Setting $cfg 'ParallelCheckConfig' $true) -an
 # Неблокирующая подсказка на старте, если CheckOnly гоняется уже N прогонов без -FullCheckConfig.
 Show-FullCheckReminder
 
-# Обработки гейта собраны не из этой поставки (обновление из GitHub их не собирает) - собрать сейчас, до первого
-# запуска самопроверки и канарейки. На комплекте из одних обработок канарейка не запускается и не пересобирается.
-Update-GateTools -SkipCanaryTool $processingOnly
 # Действия после обновления (раздел 5.24): обработка с ними собирается сейчас, пока конфигуратор ничем не занят.
 Initialize-GateActions -KitActionsDir $script:KitActionsDir
+$canaryUsers = @(Get-GateCanaryProfiles $cfg)
+$planCanary = @($canaryUsers | Where-Object { -not ($_.Mode -eq 'Missing' -and $_.Optional) })
+$fusedCanaryUser = $null
+if ($fuseCanaryWithActions -and -not $SkipCanary -and -not $processingOnly -and $script:GateActionsNeeded -and -not $script:GateActionsProblem -and $adminUser -and (Test-Path -LiteralPath $v8c)) {
+    $match = @($planCanary | Where-Object { $_.Name -eq $adminUser -and $_.Mode -in @('Password', 'LocalCredential', 'Legacy') } | Select-Object -First 1)
+    if ($match.Count -eq 1) { $fusedCanaryUser = $match[0] }
+}
+$skipCanaryTool = $processingOnly -or ($null -ne $fusedCanaryUser -and $planCanary.Count -eq 1 -and ($null -eq $script:ResumeRun -or -not $script:ResumeRun.Reused.ContainsKey('canary')))
+# Обработки гейта собраны не из этой поставки (обновление из GitHub их не собирает) - собрать сейчас, до первого
+# запуска самопроверки и канарейки. На комплекте из одних обработок или совмещённой канарейке Канарейка.epf не пересобирается.
+Update-GateTools -SkipCanaryTool $skipCanaryTool
 if ($selfCheckOff -like 'нет обработки*' -and (Test-Path -LiteralPath $selfCheckEpf)) {
     $selfCheckOff = ''
     if (-not (Test-Path -LiteralPath $v8c)) { $selfCheckOff = "нет тонкого клиента $v8c" }
@@ -8610,8 +8766,6 @@ elseif (-not $SkipChecks) {
     }
     if ([bool](Get-Setting $cfg 'RunCheckCanApply' $true)) { $planSteps.Add('Проверка применимости') }
 }
-$canaryUsers = @(Get-GateCanaryProfiles $cfg)
-$planCanary = @($canaryUsers | Where-Object { -not ($_.Mode -eq 'Missing' -and $_.Optional) })
 if ($processingOnly) { Write-RunLog 'План: комплект только из внешних обработок, канарейки нет' }
 elseif ($SkipCanary -or $planCanary.Count -eq 0) { $planSteps.Add('Канареечный вход') }
 else {
@@ -9386,6 +9540,10 @@ if ($checksState) { Set-PhaseState 'checks' $checksState }
 $canaryEpf = Resolve-RootPath ([string](Get-Setting $cfg 'CanaryEpf' 'tools\Канарейка.epf'))
 $canaryWaitSec = [int](Get-Setting $cfg 'CanaryWaitSec' 10)
 $canaryTimeoutSec = [int](Get-Setting $cfg 'CanaryTimeoutSec' 300)
+$script:FusedCanaryActive = $false
+$script:FusedCanaryIndex = 0
+$script:FusedCanaryUserObj = $null
+$script:FusedActionsPhaseState = ''
 
 $script:StepPhase = 'canary'
 $canaryState = 'done'
@@ -9406,13 +9564,11 @@ elseif (-not $proceed) {
 elseif ($canaryUsers.Count -eq 0) {
     Add-StepResult -Name 'Канареечный вход' -Status 'WARN' -Detail 'Проверка входа пропущена: в config.psd1 пустой список CanaryUsers. Укажи пользователей для проверки и повтори вход.'
 }
-elseif (-not (Test-Path -LiteralPath $canaryEpf)) {
-    Add-StepResult -Name 'Канареечный вход' -Status 'WARN' -Detail "Проверка входа пропущена. Восстанови обработку $canaryEpf из поставки гейта и повтори вход."
-}
 elseif (-not (Test-Path -LiteralPath $v8c)) {
     Add-StepResult -Name 'Канареечный вход' -Status 'WARN' -Detail "нет тонкого клиента $v8c"
 }
 else {
+    $actionsWillRun = ($script:GateActionsNeeded -and -not $script:GateActionsProblem -and -not $script:StopRun -and ($null -eq $script:ResumeRun -or -not $script:ResumeRun.Reused.ContainsKey('actions')))
     $userNumber = 0
     foreach ($user in $canaryUsers) {
         $userNumber++
@@ -9421,6 +9577,17 @@ else {
             $notice = "$stepName пропущен: нет доменной учётки или сохранённого пароля для этого входа."
             Write-Host $notice
             Write-RunLog $notice
+            continue
+        }
+        if ($actionsWillRun -and ($null -ne $fusedCanaryUser) -and ($user -eq $fusedCanaryUser)) {
+            $script:FusedCanaryActive = $true
+            $script:FusedCanaryIndex = $userNumber
+            $script:FusedCanaryUserObj = $user
+            Write-RunLog ("Канареечный вход ({0}) совмещён с шагом «Действия после обновления»" -f $user.Label)
+            continue
+        }
+        if (-not (Test-Path -LiteralPath $canaryEpf)) {
+            Add-StepResult -Name $stepName -Status 'WARN' -Detail "Проверка входа пропущена. Восстанови обработку $canaryEpf из поставки гейта и повтори вход."
             continue
         }
         try { $authArgs = @(Get-GateCanaryAuthArgs $user) }
@@ -9457,61 +9624,15 @@ else {
         }
         Complete-UiProgress
         if (-not $fileAppeared -and (Test-Path -LiteralPath $outFile)) { $fileAppeared = $true }
-
         if ($fileAppeared) {
             if (-not (Wait-UiProcess -Process $process -TimeoutSec 60)) {
                 try { Stop-Process -Id $process.Id -Force -ErrorAction Stop } catch { }
             }
-            $content = @(Get-Content -LiteralPath $outFile -Encoding UTF8)
-            $statusLine = @($content | Where-Object { $_ -like 'status=*' } | Select-Object -First 1)
-            $status = ''
-            if ($statusLine.Count -gt 0) { $status = ([string]$statusLine[0]).Substring(7).Trim() }
-            $notApplied = @($content | Where-Object { $_ -like 'ext=*|NOT_APPLIED' } | ForEach-Object { ($_.Substring(4) -split '\|')[0] })
-            $activeCount = @($content | Where-Object { $_ -like 'ext=*|active' }).Count
-            $extensionError = @($content | Where-Object { $_ -like 'exterror=*' } | Select-Object -First 1)
-            $seconds = [int]$watch.Elapsed.TotalSeconds
-            $identityError = Test-GateCanaryIdentity $user $content
-            $canaryStat = 'FAIL'
-            if ($status -eq 'ok' -and -not $identityError) { $canaryStat = 'OK' }
-            Add-StatFact -Title $stepName -Seconds $watch.Elapsed.TotalSeconds -Status $canaryStat
-
-            if ($identityError) {
-                Add-StepResult -Name $stepName -Status 'FAIL' -Detail $identityError -Log $outFile -Seconds $seconds
-            }
-            elseif ($status -ne 'ok') {
-                Add-StepResult -Name $stepName -Status 'FAIL' -Detail ("сеанс стартовал, но канарейка сообщила: {0}" -f ($content -join ' | ')) -Log $outFile -Seconds $seconds
-            }
-            elseif ($notApplied.Count -gt 0) {
-                Add-StepResult -Name $stepName -Status 'FAIL' -Detail ("Расширения есть в базе, но не применились в сеансе: {0}. Сверь шаг «Проверка применимости» и журнал регистрации под этим пользователем." -f ($notApplied -join ', ')) -Log $outFile -Seconds $seconds
-            }
-            elseif ($extensionError.Count -gt 0) {
-                # Вход удался, а применились ли расширения, неизвестно: список не прочитан. Это не OK (#17).
-                Add-StepResult -Name $stepName -Status 'WARN' -Detail ("вошёл за {0} с, но применение расширений не проверено: состав расширений не прочитан ({1})" -f $seconds, ([string]$extensionError[0]).Substring(9).Trim()) -Log $outFile -Seconds $seconds
-            }
-            else {
-                Add-StepResult -Name $stepName -Status 'OK' -Detail ("вошёл за {0} с, расширений в сеансе: {1}" -f $seconds, $activeCount) -Log $outFile -Seconds $seconds
-            }
         }
-        elseif ($process.HasExited) {
-            Add-StepResult -Name $stepName -Status 'FAIL' -Detail ("Клиент закрылся сам, результата нет (код {0}). Проверь вход под пользователем этого шага и журнал регистрации базы за время запуска." -f $process.ExitCode) -Seconds ([int]$watch.Elapsed.TotalSeconds)
-        }
-        else {
-            # Сначала снимаем окна клиента, потом закрываем его.
-            $windows = @(Save-ProcessWindows -ProcessId $process.Id -FilePrefix (Join-Path $RunDir ("canary_{0}" -f $userNumber)))
-            try { Stop-Process -Id $process.Id -Force -ErrorAction Stop } catch { }
-            [System.IO.File]::WriteAllLines((Join-Path $RunDir ("canary_{0}_windows.txt" -f $userNumber)), [string[]]$windows, $Utf8Bom)
-
-            if (Test-Path -LiteralPath ($outFile + '.started')) {
-                $stage = 'обработка открылась и разобрала параметр запуска, но результат не записала'
-            }
-            else {
-                $stage = 'обработка не открылась, либо не сработал её обработчик ПриОткрытии, либо до неё не дошёл параметр запуска'
-            }
-            $detail = "За {0} с результата нет: {1}. Проверь журнал регистрации за время входа и список окон клиента canary_{2}_windows.txt." -f $canaryTimeoutSec, $stage, $userNumber
-            if ($windows.Count -gt 0) { $detail += (' Окна клиента: ' + ($windows -join ' | ')) }
-            Add-StepResult -Name $stepName -Status 'FAIL' -Detail $detail -Seconds ([int]$watch.Elapsed.TotalSeconds)
-        }
+        $null = Complete-CanaryStepResult -User $user -UserNumber $userNumber -OutFile $outFile -Process $process `
+            -ElapsedSeconds $watch.Elapsed.TotalSeconds -FileAppeared $fileAppeared -ProcessExited ($process.HasExited) -TimeoutSec $canaryTimeoutSec
     }
+    if ($script:FusedCanaryActive) { $canaryState = '' }
 }
 if ($canaryState) { Set-PhaseState 'canary' $canaryState }
 
@@ -9539,7 +9660,10 @@ elseif ($script:GateActionsProblem) {
 elseif (-not (Test-Path -LiteralPath $v8c)) {
     Add-StepResult -Name 'Действия после обновления' -Status 'FAIL' -Detail "нет тонкого клиента ${v8c}: действия не выполнялись"
 }
-else { Invoke-GateActionsStep }
+else {
+    Invoke-GateActionsStep
+    if ($script:FusedActionsPhaseState) { $actionsState = $script:FusedActionsPhaseState }
+}
 if ($actionsState) { Set-PhaseState 'actions' $actionsState }
 
 # 5а. Выгрузка расширений в файлы и проверка правил обмена по ней (без 1С). Идёт до самопроверки «после»:
