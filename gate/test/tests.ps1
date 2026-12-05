@@ -6878,6 +6878,36 @@ $card.use = 'Отключена'
             [IO.File]::WriteAllText((Join-Path $sb 'git/ext/state.json'), (ConvertTo-Json $state -Depth 6), $utf8Bom)
             $same = Invoke-Script @git -Arguments '-GitImport -GitUnattended'
             Check ($same.ExitCode -eq 0 -and (Read-GitStateFile $sb).commit -eq $head -and -not (Read-GitStateFile $sb).pendingCommit) 'старый закрытый PR снова стал основой снимка'
+            # Подтверждение отключённой карточки через GitProcessingCardProofs работает и после переноса действия в actions/archive/.
+            $proofState = Read-GitStateFile $sb
+            $retiredFp = [string]$proofState.retiredCards.($card.ref)
+            Check ([bool]$retiredFp) 'в state.json отсутствует отпечаток отключённой карточки'
+            $actionBlob = (Get-GhFiles $gh $head)['actions/01-Архив.bsl']
+            $archivedActionCommit = New-GhCommit $gh $head @(
+                [pscustomobject]@{Path='actions/01-Архив.bsl'; Bytes=$null},
+                [pscustomobject]@{Path='actions/archive/01-Архив.bsl'; Bytes=(Get-GhBlob $gh $actionBlob)}) 'Перенести выполненное действие в архив'
+            Set-GhBranch $gh main $archivedActionCommit
+            $proofState.commit = $archivedActionCommit
+            $proofState.retiredCards = @{}
+            [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $proofState -Depth 6), $utf8Bom)
+            $proofRule = @{ Repo='owner/ext'; Ref=$card.ref; Fingerprint=$retiredFp; Action='01-Архив'; ActionBlob=$actionBlob }
+            [IO.File]::WriteAllText((Join-Path $sb 'config.site.psd1'), (ConvertTo-Psd1 @{GitProcessingCardProofs=@($proofRule)}), $utf8Bom)
+            foreach ($mode in '-GitImport -GitUnattended','-GitExport') {
+                $archSame = Invoke-Script @git -Arguments $mode
+                Check ($archSame.ExitCode -eq 0 -and ($archSame.Output -match '(загружать|выгружать) нечего') -and -not (Read-GitStateFile $sb).pendingCommit) ("архивное действие в actions/archive/ не подтвердило отключённую карточку при " + $mode)
+            }
+            # Контроль: при изменении содержимого файла в actions/archive/ proof перестаёт действовать.
+            $tamperedArchive = New-GhCommit $gh $archivedActionCommit @(
+                [pscustomobject]@{Path='actions/archive/01-Архив.bsl'; Bytes=$utf8.GetBytes('// другое содержимое')}) 'Изменить архивное действие'
+            Set-GhBranch $gh main $tamperedArchive
+            $tamperedImp = Invoke-Script @git -Arguments '-GitImport -GitUnattended'
+            Check ($tamperedImp.ExitCode -eq 0 -and [bool](Read-GitStateFile $sb).pendingCommit) 'изменённое архивное действие всё равно скрыло отключённую карточку'
+            $restoredArchiveCommit = New-GhCommit $gh $tamperedArchive @(
+                [pscustomobject]@{Path='actions/archive/01-Архив.bsl'; Bytes=(Get-GhBlob $gh $actionBlob)}) 'Вернуть архивное действие'
+            Set-GhBranch $gh main $restoredArchiveCommit
+            $proofState = Read-GitStateFile $sb
+            $proofState.commit = $restoredArchiveCommit; $proofState.pendingBranch = ''; $proofState.pendingCommit = ''; $proofState.pendingUrl = ''; $proofState.pendingNumber = 0
+            [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $proofState -Depth 6), $utf8Bom)
             $card.deleted = $true
             $card.use = 'Отключена'
             $other.title = 'Ручная настройка'

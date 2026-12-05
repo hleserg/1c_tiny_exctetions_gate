@@ -5425,7 +5425,8 @@ function Get-GitCardProof {
         if ($proof.Repo -cne $Setup.Repo -or $proof.Ref -ne $ref -or $proof.Fingerprint -cne $signature) { continue }
         if ($proof.ContainsKey('Action')) {
             if ($Row.deleted -and $Row.use -ceq 'Отключена' -and $State['actionsDone'] -contains $proof.Action -and
-                $HeadFiles['actions/' + $proof.Action + '.bsl'] -ceq $proof.ActionBlob) { return 'retired' }
+                ($HeadFiles['actions/' + $proof.Action + '.bsl'] -ceq $proof.ActionBlob -or
+                 $HeadFiles['actions/archive/' + $proof.Action + '.bsl'] -ceq $proof.ActionBlob)) { return 'retired' }
         }
         elseif ($loaded) { return 'registered' }
     }
