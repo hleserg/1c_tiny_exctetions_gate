@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -269,11 +270,44 @@ func TestDeployTimingSummaryFitsNarrowWindow(t *testing.T) {
 	}
 }
 
-func TestDeployTimingAndStageLegend(t *testing.T) {
+// Легенда должна относиться к полосе над часами. Каждый её знак должен быть виден
+// в самой полосе даже при меньшем числе знакомест, чем этапов.
+func checkDeployBar(t *testing.T, panel, percent string, labels ...string) string {
+	t.Helper()
+	lines := strings.Split(ansi.Strip(panel), "\n")
+	for i, line := range lines {
+		if !strings.HasSuffix(strings.TrimSpace(line), " "+percent) {
+			continue
+		}
+		if lipgloss.Width(line) > 32 {
+			t.Errorf("полоса с процентом шире 32 символов: %q", line)
+		}
+		end := i + 1
+		for end < len(lines) && !strings.Contains(lines[end], "С начала") {
+			end++
+		}
+		if end == len(lines) {
+			t.Fatalf("вслед за полосой отсутствуют часы:\n%s", panel)
+		}
+		legend := strings.Join(lines[i+1:end], "\n")
+		for _, label := range labels {
+			symbol, _, _ := strings.Cut(label, " ")
+			checkDeployText(t, line, symbol)
+			checkDeployText(t, legend, label)
+		}
+		checkDeployTextAbsent(t, strings.Join(lines[end:], "\n"), "√ готово", "● текущий", "○ впереди")
+		return line
+	}
+	t.Errorf("нет полосы с долей %s:\n%s", percent, panel)
+	return ""
+}
+
+func TestDeployTimingAndBarLegend(t *testing.T) {
 	m := deployEvent(t, testModel(120, 35), `{"kind":"deployPlan","phase":"execution","nodes":[{"id":"compare","title":"Сверка","status":"done"},{"id":"load","title":"Загрузка","status":"active"},{"id":"save","title":"Запись","status":"pending"}],"done":1,"total":3,"elapsedSeconds":1895,"downtimeSeconds":895,"downtimeActive":true,"etaSeconds":815,"etaUnknown":1}`)
 	panel := ansi.Strip(m.viewPipe(32, 25))
 	checkDeployClocks(t, panel, "31 мин 35 с", "14 мин 55 с")
-	checkDeployText(t, panel, "с ожиданиями", "из них без входа", "√ готово", "● текущий", "○ впереди", "√ Сверка", "● Загрузка", "○ Запись")
+	checkDeployText(t, panel, "с ожиданиями", "из них без входа", "√ Сверка", "● Загрузка", "○ Запись")
+	checkDeployBar(t, panel, "33%", "█ готово 1", "▓ сейчас 1", "░ впереди 1")
 	if lipgloss.Width(panel) > 32 {
 		t.Errorf("легенда вышла за 32 колонки:\n%s", panel)
 	}
@@ -294,21 +328,74 @@ func TestDeployTimingAndStageLegend(t *testing.T) {
 	}
 }
 
-func TestDeployStageLegendANSI256(t *testing.T) {
+func TestDeployProgressSectorsIncludeSmallStages(t *testing.T) {
+	for _, tc := range []struct {
+		total, done int
+		percent     string
+	}{{51, 29, "56%"}, {2000, 1998, "99%"}} {
+		ev := uiEvent{Kind: "deployPlan", Done: tc.done, Total: tc.total}
+		ev.Phase = "execution"
+		for i := 0; i < tc.total; i++ {
+			status := "pending"
+			switch {
+			case i < tc.done:
+				status = "done"
+			case i == tc.done:
+				status = "active"
+			}
+			id := strconv.Itoa(i + 1)
+			ev.Nodes = append(ev.Nodes, deployNode{ID: "stage-" + id, Title: "Этап " + id, Status: status})
+		}
+		panel := ask(testModel(120, 35), ev).viewPipe(32, 25)
+		bar := checkDeployBar(t, panel, tc.percent, "█ готово "+strconv.Itoa(tc.done), "▓ сейчас 1", "░ впереди "+strconv.Itoa(tc.total-tc.done-1))
+		// В полосе на 28 ячеек одиночный этап всегда виден. Проверяем длину каждого сектора.
+		readyCells := 16
+		if tc.total == 2000 {
+			readyCells = 26
+		}
+		want := strings.Repeat("█", readyCells) + "▓" + strings.Repeat("░", 27-readyCells) + " " + tc.percent
+		if bar != want {
+			t.Errorf("для %d этапов полоса %q, ожидалась %q", tc.total, bar, want)
+		}
+		if lipgloss.Width(panel) > 32 {
+			t.Errorf("легенда для %d этапов вышла за 32 колонки:\n%s", tc.total, panel)
+		}
+	}
+}
+
+func TestDeployProgressSectorsLegacySnapshot(t *testing.T) {
+	// Второй снимок содержит все строки, но их статусы расходятся со счётчиком done.
+	for _, snapshot := range []string{
+		`{"kind":"deployPlan","phase":"execution","nodes":[{"id":"load","title":"Загрузка","status":"active"}],"done":29,"total":51}`,
+		`{"kind":"deployPlan","phase":"execution","nodes":[{"id":"load","title":"Загрузка","status":"active"},{"id":"save","title":"Запись","status":"pending"}],"done":1,"total":2}`,
+	} {
+		m := deployEvent(t, testModel(120, 35), snapshot)
+		panel := m.viewPipe(32, 25)
+		done, total := m.deploy.done, m.deploy.total
+		checkDeployBar(t, panel, strconv.Itoa(done*100/total)+"%", "█ пройдено "+strconv.Itoa(done), "░ остальные "+strconv.Itoa(total-done))
+		checkDeployTextAbsent(t, panel, "▓ сейчас", "▓", "█ готово", "░ впереди")
+	}
+}
+
+func TestDeployProgressSectorsANSI256(t *testing.T) {
 	previous := lipgloss.ColorProfile()
 	lipgloss.SetColorProfile(termenv.ANSI256)
 	t.Cleanup(func() { lipgloss.SetColorProfile(previous) })
 	m := deployEvent(t, testModel(120, 35), `{"kind":"deployPlan","phase":"execution","nodes":[{"id":"compare","title":"Сверка","status":"done"},{"id":"load","title":"Загрузка","status":"active"},{"id":"save","title":"Запись","status":"pending"}],"done":1,"total":3}`)
 	for _, overdue := range []bool{false, true} {
 		m.deploy.Nodes[1].Overdue = overdue
-		panel := m.viewPipe(64, 25)
-		// В панели каждый знак встречается дважды: в ключе и в строке этапа.
-		for _, marker := range []string{"38;5;42m√", "38;5;117m●", "38;5;248m○"} {
-			if got := strings.Count(panel, marker); got != 2 {
-				t.Errorf("при overdue=%t код цвета и маркер %q встретились %d раз:\n%q", overdue, marker, got, panel)
+		panel := m.viewPipe(32, 25)
+		// Каждый цвет должен встретиться со своим символом и в полосе, и под ней.
+		bar, rest, _ := strings.Cut(panel, "%")
+		legend, _, _ := strings.Cut(rest, "С начала")
+		for _, marker := range []string{"38;5;42m█", "38;5;117m▓", "38;5;248m░"} {
+			if !strings.Contains(bar, marker) || !strings.Contains(legend, marker) {
+				t.Errorf("цвет и знак %q должны совпадать в полосе и легенде:\n%q", marker, panel)
 			}
 		}
-		checkDeployText(t, panel, "√ готово", "● текущий", "○ впереди")
+		if !strings.Contains(panel, "38;5;117m●") {
+			t.Errorf("текущий этап потерял голубой маркер:\n%q", panel)
+		}
 		if overdue && !strings.Contains(panel, "38;5;214mЗагрузка · дольше оценки") {
 			t.Errorf("превышение оценки не выделено жёлтым:\n%q", panel)
 		}
@@ -324,17 +411,19 @@ func TestDeployTimingLegendFitsLongClocks(t *testing.T) {
 	}
 }
 
-func TestDeployTerminalStageLegend(t *testing.T) {
-	m := deployEvent(t, testModel(120, 35), `{"kind":"deployPlan","phase":"finished","nodes":[{"id":"load","title":"Загрузка","status":"failed"}],"total":1}`)
+func TestDeployTerminalProgressSectors(t *testing.T) {
+	m := deployEvent(t, testModel(120, 35), `{"kind":"deployPlan","phase":"finished","nodes":[{"id":"compare","status":"done"},{"id":"optional","status":"skipped"},{"id":"load","title":"Загрузка","status":"failed"},{"id":"save","status":"notrun"}],"done":2,"total":4}`)
 	panel := ansi.Strip(m.viewPipe(32, 25))
 	checkDeployText(t, panel, "× Загрузка", "ошибка")
-	checkDeployTextAbsent(t, panel, "● текущий", "○ впереди", "√ готово")
+	checkDeployBar(t, panel, "50%", "█ готово 1", "─ пропуск 1", "× ошибка 1", "· не начато 1")
+	checkDeployTextAbsent(t, panel, "▓ сейчас", "░ впереди")
 
 	m = deployEvent(t, testModel(120, 35), `{"kind":"deployPlan","phase":"execution","nodes":[{"id":"load","title":"Загрузка","status":"active"}],"total":1}`)
 	next, _ := m.Update(exitMsg{code: 1})
 	panel = ansi.Strip(next.(model).viewPipe(32, 25))
 	checkDeployText(t, strings.Join(strings.Fields(panel), " "), "? Загрузка", "результат неизвестен")
-	checkDeployTextAbsent(t, panel, "● текущий", "○ впереди", "√ готово")
+	checkDeployBar(t, panel, "0%", "? нет итога 1")
+	checkDeployTextAbsent(t, panel, "▓ сейчас", "░ впереди")
 }
 
 func TestDeployClosedEntryAtLastSnapshot(t *testing.T) {
