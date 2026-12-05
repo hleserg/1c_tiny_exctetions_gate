@@ -2486,6 +2486,28 @@ function Original-Save-ProcessWindows {
         }
     },
     @{
+        Name = 'deploy-all-menu-processings'
+        Text = 'первый пункт упоминает выбранные обработки, только когда после него доступен их выбор'
+        Run = {
+            param($Name)
+            $old = New-PrintProcessing '1' $printOld
+            $new = New-PrintProcessing '2' $printNew
+            $label = 'Обновить все расширения из erp_temp_test в erp_base (Адаптация)'
+            foreach ($case in @(
+                @{ Name = 'same'; Temp = $old; Expected = $label }
+                @{ Name = 'changed'; Temp = $new; Expected = "$label и выбранные обработки" }
+            )) {
+                $sb = New-Sandbox ($Name + '-' + $case.Name) -Config $deployConfig
+                $com = New-ComState -TempProcessings @($case.Temp) -ProdProcessings @($old)
+                $r = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Com $com -Answers @(
+                    @{ Kind = 'one'; Header = 'Обновление erp_base'; Cancel = $true })
+                Check-DeployCommon $r
+                $menu = @($r.Output | Where-Object { $_.StartsWith('@@ui:') } | ForEach-Object { $_.Substring(5) | ConvertFrom-Json } | Where-Object { $_.kind -eq 'one' -and $_.header -eq 'Обновление erp_base' })
+                Check ($menu.Count -eq 1 -and $menu[0].items[0] -eq $case.Expected) ("ожидался первый пункт «{0}»" -f $case.Expected)
+            }
+        }
+    },
+    @{
         Name = 'deploy-all-green'
         Text = 'обновление рабочей «все»: изменённое расширение и обработка, блокировки поставлены и сняты, отчёт с разницей по обработке'
         Run = {
