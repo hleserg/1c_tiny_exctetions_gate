@@ -2525,6 +2525,8 @@ function Original-Save-ProcessWindows {
         Run = {
             param($Name)
             $sb = New-ReportingDeploySandbox $Name
+            $cfgRaw = [System.IO.File]::ReadAllText((Join-Path $sb 'config.psd1'), $utf8)
+            [System.IO.File]::WriteAllText((Join-Path $sb 'config.psd1'), ([regex]::Replace($cfgRaw, '\}\s*$', "`r`n    DeployReportProcessingDiff = 'designer'`r`n}`r`n")), $utf8Bom)
             $com = New-ComState -TempProcessings @((New-PrintProcessing '2' $printNew)) -ProdProcessings @((New-PrintProcessing '1' $printOld))
             $fake = @{ regepf = @(@{ status = 'done'; old = 'прежняя печать'; objversion = '2'; oldversion = '1' }) }
             $r = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Fake $fake -Com $com -Answers @(
@@ -3329,9 +3331,18 @@ function Original-Save-ProcessWindows {
             Reset-FakeState $sb
             $retry = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-Resume' -Com $com -Answers @($deployNameAnswer) -Fake @{canary=@(@{status='error'})}
             Check-DeployCommon $retry
-            Check ((Get-Calls $retry @('regepf;')).Count -eq 2 -and (Get-Calls $retry @('regepf;','name=Готовая')).Count -eq 0) 'должны записаться только незавершённые карточки'
-            Check ((Get-Calls $retry @('/LoadCfg')).Count -eq 0 -and (Get-Calls $retry @('/UpdateDBCfg')).Count -eq 0) 'применённое расширение установлено второй раз'
             $latest = Get-DeployRecord $sb
+            $retryBatch = Get-Calls $retry @('regepfbatch', 'manifest=')
+            $retrySingle = Get-Calls $retry @('regepf;')
+            $batchManifestRows = if ($retryBatch.Count -eq 1 -and $null -ne $latest -and (Test-Path -LiteralPath (Join-Path $latest.Dir 'epf\batch_1\manifest.tsv'))) {
+                @([System.IO.File]::ReadAllLines((Join-Path $latest.Dir 'epf\batch_1\manifest.tsv'), $utf8))
+            } else { @() }
+            $onlyIncomplete = ($retryBatch.Count -eq 1 -and $retrySingle.Count -eq 0 -and $batchManifestRows.Count -eq 2 -and
+                (@($batchManifestRows | Where-Object { $_ -match 'Готовая' }).Count -eq 0) -and
+                (@($batchManifestRows | Where-Object { $_ -match 'Повтор' }).Count -eq 1) -and
+                (@($batchManifestRows | Where-Object { $_ -match 'Осталась' }).Count -eq 1))
+            Check $onlyIncomplete 'должны записаться только незавершённые карточки'
+            Check ((Get-Calls $retry @('/LoadCfg')).Count -eq 0 -and (Get-Calls $retry @('/UpdateDBCfg')).Count -eq 0) 'применённое расширение установлено второй раз'
             Check ($latest.runId -ne $source -and $latest.outcome -eq 'checksFailed' -and $latest.resumeOf -eq $source) 'утрачена связь продолжения и исходной попытки'
             Check (-not (Test-Path -LiteralPath $preparedFile)) 'завершённая подготовка не снята после применения карточек'
             Reset-FakeState $sb
@@ -8214,6 +8225,7 @@ $tests = @($tests) + @(. (Join-Path $here 'action-target-contract.tests.ps1'))
 $tests = @($tests) + @(. (Join-Path $here 'action-archive.tests.ps1'))
 $tests = @($tests) + @(. (Join-Path $here 'deploy-optional-file.tests.ps1'))
 $tests = @($tests) + @(. (Join-Path $here 'deploy-new-processing-setup.tests.ps1'))
+$tests = @($tests) + @(. (Join-Path $here 'deploy-perf.tests.ps1'))
 # Приёмка поставок подрядчика (раздел 5.26).
 $tests = @($tests) + @(. (Join-Path $here 'delivery.tests.ps1'))
 $tests = @($tests) + @(. (Join-Path $here 'operation-report.tests.ps1'))
