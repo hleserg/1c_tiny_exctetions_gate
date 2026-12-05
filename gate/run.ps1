@@ -9241,8 +9241,8 @@ else {
     if ($prepErrors.Count -eq 0 -and $prepOthers.Count -eq 0) {
         Add-PrepLine ("в {0} других сеансов нет" -f $script:Base) 'Green'
     }
-    elseif ($prepOthers.Count -gt 0 -and $processingOnly) {
-        # Запись в справочник монопольного доступа не требует: сеансы пользователей обработкам не мешают.
+    elseif ($prepOthers.Count -gt 0 -and $processingOnly -and $script:GateActions.Count -eq 0) {
+        # Одну регистрацию обработок можно выполнять при работающих пользователях.
         Add-PrepLine ("в {0} есть сеансы: {1}; комплекту из одних обработок они не мешают" -f $script:Base, $prepOthers.Count)
     }
     elseif ($prepOthers.Count -gt 0) {
