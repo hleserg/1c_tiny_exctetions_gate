@@ -21,14 +21,14 @@
         $newProc = New-PrintProcessing '20261205.2' $printNew
         $newProc.ref = '50000000-0000-0000-0000-000000000099'
         $newProc.kind = 'Дополнительная обработка'
-        $newProc | Add-Member -NotePropertyName schedules -NotePropertyValue @(@{
+        $newProc['schedules'] = @(@{
             guid = '88000000-0000-0000-0000-000000000001'
             commandId = 'ВыгрузитьТелеметрию'
             presentation = 'Выгрузить телеметрию'
             enabled = $true
             scheduleData = '{"#",28193e3e-test}'
             scheduleText = 'каждый день; каждые 3600 секунды'
-        }) -Force
+        })
         $com1 = New-ComState -ProdHash 'h2' -TempProcessings @($newProc) -ProdProcessings @()
         $answers1 = @(
             @{Kind='one'; Header='Обновление erp_base'; Item='^Обновить все расширения'},
@@ -46,7 +46,7 @@
         }
         $res1 = Invoke-Script -Sandbox $sb1 -Script 'deploy.ps1' -Com $com1 -Fake $fakeResp1 -Answers $answers1
         Check ($res1.ExitCode -eq 0 -and $res1.Unexpected.Count -eq 0) ("сценарий new: $($res1.Unexpected -join ', ')")
-        $newMetaCalls = @(Get-Calls $res1 @('regepf;', 'newmeta='))
+        $newMetaCalls = Get-Calls $res1 @('regepf;', 'newmeta=')
         Check ($newMetaCalls.Count -eq 1) "ожидался параметр newmeta= при добавлении новой обработки, получено: $($newMetaCalls.Count)"
 
         $rec1 = Get-DeployRecord $sb1
@@ -79,7 +79,7 @@
         $fakeResp2 = @{ regepf = @(@{ status='done'; isnew='0'; ref=$newProc.ref; old=$printOld; objversion='20261205.2'; oldversion='20261205.1'; needssetup='0' }) }
         $res2 = Invoke-Script -Sandbox $sb2 -Script 'deploy.ps1' -Com $com2 -Fake $fakeResp2 -Answers $answers1
         Check ($res2.ExitCode -eq 0 -and $res2.Unexpected.Count -eq 0) ("сценарий existing: $($res2.Unexpected -join ', ')")
-        $updMetaCalls = @(Get-Calls $res2 @('newmeta='))
+        $updMetaCalls = Get-Calls $res2 @('newmeta=')
         Check ($updMetaCalls.Count -eq 0) "при обновлении существующей обработки newmeta= не должен передаваться, получено: $($updMetaCalls.Count)"
         $rec2 = Get-DeployRecord $sb2
         Check (-not (Test-Path -LiteralPath (Join-Path $rec2.Dir 'epf\Печать\new-meta.json'))) 'при обновлении существующей обработки создался лишний new-meta.json'
