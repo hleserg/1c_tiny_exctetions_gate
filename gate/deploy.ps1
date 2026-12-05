@@ -8449,7 +8449,9 @@ else {
     if ($Resume) { $mode = if ($resumeBeforeWrite) { [string]$resumeSource.mode } elseif ($resumeCardWork) { 'resume-cards' } else { 'actions' } }
     if (-not $ApplyPrepared -and -not $Resume) {
     $modeMenu = New-Object System.Collections.Generic.List[object]
-    $modeMenu.Add([pscustomobject]@{ Key = '1'; Label = ("Обновить все расширения из {0} в {1} ({2})" -f $script:TempBase, $script:ProdBase, (@($allTargets | ForEach-Object { $_.Name }) -join ', ')) })
+    $allExtensionsLabel = "Обновить все расширения из {0} в {1} ({2})" -f $script:TempBase, $script:ProdBase, (@($allTargets | ForEach-Object { $_.Name }) -join ', ')
+    if ($processingsPending.Count -gt 0) { $allExtensionsLabel += ' и выбранные обработки' }
+    $modeMenu.Add([pscustomobject]@{ Key = '1'; Label = $allExtensionsLabel })
     $modeMenu.Add([pscustomobject]@{ Key = '2'; Label = 'Обновить выбранные расширения' })
     if ($processingsPending.Count -gt 0) {
         $modeMenu.Add([pscustomobject]@{ Key = 'epf'; Label = ("Обновить только внешние обработки ({0}): без блокировок рабочей и обновления конфигурации БД" -f $processingsPending.Count) })
