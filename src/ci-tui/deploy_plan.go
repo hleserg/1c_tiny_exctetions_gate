@@ -19,13 +19,14 @@ type deployNode struct {
 }
 
 type deployPlanFields struct {
-	Phase          string       `json:"phase"`
-	Nodes          []deployNode `json:"nodes"`
-	ElapsedSeconds float64      `json:"elapsedSeconds"`
-	DowntimeActive bool         `json:"downtimeActive"`
-	ETASeconds     float64      `json:"etaSeconds"`
-	ETAUnknown     int          `json:"etaUnknown"`
-	WaitKind       string       `json:"waitKind"`
+	Phase           string       `json:"phase"`
+	Nodes           []deployNode `json:"nodes"`
+	ElapsedSeconds  float64      `json:"elapsedSeconds"`
+	DowntimeSeconds float64      `json:"downtimeSeconds"`
+	DowntimeActive  bool         `json:"downtimeActive"`
+	ETASeconds      float64      `json:"etaSeconds"`
+	ETAUnknown      int          `json:"etaUnknown"`
+	WaitKind        string       `json:"waitKind"`
 }
 
 type deployPlan struct {
@@ -145,6 +146,9 @@ func (p deployPlan) waitLabel() string {
 
 func (p deployPlan) entryStatus() string {
 	if !p.DowntimeActive {
+		if p.DowntimeSeconds > 0 {
+			return "Блокировка входа снята"
+		}
 		return ""
 	}
 	if !p.interrupted.IsZero() || p.Phase == "finished" {
@@ -239,6 +243,49 @@ func deployDuration(seconds float64) string {
 	return strings.Join(parts, " ")
 }
 
+// Время закрытого входа входит в общее время. Текущий статус под цифрами
+// показывает, продолжает ли гейт держать блокировку.
+func (p deployPlan) clockLines(width int, age float64) []string {
+	const elapsedLabel, downtimeLabel = "С начала", "Простой базы"
+	row := func(label, value string, valueStyle lipgloss.Style) string {
+		if lipgloss.Width(label+" "+value) <= width {
+			return styleMuted.Render(label) + " " + valueStyle.Render(value)
+		}
+		return wrapBlock(label, width, styleMuted) + "\n" + wrapBlock(value, width, valueStyle)
+	}
+	elapsed := deployDuration(p.ElapsedSeconds + age)
+	if !p.DowntimeActive && p.DowntimeSeconds <= 0 {
+		return []string{row(elapsedLabel, elapsed, styleBold)}
+	}
+
+	downtime := p.DowntimeSeconds
+	valueStyle := styleBold
+	if p.DowntimeActive {
+		valueStyle = styleWarnBold
+		if p.interrupted.IsZero() && p.Phase != "finished" {
+			downtime += age
+		}
+	}
+	locked := deployDuration(downtime)
+	const gap = "   "
+	left := max(lipgloss.Width(elapsedLabel), lipgloss.Width(elapsed))
+	right := max(lipgloss.Width(downtimeLabel), lipgloss.Width(locked))
+	if left+len(gap)+right <= width {
+		column := func(label string) string {
+			return label + strings.Repeat(" ", left-lipgloss.Width(label)) + gap
+		}
+		return []string{
+			styleMuted.Render(column(elapsedLabel) + downtimeLabel),
+			styleBold.Render(column(elapsed)) + valueStyle.Render(locked),
+		}
+	}
+	// Длинные показания в узком окне ставим друг под другом.
+	return []string{
+		row(elapsedLabel, elapsed, styleBold),
+		row(downtimeLabel, locked, valueStyle),
+	}
+}
+
 func (m model) viewDeployPlan(width, height int) string {
 	p := m.deploy
 	age := 0.0
@@ -257,17 +304,27 @@ func (m model) viewDeployPlan(width, height int) string {
 	} else if m.width >= minWidthForSteps && p.total > 0 {
 		lines = append(lines, m.overall.ViewAs(p.fraction())+fmt.Sprintf(" %d%%", int(100*p.fraction())))
 	}
-	add(styleDim, "Прошло с начала "+deployDuration(p.ElapsedSeconds+age))
+	for _, row := range p.clockLines(width, age) {
+		lines = append(lines, strings.Split(row, "\n")...)
+	}
 	if label := p.entryStatus(); label != "" {
-		add(styleWarn, label)
+		if p.DowntimeActive {
+			add(styleWarn, "! "+label)
+		} else {
+			add(styleMuted, label)
+		}
 	}
 	if label := p.waitLabel(); label != "" {
 		add(styleWarn, label)
 	}
 	if p.Phase != "finished" && p.interrupted.IsZero() {
 		if estimate := p.estimate(age); estimate != "" {
-			for _, line := range strings.Split(estimate, "\n") {
-				add(styleText, line)
+			for i, line := range strings.Split(estimate, "\n") {
+				if i == 0 {
+					add(styleText, line)
+				} else {
+					add(styleMuted, line)
+				}
 			}
 		}
 	}
@@ -276,6 +333,10 @@ func (m model) viewDeployPlan(width, height int) string {
 	room := height - len(lines)
 	if room <= 0 || len(p.Nodes) == 0 {
 		return strings.Join(lines, "\n")
+	}
+	if room >= 4 {
+		lines = append(lines, styleTrack.Render(strings.Repeat("─", width)))
+		room--
 	}
 	focus := p.focusNode()
 	from, to := max(0, focus-room), min(len(p.Nodes), focus+room+1)
@@ -328,7 +389,7 @@ func (n deployNode) render(width int, age float64, wait string, interrupted bool
 	seconds := n.ElapsedSeconds
 	switch n.Status {
 	case "active":
-		icon, style = "●", styleAccent
+		icon, style = "●", styleAccentBold
 		if interrupted {
 			icon, style = "?", styleWarn
 			label += " · результат неизвестен"
@@ -337,7 +398,7 @@ func (n deployNode) render(width int, age float64, wait string, interrupted bool
 			seconds += age
 		}
 	case "done":
-		icon, style = "√", styleText
+		icon, style = "√", styleMuted
 	case "failed":
 		icon, style = "×", styleBad
 		label += " · ошибка"
