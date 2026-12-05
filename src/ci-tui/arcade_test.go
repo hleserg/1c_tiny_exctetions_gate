@@ -86,6 +86,7 @@ func TestArcadeKonamiCodeEnAndRu(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := arcadeTestModel(t, 100, 32)
+			m.arcade.observeKonamiRun(uiEvent{Kind: "plan", Steps: []string{"Проверки"}}, time.Now().Add(-konamiRunDelay))
 			seq := []tea.KeyMsg{
 				{Type: tea.KeyUp}, {Type: tea.KeyUp},
 				{Type: tea.KeyDown}, {Type: tea.KeyDown},
@@ -101,10 +102,10 @@ func TestArcadeKonamiCodeEnAndRu(t *testing.T) {
 					}
 					footer := ansi.Strip(m.viewFooter())
 					if !strings.Contains(footer, wantHints[i]) {
-						t.Fatalf("шаг %d: на месте версии ждали %q, получили %q", i, wantHints[i], footer)
+						t.Fatalf("шаг %d: в подвале ждали %q, получили %q", i, wantHints[i], footer)
 					}
-					if strings.Contains(footer, "ci "+version) {
-						t.Fatalf("шаг %d: во время комбо версия должна уступать место подсказке: %q", i, footer)
+					if !strings.Contains(footer, "Версия "+version) {
+						t.Fatalf("шаг %d: во время комбо версия должна оставаться рядом с подсказкой: %q", i, footer)
 					}
 				}
 			}
@@ -116,8 +117,9 @@ func TestArcadeKonamiCodeEnAndRu(t *testing.T) {
 }
 
 func TestArcadeComboTimeoutAndBreaker(t *testing.T) {
-	// Таймаут возвращает версию на место, если человек просто прокрутил журнал стрелкой вверх.
+	// Таймаут убирает подсказку, если человек просто прокрутил журнал стрелкой вверх.
 	m := arcadeTestModel(t, 100, 32)
+	m.arcade.observeKonamiRun(uiEvent{Kind: "plan", Steps: []string{"Проверки"}}, time.Now().Add(-konamiRunDelay))
 	m, _ = sendKey(m, tea.KeyMsg{Type: tea.KeyUp})
 	if !strings.Contains(ansi.Strip(m.viewFooter()), "COMBO! жми ↑") {
 		t.Fatal("первый шаг комбо не показался в подвале")
@@ -126,7 +128,7 @@ func TestArcadeComboTimeoutAndBreaker(t *testing.T) {
 		next, _ := m.Update(tickMsg(time.Now()))
 		m = next.(model)
 	}
-	if !strings.Contains(ansi.Strip(m.viewFooter()), "ci "+version) {
+	if !strings.Contains(ansi.Strip(m.viewFooter()), "Версия "+version) {
 		t.Fatalf("после таймаута должна вернуться версия: %q", ansi.Strip(m.viewFooter()))
 	}
 
@@ -142,15 +144,15 @@ func TestArcadeComboTimeoutAndBreaker(t *testing.T) {
 		next, _ := m.Update(tickMsg(time.Now()))
 		m = next.(model)
 	}
-	if !strings.Contains(ansi.Strip(m.viewFooter()), "ci "+version) {
+	if !strings.Contains(ansi.Strip(m.viewFooter()), "Версия "+version) {
 		t.Fatalf("после COMBO BREAKER должна вернуться версия: %q", ansi.Strip(m.viewFooter()))
 	}
 }
 
 func TestArcadeFiveClicksTriggers(t *testing.T) {
-	// 1. 5 кликов по версии «ci ...» в правом нижнем углу.
+	// 1. 5 кликов по версии «Версия ...» в правом нижнем углу.
 	m := arcadeTestModel(t, 100, 32)
-	vx, vy := onScreen(t, m, "ci "+version)
+	vx, vy := onScreen(t, m, "Версия "+version)
 	for i := 0; i < 4; i++ {
 		m = mouse(m, vx+1, vy, tea.MouseButtonLeft)
 		if m.arcade.open {
