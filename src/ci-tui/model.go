@@ -76,6 +76,7 @@ type model struct {
 	logView        viewport.Model
 	follow         bool
 	prog           *progressState
+	activity       activityState // Команда оператора и время её работы между вопросами PowerShell.
 	eta            *runEta
 	deploy         *deployPlan
 	started        time.Time
@@ -123,6 +124,7 @@ func newModel(baseDir, script string, extra []string) model {
 		script:   script,
 		extra:    extra,
 		starting: true,
+		activity: activityState{title: openingActivity(script, extra), since: time.Now()},
 		follow:   true,
 		logView:  viewport.New(80, 20),
 		bar:      bar,
@@ -303,7 +305,7 @@ func (m *model) layout() {
 	if eta := m.narrowETA(); eta != "" {
 		bodyHeight -= lipgloss.Height(eta)
 	}
-	if m.prog != nil {
+	if m.prog != nil && m.dialog == nil {
 		bodyHeight -= lipgloss.Height(m.viewProgress())
 	}
 	if m.dialog != nil && m.dialog.docked() {
@@ -336,6 +338,11 @@ func (m *model) openNextDialog() {
 		ev := m.queue[0]
 		m.queue = m.queue[1:]
 		m.dialog = newDialog(ev, m.width, m.height)
+		if ev.Style == "main-menu" {
+			m.activity = activityState{}
+		} else {
+			m.activity.pause(time.Now())
+		}
 		if m.deploy != nil {
 			m.layout()
 		}
@@ -431,6 +438,18 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		switch ev.Kind {
+		case "menu-note":
+			if d := m.dialog; d != nil && d.ev.Style == "main-menu" && d.ev.ID == ev.ID {
+				d.ev.Detail = ev.Detail
+				d.keepCursorVisible()
+			} else {
+				for i := range m.queue {
+					if m.queue[i].Style == "main-menu" && m.queue[i].ID == ev.ID {
+						m.queue[i].Detail = ev.Detail
+						break
+					}
+				}
+			}
 		case "deployPlan":
 			m.receiveDeployPlan(ev)
 		case "sessions":
@@ -518,6 +537,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.dialog != nil && m.dialog.local == "" && m.dialog.ev.ID == ev.ID {
 				m.appendLine("  › вопрос снят: условие выполнилось само")
 				m.dialog = nil
+				m.activity.since = time.Now()
 				m.openNextDialog()
 				m.refreshLog()
 			}
@@ -763,6 +783,9 @@ func (m *model) finishDialog() {
 			m.appendLine("Скрипт ждёт ответа и сам не пойдёт дальше: q - остановить, k - снять процесс.")
 			m.stopAsked = time.Now().Add(-time.Minute)
 			m.notice = "ответ не дошёл до скрипта: q - остановить, k - снять процесс"
+			m.activity = activityState{}
+		} else {
+			m.resumeActivity(d)
 		}
 	}
 	if d.ev.Kind == "view" || (d.ev.Kind == "one" && d.ev.Style == "dock" && len(d.ev.Items) == 1) {
@@ -877,6 +900,7 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		// Прогон кончился: снова главное меню гейта. Esc - так же, как Enter: привычнее.
 		if !m.starting && !m.running {
 			m.starting = true
+			m.activity = activityState{title: openingActivity(m.script, m.extra), since: time.Now()}
 			m.lines = nil
 			m.entries = nil
 			m.foldHits = nil
@@ -939,7 +963,7 @@ func (m model) easterClickZone(msg tea.MouseMsg) string {
 
 func (m model) View() string {
 	if m.width == 0 {
-		return "запуск…"
+		return m.activityLabel()
 	}
 	if m.arcade != nil && m.arcade.open {
 		return m.arcade.view(m)
@@ -964,7 +988,7 @@ func (m model) View() string {
 
 func (m model) viewMain() string {
 	parts := []string{m.viewHeader(), m.viewBody()}
-	if m.prog != nil {
+	if m.prog != nil && m.dialog == nil {
 		parts = append(parts, m.viewProgress())
 	}
 	return lipgloss.JoinVertical(lipgloss.Left, parts...)
@@ -988,13 +1012,13 @@ func (m model) viewHeader() string {
 	state := ""
 	switch {
 	case m.running && m.stopSent:
-		state = styleWarn.Render(" останавливается ")
+		state = styleWarn.Render(" " + m.activityLabel() + " ")
 	case m.running && m.dialog != nil:
 		state = styleWarn.Render(" ждёт ответа ")
 	case m.running:
-		state = styleOk.Render(" " + m.spin.View() + " работает ")
+		state = styleOk.Render(" " + m.activityLabel() + " ")
 	case m.starting:
-		state = styleAccent.Render(" запускается ")
+		state = styleAccent.Render(" " + m.activityLabel() + " ")
 	case m.deploy != nil && !m.deploy.interrupted.IsZero():
 		state = styleWarn.Render(fmt.Sprintf(" итог не получен · код %d ", m.exitCode))
 	case badge != "":
