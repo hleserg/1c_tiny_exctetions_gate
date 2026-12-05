@@ -201,6 +201,7 @@ trap {
 
 $Root = $PSScriptRoot
 . (Join-Path $Root 'common.ps1')
+. (Join-Path $Root 'meta-ib.ps1')
 . (Join-Path $Root 'operation-report.ps1')
 . (Join-Path $Root 'cluster-target.ps1')
 $Utf8Bom = New-Object System.Text.UTF8Encoding($true)
@@ -1306,6 +1307,9 @@ $vendorProcessings = @(Get-Setting $cfg 'VendorProcessings' @() | Where-Object {
 $retainedVendorProcessings = @{}
 $newProcessingNotifyEmail = [string](Get-Setting $cfg 'NewProcessingNotifyEmail' '')
 $newProcessingNotifyUser = [string](Get-Setting $cfg 'NewProcessingNotifyUser' '')
+$script:UseIbcmdMetaIb = [bool](Get-Setting $cfg 'UseIbcmdMetaIb' $true)
+$script:MetaIbNeedsSync = $false
+$script:MetaIbConfigVersion = ''
 # ** Хлебников С.Ю. 20261124 конец
 $deniedFrom = [int](Get-Setting $cfg 'DeployDeniedFrom' 22)
 $deniedTo = [int](Get-Setting $cfg 'DeployDeniedTo' 2)
@@ -3106,6 +3110,20 @@ function Get-ProcessingDump {
     if (-not $File -or -not (Test-Path -LiteralPath $File)) { return '' }
     if (Test-Path -LiteralPath $Dir) { Remove-Item -LiteralPath $Dir -Recurse -Force }
     New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+    if ($script:UseIbcmdMetaIb -and $script:V8 -and (Get-Command Invoke-IbcmdExportEpf -ErrorAction SilentlyContinue)) {
+        $ibLog = Join-Path $script:RunDir ("ibcmd_epfdump_{0}.log" -f (Split-Path -Leaf $Dir))
+        $ibExport = Invoke-IbcmdExportEpf -RootDir $Root -V8Exe $script:V8 -File $File -OutDir $Dir -LogPath $ibLog -TimeoutSec $timeoutLoadSec
+        if ($ibExport.Ok) {
+            Write-RunLog ("{0}: выгружено через ibcmd (meta-ib, {1} с)" -f $Title, $ibExport.Seconds)
+            return $Dir
+        }
+        if ($ibExport.NeedsSync) { $script:MetaIbNeedsSync = $true }
+        if ($ibExport.Reason -and $ibExport.Reason -ne 'no-ibcmd') {
+            Write-RunLog ("{0}: ibcmd не смог выгрузить ({1}), переключаюсь на Конфигуратор" -f $Title, $ibExport.Reason)
+        }
+        if (Test-Path -LiteralPath $Dir) { Remove-Item -LiteralPath $Dir -Recurse -Force }
+        New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+    }
     $rootXml = Join-Path $Dir ([System.IO.Path]::GetFileNameWithoutExtension($File) + '.xml')
     $result = Invoke-Designer -BaseName $script:TempBase -Command @('/DumpExternalDataProcessorOrReportToFiles', ('"{0}"' -f $rootXml), ('"{0}"' -f $File)) `
         -LogName ("epfdump_{0}.log" -f (Split-Path -Leaf $Dir)) -TimeoutSec $timeoutLoadSec -Title $Title
@@ -3915,8 +3933,31 @@ function Update-SelfCheckEpf {
     $newFile = [System.IO.Path]::ChangeExtension($selfCheckEpf, '.new.epf')
     if (Test-Path -LiteralPath $newFile) { Remove-Item -LiteralPath $newFile -Force }
     New-Item -ItemType Directory -Path (Split-Path -Parent $selfCheckEpf) -Force | Out-Null
-    $result = Invoke-Designer -BaseName $script:TempBase -Command @('/LoadExternalDataProcessorOrReportFromFiles', ('"{0}"' -f $xml), ('"{0}"' -f $newFile)) `
-        -LogName 'build_tool_ВыполнитьПослеОбновления.log' -TimeoutSec $timeoutLoadSec -Title 'Собрать обработку самопроверки из поставки'
+    $result = $null
+    if ($script:UseIbcmdMetaIb -and $script:V8 -and (Get-Command Invoke-IbcmdImportEpf -ErrorAction SilentlyContinue)) {
+        $ibLog = Join-Path $script:RunDir 'ibcmd_build_tool_ВыполнитьПослеОбновления.log'
+        $useEmptySelfCheck = -not (Test-EpfXmlNeedsConfigMetadata -Xml $xml)
+        $ib = if ($useEmptySelfCheck) {
+            Invoke-IbcmdImportEpf -RootDir $Root -V8Exe $script:V8 -XmlPath $xml -OutFile $newFile -LogPath $ibLog -TimeoutSec $timeoutLoadSec -UseEmptyIb
+        }
+        else {
+            Invoke-IbcmdImportEpf -RootDir $Root -V8Exe $script:V8 -XmlPath $xml -OutFile $newFile -LogPath $ibLog -TimeoutSec $timeoutLoadSec
+        }
+        if ($ib.Ok -and (Test-Path -LiteralPath $newFile -PathType Leaf)) {
+            Write-RunLog ("Собрать обработку самопроверки из поставки: собрано через ibcmd ({0} с)" -f $ib.Seconds)
+            $result = [pscustomobject]@{ ExitCode = 0; TimedOut = $false; Seconds = $ib.Seconds; Log = $ib.Log; Lines = $ib.Lines }
+        }
+        else {
+            if ($ib.NeedsSync) { $script:MetaIbNeedsSync = $true }
+            if ($ib.Reason -and $ib.Reason -ne 'no-ibcmd') {
+                Write-RunLog ("Собрать обработку самопроверки из поставки: ibcmd не смог собрать ({0}), переключаюсь на Конфигуратор" -f $ib.Reason)
+            }
+        }
+    }
+    if ($null -eq $result) {
+        $result = Invoke-Designer -BaseName $script:TempBase -Command @('/LoadExternalDataProcessorOrReportFromFiles', ('"{0}"' -f $xml), ('"{0}"' -f $newFile)) `
+            -LogName 'build_tool_ВыполнитьПослеОбновления.log' -TimeoutSec $timeoutLoadSec -Title 'Собрать обработку самопроверки из поставки'
+    }
     if ($result.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $newFile)) {
         if ($RequireCurrent) { throw 'Не собрался исполнитель регистрации с проверкой версии' }
         Write-Line ("  обработка самопроверки из поставки не собралась (код {0}): {1}. Беру прежнюю." -f $result.ExitCode, $result.Text) 'Yellow'
@@ -3963,6 +4004,7 @@ function Get-BaseSnapshotData {
         $connection = $null
         $extItems = @{}
         $procFound = New-Object System.Collections.Generic.List[object]
+        $configVersion = ''
         $stage = 'подключение'
         try {
             try { $connection = $connector.Connect($Line) }
@@ -3972,6 +4014,7 @@ function Get-BaseSnapshotData {
                 throw ([string]$connectError.Message)
             }
             if ($null -eq $connection) { throw 'внешнее соединение не вернуло объект соединения' }
+            try { $configVersion = [string](& $member (& $member $connection 'Metadata') 'Version') } catch { $configVersion = '' }
 
             $stage = 'расширения'
             $manager = $null
@@ -4059,7 +4102,7 @@ function Get-BaseSnapshotData {
             [GC]::Collect()
             [GC]::WaitForPendingFinalizers()
         }
-        return [pscustomobject]@{ Extensions = $extItems; Processings = @($procFound.ToArray()) }
+        return [pscustomobject]@{ Extensions = $extItems; Processings = @($procFound.ToArray()); ConfigVersion = $configVersion }
     }
     $call = Invoke-UiBackground -ProgressTitle ("Прочитать расширения и обработки {0}" -f $BaseName) -Script $reader `
         -Arguments @((Get-ComConnectionLine $BaseName $User $Password), $Dir, $script:FakeComScript, [string]$env:CI_FAKE_COM, $excludedProcessings) `
@@ -4070,9 +4113,9 @@ function Get-BaseSnapshotData {
         if (-not $message) { $message = 'внешнее соединение ничего не вернуло' }
         if (Test-SessionLockError $message) { $message = 'Начало сеанса с информационной базой запрещено' }
         Write-RunLog ("Снимок {0} через COM не снят: {1}" -f $BaseName, $message)
-        return [pscustomobject]@{ Ok = $false; Error = $message; Extensions = @{}; Processings = @() }
+        return [pscustomobject]@{ Ok = $false; Error = $message; Extensions = @{}; Processings = @(); ConfigVersion = '' }
     }
-    return [pscustomobject]@{ Ok = $true; Error = ''; Extensions = $call.Result.Extensions; Processings = @($call.Result.Processings | Where-Object { $null -ne $_ }) }
+    return [pscustomobject]@{ Ok = $true; Error = ''; Extensions = $call.Result.Extensions; Processings = @($call.Result.Processings | Where-Object { $null -ne $_ }); ConfigVersion = [string](Get-UiField $call.Result 'ConfigVersion' '') }
 }
 # ** Хлебников С.Ю. 20261202 конец
 
@@ -4092,6 +4135,7 @@ if ($SnapshotTemp) {
             $snapshot.processings[[string]$snapProc.ObjName] = [ordered]@{ version = [string]$snapProc.Version; hash = [string]$snapProc.Hash }
         }
         $snapshot.ok = $true
+        if ($snapData.ConfigVersion) { $script:MetaIbConfigVersion = [string]$snapData.ConfigVersion }
     }
     catch {
         $snapshot.error = [string]$_.Exception.Message
@@ -4101,6 +4145,14 @@ if ($SnapshotTemp) {
         }
     }
     [System.IO.File]::WriteAllText($SnapshotTemp, (ConvertTo-Json -InputObject $snapshot -Depth 5), $Utf8Bom)
+    if ($script:UseIbcmdMetaIb -and $snapshot.ok -and (Get-Command Start-GateMetaIbBackgroundSync -ErrorAction SilentlyContinue)) {
+        try {
+            $null = Start-GateMetaIbBackgroundSync -RootDir $Root -ConfigPath $Config -ConfigVersion $script:MetaIbConfigVersion
+        }
+        catch {
+            Write-RunLog ("Фоновое обновление meta-ib не запущено: {0}" -f $_.Exception.Message)
+        }
+    }
     exit 0
 }
 # ** Хлебников С.Ю. 20261120 конец
@@ -11650,6 +11702,14 @@ catch {
 }
 finally {
     if ($null -ne $deployGuard) { $deployGuard.Dispose() }
+    if ($script:UseIbcmdMetaIb -and $script:MetaIbNeedsSync -and -not $UiStopState.Stopping -and (Get-Command Start-GateMetaIbBackgroundSync -ErrorAction SilentlyContinue)) {
+        try {
+            $null = Start-GateMetaIbBackgroundSync -RootDir $Root -ConfigPath $Config -ConfigVersion $script:MetaIbConfigVersion
+        }
+        catch {
+            Write-RunLog ("Фоновое обновление meta-ib не запущено: {0}" -f $_.Exception.Message)
+        }
+    }
     if ($script:ShowDeployStages -and $script:DeployReportOutcome -and -not $UiStopState.Stopping) {
         Close-DeployPipeline -Outcome $script:DeployReportOutcome
     }

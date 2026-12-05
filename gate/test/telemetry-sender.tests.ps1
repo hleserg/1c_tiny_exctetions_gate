@@ -485,3 +485,71 @@
         }
     }
 }
+
+
+@{
+    Name = 'telemetry-unittests-technical'
+    Text = 'Код причины и счётчики тестов без сообщений, контекста и параметров; сохраняются после перехода к вопросу'
+    Run = {
+        param($Name)
+        $sb = New-GitSandbox $Name -Extra @{RunProgressToGit=$true;RunFilesRepo='owner/ext';PublishOperations=$false}
+        $profile = Join-Path $sb 'config.psd1'
+        $settings = Import-PowerShellDataFile $profile
+        $gh = Get-FakeGh $sb
+        . (Join-Path $sb 'publish.ps1') -Config (Join-Path $sb 'unused')
+        . (Join-Path $sb 'operations.ps1')
+        . (Join-Path $sb 'unittests.ps1')
+        $op = Start-GateOperation $settings $profile 'run' -LocalOnly
+        $catalog = @([pscustomobject]@{Key='TestModule.TestMethod'},[pscustomobject]@{Key='TestModule.MissingMethod'})
+        $results = @([pscustomobject]@{Key='TestModule.TestMethod [SENSITIVE_CONTEXT] #2';Message='SENSITIVE_MESSAGE';Name='SENSITIVE_NAME';Status='FAIL'},
+                     [pscustomobject]@{Key='Person.Secret [SENSITIVE_CONTEXT]';Message='SENSITIVE_VALUE';Status='ERROR'})
+        $d = New-UtTelemetry -Code report_incomplete -Counts @{expected=3;reported=2;failed=2;missing=1;runtimeErrors=1;message='SENSITIVE_RAW'} -Catalog $catalog -Results $results -Missing @('TestModule.MissingMethod')
+        $d.testIds += @('TestModule.TestMethod [SENSITIVE_CONTEXT]', 'TestModule.Bad/Private')
+        Write-OperationEvent $op 'fail' @{title='Модульные тесты';step=2;total=3;status='FAIL';unitTests=$d}
+        Write-OperationEvent $op 'step' @{title='Карта покрытия';step=3;total=3;status='WARN'}
+        Write-OperationEvent $op 'step' @{status='waitingForOperator';waitId=[guid]::NewGuid().ToString('N');question='Продолжить?';options=@('Да','Нет')}
+        $queue = Read-OperationQueue (Get-OperationRoot $settings) (Get-OperationRoute $settings) (Get-PublishSecrets $settings '') $false
+        Send-OperationBatch $gh 'gate-runs' $queue
+        $tree = Get-GhFiles $gh (Get-GhHead $gh 'gate-runs').Sha
+        $path = 'operations/'+(Split-Path -Leaf $op.Dir)+'/'
+        $state = $utf8.GetString((Get-GhBlob $gh $tree[$path+'status.json'])) | ConvertFrom-Json
+        Check ($state.status -eq 'waitingForOperator' -and $state.unitTests.code -eq 'report_incomplete' -and $state.unitTests.failed -eq 2 -and $state.unitTests.missing -eq 1) 'потерян диагноз тестов'
+        Check ($state.unitTests.testIds.Count -eq 2 -and $state.unitTests.testIds -contains 'TestModule.TestMethod' -and $state.unitTests.testIds -contains 'TestModule.MissingMethod') 'не отфильтрованы идентификаторы'
+        foreach ($key in $tree.Keys) {
+            Check (-not ($utf8.GetString((Get-GhBlob $gh $tree[$key])) -match 'SENSITIVE_|Person\.Secret|Bad/Private')) 'в опубликованных данных есть чувствительные поля'
+        }
+        $md = $utf8.GetString((Get-GhBlob $gh $tree[$path+'status.md']))
+        Check ($md.Contains('report_incomplete') -and $md.Contains('TestModule.TestMethod')) 'диагностика отсутствует в читаемом статусе'
+    }
+}
+
+
+@{
+    Name = 'telemetry-unittests-entrypoint'
+    Text = 'Реальный вход run.ps1 с подставной 1С передаёт причину нового падения и неполного отчёта'
+    Run = {
+        param($Name)
+        $sb = New-GitSandbox $Name -Extra @{
+            Server=''; File=(Join-Path $workRoot ($Name+'\erp_temp_test')); UnitTestExtensions=@('Тесты')
+            PublishOperations=$true; RunFilesRepo='owner/ext'
+        }
+        $null = Add-UnitTestSource -Dir (Join-Path $sb 'tests')
+        $cases = @(
+            @{code='new_failure'; scenario=$unitMinusFails; ids=@('ОМ_Пример.Вычитание')},
+            @{code='report_incomplete'; scenario=@{cases=@($unitAllOk.cases[0])}; ids=@('ОМ_Пример.Вычитание')}
+        )
+        foreach ($case in $cases) {
+            $r = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep' -Fake @{absent=@('Тесты');unittests=@($case.scenario)}
+            Check-Common $r; Check-Verdict $r 'RED' 1; Check-Step $r 'Модульные тесты' 'FAIL'
+            $records = @(Get-ChildItem -LiteralPath (Join-Path $sb 'deploy\operations') -Recurse -File -ErrorAction SilentlyContinue |
+                Where-Object Name -match '^\d+-fail\.json(?:\.sent)?$' | ForEach-Object { [IO.File]::ReadAllText($_.FullName) | ConvertFrom-Json })
+            $match = @($records | Where-Object { $_.PSObject.Properties['unitTests'] -and $_.unitTests.code -eq $case.code })
+            Check ($match.Count -gt 0) ('нет события '+$case.code)
+            if ($match.Count -gt 0) {
+                $u = $match[-1].unitTests
+                Check ($u.testIds -contains $case.ids[0]) ('нет технического ключа '+$case.code)
+                Check (-not (($u | ConvertTo-Json -Depth 5) -match 'ожидали 2|Сервер|Вычитание двух чисел')) 'текст ошибки/контекст попал в телеметрию'
+            }
+        }
+    }
+}

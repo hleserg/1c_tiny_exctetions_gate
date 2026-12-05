@@ -266,6 +266,7 @@ trap {
 
 $Root = $PSScriptRoot
 . (Join-Path $Root 'common.ps1')
+. (Join-Path $Root 'meta-ib.ps1')
 . (Join-Path $Root 'cluster-target.ps1')
 . (Join-Path $Root 'operation-report.ps1')
 . (Join-Path $Root 'operations.ps1')
@@ -608,7 +609,8 @@ function Add-StepResult {
         [string]$Log = '',
         [int]$Seconds = 0,
         # Шаг взят готовым из прежнего прогона (продолжение с упавшего шага): имя прогона, где он выполнялся.
-        [string]$From = ''
+        [string]$From = '',
+        [hashtable]$UnitTests
     )
     Test-UiStop
     # phase - этап прогона, к которому относится шаг: по этапам продолжение берёт шаги готовыми.
@@ -623,7 +625,7 @@ function Add-StepResult {
         from    = $From
     }
     $script:Steps.Add($step)
-    Write-UiTelemetryResult -Title $Name -Status $Status -Seconds $Seconds
+    Write-UiTelemetryResult -Title $Name -Status $Status -Seconds $Seconds -UnitTests $UnitTests
     if ($script:StepsLogPath) {
         try { [System.IO.File]::AppendAllText($script:StepsLogPath, ((ConvertTo-Json -InputObject $step -Compress -Depth 3) + "`r`n"), $Utf8Bom) } catch { }
     }
@@ -4577,7 +4579,7 @@ function Invoke-UtStep {
     $catalogs = Get-UtCatalogs
     if ($catalogs.Count -eq 0) {
         # Выгрузки тестовых расширений нет: в базе их нет (и файлов тоже) или выгрузка не удалась (об этом - свой шаг выше).
-        Add-StepResult -Name $StepName -Status 'WARN' -Detail ("в {0} нет тестовых расширений {1} (или они не выгрузились): тесты не прогнаны. Файлы тестов - {2}\<имя>" -f $baseKey, ($unitTestExtensions -join ', '), $unitTestsDir)
+        Add-StepResult -Name $StepName -Status 'WARN' -Detail ("в {0} нет тестовых расширений {1} (или они не выгрузились): тесты не прогнаны. Файлы тестов - {2}\<имя>" -f $baseKey, ($unitTestExtensions -join ', '), $unitTestsDir) -UnitTests (New-UtTelemetry -Code catalog_missing)
         return
     }
     $known = New-Object System.Collections.Generic.List[object]
@@ -4591,7 +4593,7 @@ function Invoke-UtStep {
     if ($Filter) { $whitelist = @($Filter) }
     elseif ($disabled.Count -gt 0) { $whitelist = @($known | Where-Object { -not $_.Disabled -and $_.Registered } | ForEach-Object { $_.Key }) }
     if (($Filter -or $disabled.Count -gt 0) -and $whitelist.Count -eq 0) {
-        Add-StepResult -Name $StepName -Status 'OK' -Detail ("запускать нечего: все тесты выключены (@Выключен), выключено {0}" -f $disabled.Count)
+        Add-StepResult -Name $StepName -Status 'OK' -Detail ("запускать нечего: все тесты выключены (@Выключен), выключено {0}" -f $disabled.Count) -UnitTests (New-UtTelemetry -Code all_disabled -Counts @{disabled=$disabled.Count})
         return
     }
     $session = Invoke-UtSession -OutDir $outDir -Tests $whitelist -Title $StepName
@@ -4630,7 +4632,7 @@ function Invoke-UtStep {
         switch ($session.State) {
             'nostart' {
                 if (Test-UtEngineMissing) {
-                    Add-StepResult -Name $StepName -Status 'WARN' -Detail ("в {0} нет расширения {1} (движок YAxUnit ставится руками, см. readme.txt): тесты не прогнаны" -f $baseKey, $unitTestEngine) -Seconds $session.Seconds
+                    Add-StepResult -Name $StepName -Status 'WARN' -Detail ("в {0} нет расширения {1} (движок YAxUnit ставится руками, см. readme.txt): тесты не прогнаны" -f $baseKey, $unitTestEngine) -Seconds $session.Seconds -UnitTests (New-UtTelemetry -Code engine_missing)
                     return
                 }
                 $text = 'За {0} с YAxUnit не создал yaxunit.log. Проверь вход тонким клиентом в {2}, подключение расширения {1} и путь к unittests\yaxunit.json в run.log{3}.' -f $session.Seconds, $unitTestEngine, $baseKey, $windowsText
@@ -4638,17 +4640,20 @@ function Invoke-UtStep {
             'exited' { $text = 'Клиент закрылся без итога YAxUnit (код {0}). Последнее в yaxunit.log: {1}{2}. Сверь unittests\yaxunit.log и журнал регистрации 1С, затем повтори модульные тесты.' -f $session.ExitCode, $diag, $firstLogNote }
             default { $text = 'За {0} с YAxUnit не завершил тесты (UnitTestTimeoutMin){1}. Последнее в yaxunit.log: {2}. Проверь выполнение в журнале регистрации 1С.' -f $session.Seconds, $windowsText, $diag }
         }
-        Add-StepResult -Name $StepName -Status 'FAIL' -Detail $text -Log $session.Log -Seconds $session.Seconds
+        $code = switch ($session.State) { 'nostart' { 'client_no_start' }; 'exited' { 'client_exited' }; default { 'timeout' } }
+        $counts = @{}
+        if ($session.State -eq 'exited' -and $null -ne $session.ExitCode) { $counts.exitCode = $session.ExitCode }
+        Add-StepResult -Name $StepName -Status 'FAIL' -Detail $text -Log $session.Log -Seconds $session.Seconds -UnitTests (New-UtTelemetry -Code $code -Counts $counts)
         return
     }
     if (-not (Test-Path -LiteralPath $session.Junit)) {
-        Add-StepResult -Name $StepName -Status 'FAIL' -Detail ("YAxUnit записал код {0}, но отчёта jUnit нет: {1}. Проверь запись файла по журналу unittests\yaxunit.log и повтори модульные тесты." -f $session.Code, $session.Junit) -Log $session.Log -Seconds $session.Seconds
+        Add-StepResult -Name $StepName -Status 'FAIL' -Detail ("YAxUnit записал код {0}, но отчёта jUnit нет: {1}. Проверь запись файла по журналу unittests\yaxunit.log и повтори модульные тесты." -f $session.Code, $session.Junit) -Log $session.Log -Seconds $session.Seconds -UnitTests (New-UtTelemetry -Code report_missing -Counts @{exitCode=$session.Code})
         return
     }
     $results = @()
     try { $results = Read-UtJUnit $session.Junit }
     catch {
-        Add-StepResult -Name $StepName -Status 'FAIL' -Detail ("Не удалось прочитать отчёт jUnit. Проверь завершение записи в unittests\yaxunit.log и повтори модульные тесты. Ошибка чтения: {0}" -f $_.Exception.Message) -Log $session.Junit -Seconds $session.Seconds
+        Add-StepResult -Name $StepName -Status 'FAIL' -Detail ("Не удалось прочитать отчёт jUnit. Проверь завершение записи в unittests\yaxunit.log и повтори модульные тесты. Ошибка чтения: {0}" -f $_.Exception.Message) -Log $session.Junit -Seconds $session.Seconds -UnitTests (New-UtTelemetry -Code report_invalid)
         return
     }
     # Для карты покрытия: что выполнилось и с каким итогом (одиночный тест кнопкой карту не строит).
@@ -4663,6 +4668,8 @@ function Invoke-UtStep {
     $missing = @($expectedTests | Where-Object { -not $reported.ContainsKey($_) })
     $failed = @($results | Where-Object { Test-UtFailed $_.Status })
     $issue = ''
+    $counts = @{expected=$expectedTests.Count; reported=$results.Count; failed=$failed.Count; missing=$missing.Count; passed=@($results | Where-Object { $_.Status -eq 'OK' }).Count; skipped=@($results | Where-Object { $_.Status -eq 'SKIP' }).Count; assertionFailed=@($results | Where-Object { $_.Status -eq 'FAIL' }).Count; runtimeErrors=@($results | Where-Object { $_.Status -eq 'ERROR' }).Count; catalogProblems=$problems; disabled=$disabled.Count}
+    if ($session.State -eq 'done') { $counts.exitCode = $session.Code }
     if ($results.Count -eq 0) { $issue = 'в отчёте jUnit нет результатов тестов' }
     elseif ($missing.Count -gt 0) {
         $issue = 'в отчёте jUnit нет результатов запланированных тестов ({0}): {1}' -f $missing.Count, (($missing | Select-Object -First 5) -join ', ')
@@ -4674,7 +4681,8 @@ function Invoke-UtStep {
     if ($issue) {
         # Отчёт остаётся в папке прогона. unittests.txt доступен для принятия вручную только после этой проверки.
         $issue += '. Сверь unittests\exitcode.txt, junit.xml и последние записи yaxunit.log. После устранения расхождения повтори модульные тесты.'
-        Add-StepResult -Name $StepName -Status 'FAIL' -Detail $issue -Log $session.Junit -Seconds $session.Seconds
+        $code = if ($results.Count -eq 0) { 'report_empty' } elseif ($missing.Count -gt 0) { 'report_incomplete' } else { 'exit_mismatch' }
+        Add-StepResult -Name $StepName -Status 'FAIL' -Detail $issue -Log $session.Junit -Seconds $session.Seconds -UnitTests (New-UtTelemetry -Code $code -Counts $counts -Catalog $known -Results $failed -Missing $missing)
         return
     }
     $resultFile = Join-Path $RunDir 'unittests.txt'
@@ -4730,7 +4738,12 @@ function Invoke-UtStep {
         [System.IO.File]::WriteAllLines($unitBaselineFile, [string[]]$mergedLines, $Utf8Bom)
     }
     # ** Хлебников С.Ю. 20261120 конец
-    Add-StepResult -Name $StepName -Status $status -Detail $detail -Log $session.Junit -Seconds $session.Seconds
+    $counts.newFailed = @($comparison.NewFailed).Count
+    $counts.knownFailed = @($comparison.KnownFailed).Count
+    $counts.gone = $goneCount
+    $counts.changed = $changedCount
+    $code = if ($status -eq 'FAIL') { 'new_failure' } elseif ($status -eq 'WARN') { 'baseline_difference' } elseif ($failed.Count -gt 0) { 'known_failure' } else { 'passed' }
+    Add-StepResult -Name $StepName -Status $status -Detail $detail -Log $session.Junit -Seconds $session.Seconds -UnitTests (New-UtTelemetry -Code $code -Counts $counts -Catalog $known -Results $failed)
 }
 
 function Get-UtCheckIgnorePattern {
@@ -5485,6 +5498,9 @@ elseif ($FromStep) { throw '-FromStep - только вместе с -Resume.' }
 $checkOnly = @(Get-Setting $cfg 'CheckOnly' @() | Where-Object { $_ })
 if ($FullCheckConfig) { $checkOnly = @() }
 $fastEpfBuild = [bool](Get-Setting $cfg 'FastEpfBuild' $true)
+$useIbcmdMetaIb = [bool](Get-Setting $cfg 'UseIbcmdMetaIb' $true)
+$script:MetaIbNeedsSync = $false
+$script:DetectedConfigVersion = ''
 $cacheProcessingBuilds = [bool](Get-Setting $cfg 'CacheProcessingBuilds' $true)
 $fullCheckRemindRuns = [int](Get-Setting $cfg 'FullCheckRemindRuns' 10)
 $partialExtLoad = [bool](Get-Setting $cfg 'PartialExtLoad' $true)
@@ -5792,30 +5808,6 @@ function Get-EmptyBuildIb {
     return ''
 }
 
-function Test-EpfXmlNeedsConfigMetadata {
-    # ** Хлебников С.Ю. 20261202 Если XML выгрузки обработки ссылается на типы основной конфигурации (cfg:), сборка
-    # должна идти через основную базу; иначе обработка гарантированно собирается в локальной пустой базе за ~1 с.
-    # Игнорируем объявление пространства имён xmlns:cfg= и собственный тип внешней обработки/отчёта
-    # (cfg:ExternalDataProcessorObject.* / cfg:ExternalReportObject.*), присутствующие в каждой форме.
-    param([string]$Xml)
-    if (-not $Xml -or -not (Test-Path -LiteralPath $Xml -PathType Leaf)) { return $true }
-    $files = @(Get-Item -LiteralPath $Xml)
-    $dir = Join-Path (Split-Path -Parent $Xml) ([System.IO.Path]::GetFileNameWithoutExtension($Xml))
-    if (Test-Path -LiteralPath $dir -PathType Container) {
-        $files += @(Get-ChildItem -LiteralPath $dir -Recurse -File -Filter '*.xml')
-    }
-    foreach ($file in $files) {
-        try {
-            $text = [System.IO.File]::ReadAllText($file.FullName, [System.Text.Encoding]::UTF8)
-            if ($text.Contains('cfg:') -and [regex]::IsMatch($text, 'cfg:(?!ExternalDataProcessorObject\.|ExternalReportObject\.)[A-Za-z0-9_.\p{IsCyrillic}]+')) {
-                return $true
-            }
-        }
-        catch { return $true }
-    }
-    return $false
-}
-
 function Invoke-EmptyIbDesigner {
     param([string[]]$Command, [string]$LogName, [int]$TimeoutSec, [string]$Title = '')
     $ibDir = Get-EmptyBuildIb
@@ -5867,7 +5859,11 @@ function Update-GateTools {
         $buildCmd = @('/LoadExternalDataProcessorOrReportFromFiles', ('"{0}"' -f $xml), ('"{0}"' -f $newFile))
         $logName = 'build_tool_{0}.log' -f [System.IO.Path]::GetFileNameWithoutExtension($tool.Xml)
         $buildTitle = "Собрать обработку {0} из поставки" -f $tool.Title
-        $result = Invoke-EmptyIbDesigner -Command $buildCmd -LogName $logName -TimeoutSec $timeoutLoadSec -Title $buildTitle
+        $allowEmptyTool = ($fastEpfBuild -and -not (Test-EpfXmlNeedsConfigMetadata -Xml $xml))
+        $result = Invoke-FastEpfBuild -XmlPath $xml -OutFile $newFile -LogName $logName -TimeoutSec $timeoutLoadSec -Title $buildTitle -AllowEmptyIb:$allowEmptyTool
+        if ($null -eq $result) {
+            $result = Invoke-EmptyIbDesigner -Command $buildCmd -LogName $logName -TimeoutSec $timeoutLoadSec -Title $buildTitle
+        }
         if ($null -eq $result -or $result.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $newFile)) {
             if (Test-Path -LiteralPath $newFile) { Remove-Item -LiteralPath $newFile -Force -ErrorAction SilentlyContinue }
             $result = Invoke-Designer -Command $buildCmd -LogName $logName -TimeoutSec $timeoutLoadSec -Title $buildTitle
@@ -6207,7 +6203,11 @@ function Initialize-GateActions {
         }
         else {
             $buildCmd = @('/LoadExternalDataProcessorOrReportFromFiles', ('"{0}"' -f $xml), ('"{0}"' -f $epf))
-            $result = Invoke-EmptyIbDesigner -Command $buildCmd -LogName 'actions_build.log' -TimeoutSec $timeoutLoadSec -Title 'Собрать обработку действий после обновления'
+            $allowEmptyActions = ($fastEpfBuild -and -not (Test-EpfXmlNeedsConfigMetadata -Xml $xml))
+            $result = Invoke-FastEpfBuild -XmlPath $xml -OutFile $epf -LogName 'actions_build.log' -TimeoutSec $timeoutLoadSec -Title 'Собрать обработку действий после обновления' -AllowEmptyIb:$allowEmptyActions
+            if ($null -eq $result) {
+                $result = Invoke-EmptyIbDesigner -Command $buildCmd -LogName 'actions_build.log' -TimeoutSec $timeoutLoadSec -Title 'Собрать обработку действий после обновления'
+            }
             if ($null -eq $result -or $result.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $epf)) {
                 if (Test-Path -LiteralPath $epf) { Remove-Item -LiteralPath $epf -Force -ErrorAction SilentlyContinue }
                 $result = Invoke-Designer -Command $buildCmd -LogName 'actions_build.log' -TimeoutSec $timeoutLoadSec -Title 'Собрать обработку действий после обновления'
@@ -8193,6 +8193,7 @@ function Get-ProcessingBuildArgs {
         TimeoutSec = $timeoutLoadSec
         Title      = ("Собрать {0} из файлов" -f $Processing.Name)
         UseEmptyIb = $useEmpty
+        XmlPath    = $Processing.Xml
         OutputFile = $file
         CachePath  = $cachePath
     }
@@ -8290,11 +8291,48 @@ function Test-EmptyIbBuildNeedsFallback {
     return ($text -match 'метадан|конфигурац|Тип не определен|Неизвестный тип|информационн\w+ баз|1Cv8\.1CD|Каталог базы|не обнаружен|Не удалось загрузить|Ошибка при загрузке|cfg:')
 }
 
+function Invoke-FastEpfBuild {
+    param(
+        [string]$XmlPath,
+        [string]$OutFile,
+        [string]$LogName,
+        [int]$TimeoutSec,
+        [string]$Title,
+        [switch]$AllowEmptyIb
+    )
+    $useMeta = [bool](Get-Variable -Name 'useIbcmdMetaIb' -Scope Script -ErrorAction SilentlyContinue | ForEach-Object { $_.Value })
+    $v8Path = [string](Get-Variable -Name 'v8' -Scope Script -ErrorAction SilentlyContinue | ForEach-Object { $_.Value })
+    if (-not $v8Path) { $v8Path = [string](Get-Variable -Name 'v8' -ErrorAction SilentlyContinue | ForEach-Object { $_.Value }) }
+    if ($useMeta -and $v8Path -and $XmlPath -and (Get-Command Invoke-IbcmdImportEpf -ErrorAction SilentlyContinue)) {
+        $ibLog = Join-Path $RunDir ('ibcmd_' + $LogName)
+        if ($AllowEmptyIb) {
+            $ibEmpty = Invoke-IbcmdImportEpf -RootDir $Root -V8Exe $v8Path -XmlPath $XmlPath -OutFile $OutFile -LogPath $ibLog -TimeoutSec $TimeoutSec -UseEmptyIb
+            if ($ibEmpty.Ok -and (Test-Path -LiteralPath $OutFile -PathType Leaf)) {
+                Write-RunLog ("{0}: собрано через ibcmd (empty-ib, {1} с)" -f $Title, $ibEmpty.Seconds)
+                return [pscustomobject]@{ ExitCode = 0; TimedOut = $false; Seconds = $ibEmpty.Seconds; Log = $ibEmpty.Log; Lines = $ibEmpty.Lines }
+            }
+        }
+        else {
+            $ib = Invoke-IbcmdImportEpf -RootDir $Root -V8Exe $v8Path -XmlPath $XmlPath -OutFile $OutFile -LogPath $ibLog -TimeoutSec $TimeoutSec
+            if ($ib.Ok -and (Test-Path -LiteralPath $OutFile -PathType Leaf)) {
+                Write-RunLog ("{0}: собрано через ibcmd (meta-ib, {1} с)" -f $Title, $ib.Seconds)
+                return [pscustomobject]@{ ExitCode = 0; TimedOut = $false; Seconds = $ib.Seconds; Log = $ib.Log; Lines = $ib.Lines }
+            }
+            if ($ib.NeedsSync) { $script:MetaIbNeedsSync = $true }
+            if ($ib.Reason -and $ib.Reason -ne 'no-ibcmd') {
+                Write-RunLog ("{0}: ibcmd не смог собрать ({1}), переключаюсь на Конфигуратор" -f $Title, $ib.Reason)
+            }
+        }
+    }
+    return $null
+}
+
 function Complete-ProcessingBuild {
     param([hashtable]$BuildArgs)
     $build = $script:ProcessingBuild
     $outFile = [string](Get-Setting $BuildArgs 'OutputFile' '')
     $cachePath = [string](Get-Setting $BuildArgs 'CachePath' '')
+    $xmlPath = [string](Get-Setting $BuildArgs 'XmlPath' '')
     if ($null -eq $build) {
         if ($cachePath -and $outFile -and (Test-Path -LiteralPath $cachePath -PathType Leaf)) {
             [System.IO.File]::Copy($cachePath, $outFile, $true)
@@ -8305,7 +8343,10 @@ function Complete-ProcessingBuild {
         $useEmpty = [bool](Get-Setting $BuildArgs 'UseEmptyIb' $false)
         $designerArgs = @{ Command = $BuildArgs.Command; LogName = $BuildArgs.LogName; TimeoutSec = $BuildArgs.TimeoutSec; Title = $BuildArgs.Title }
         $built = $null
-        if ($useEmpty) {
+        if ($xmlPath -and $outFile) {
+            $built = Invoke-FastEpfBuild -XmlPath $xmlPath -OutFile $outFile -LogName $BuildArgs.LogName -TimeoutSec $BuildArgs.TimeoutSec -Title $BuildArgs.Title -AllowEmptyIb:$useEmpty
+        }
+        if ($null -eq $built -and $useEmpty) {
             $fast = Invoke-EmptyIbDesigner @designerArgs
             if ($null -ne $fast) {
                 if (-not (Test-EmptyIbBuildNeedsFallback -ExitCode $fast.ExitCode -TimedOut $fast.TimedOut -Lines $fast.Lines -OutputFile $outFile)) {
@@ -9412,6 +9453,15 @@ elseif ($kitItems.Count -gt 0) {
     if (-not (Test-Path -LiteralPath $beforeInfoPath)) { $beforeInfoPath = Join-Path $RunDir 'selfcheck-before\w1-try1\info.txt' }
     $extensionsBefore = Get-ExtensionNamesBefore $beforeInfoPath
     $script:KnownExtensionHashes = Get-ExtensionHashesFromInfo $beforeInfoPath
+    if (Test-Path -LiteralPath $beforeInfoPath -PathType Leaf) {
+        foreach ($infoLine in @(Get-Content -LiteralPath $beforeInfoPath -Encoding UTF8 -ErrorAction SilentlyContinue)) {
+            if ($infoLine -match '^\s*config=(.+)$') {
+                $rawCfgVer = $Matches[1].Trim()
+                if ($rawCfgVer -match '(\S+)$') { $script:DetectedConfigVersion = $Matches[1].Trim() }
+                break
+            }
+        }
+    }
 
     New-Item -ItemType Directory -Path $referenceSnapshotDir -Force | Out-Null
     foreach ($file in @($selfCheckReferenceFile, $selfCheckReferenceInfoFile, $selfCheckLastFile, $selfCheckSnapshotsFile, $selfCheckExchangeFile, $coverageReferenceFile, $exchangeRulesStateFile, $exchangeRulesFindingsFile, $unitBaselineFile)) {
@@ -9668,7 +9718,20 @@ for ($procIndex = 0; $procIndex -lt $kitProcessings.Count; $procIndex++) {
                 try {
                     $nextBuild = Get-ProcessingBuildArgs $nextProcessing
                     $nextCache = [string](Get-Setting $nextBuild 'CachePath' '')
-                    if (-not ($nextCache -and (Test-Path -LiteralPath $nextCache -PathType Leaf))) {
+                    $nextCanIbcmd = $false
+                    if ($useIbcmdMetaIb -and $v8 -and (Get-Command Get-GateIbcmdPath -ErrorAction SilentlyContinue) -and (Get-GateIbcmdPath $v8)) {
+                        if ($nextBuild.UseEmptyIb) {
+                            $nextCanIbcmd = $true
+                        }
+                        else {
+                            $mPaths = Get-GateMetaIbPaths $Root
+                            $mState = Read-GateMetaIbState $Root
+                            if ((Test-Path -LiteralPath $mPaths.DbFile -PathType Leaf) -and -not (Test-GateMetaIbLocked $Root) -and -not ($null -ne $mState -and $mState.needsRefresh)) {
+                                $nextCanIbcmd = $true
+                            }
+                        }
+                    }
+                    if (-not ($nextCache -and (Test-Path -LiteralPath $nextCache -PathType Leaf)) -and -not $nextCanIbcmd) {
                         $script:ProcessingBuild = Start-DesignerBackground -Command $nextBuild.Command -LogName $nextBuild.LogName -TimeoutSec $nextBuild.TimeoutSec -Title $nextBuild.Title -UseEmptyIb ([bool]$nextBuild.UseEmptyIb)
                     }
                 }
@@ -10611,6 +10674,27 @@ if ($decision -ne 'rolledBack' -and $decision -ne 'rollbackFailed') {
 }
 finally {
     try { Stop-ProcessingBuild } finally { try { Stop-CheckedStateSnapshot } finally { Clear-TestBaseLocks } }
+}
+if ($useIbcmdMetaIb -and (Get-Command Start-GateMetaIbBackgroundSync -ErrorAction SilentlyContinue)) {
+    try {
+        if (-not $script:DetectedConfigVersion) {
+            foreach ($infoRel in @('selfcheck-before\try1\info.txt', 'selfcheck-before\w1-try1\info.txt', 'selfcheck-after\try1\info.txt', 'selfcheck-after\w1-try1\info.txt')) {
+                $infoFile = Join-Path $RunDir $infoRel
+                if (-not (Test-Path -LiteralPath $infoFile -PathType Leaf)) { continue }
+                foreach ($infoLine in @(Get-Content -LiteralPath $infoFile -Encoding UTF8 -ErrorAction SilentlyContinue)) {
+                    if ($infoLine -match '^\s*config=(.+)$') {
+                        $rawCfgVer = $Matches[1].Trim()
+                        if ($rawCfgVer -match '(\S+)$') { $script:DetectedConfigVersion = $Matches[1].Trim(); break }
+                    }
+                }
+                if ($script:DetectedConfigVersion) { break }
+            }
+        }
+        $null = Start-GateMetaIbBackgroundSync -RootDir $Root -ConfigPath $Config -ConfigVersion $script:DetectedConfigVersion
+    }
+    catch {
+        Write-RunLog ("Фоновое обновление meta-ib не запущено: {0}" -f $_.Exception.Message)
+    }
 }
 Invoke-RunPublish -Stage 'final'
 $runOutcome = 'completed'

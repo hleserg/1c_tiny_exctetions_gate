@@ -310,10 +310,11 @@ func (m model) viewDeployPlan(width, height int) string {
 		lines = append(lines, strings.Split(wrapBlock(s, width, style), "\n")...)
 	}
 	add(styleSection, p.heading())
+	var meter []string
 	if p.Phase == "discovery" {
 		add(styleDim, "Состав уточняется")
-	} else if m.width >= minWidthForSteps && p.total > 0 {
-		lines = append(lines, m.overall.ViewAs(p.fraction())+fmt.Sprintf(" %d%%", int(100*p.fraction())))
+	} else if p.total > 0 {
+		meter = p.progressLines(width)
 	}
 	clockAt := len(lines)
 	if label := p.entryStatus(); label != "" {
@@ -322,6 +323,7 @@ func (m model) viewDeployPlan(width, height int) string {
 	if label := p.waitLabel(); label != "" {
 		add(styleWarn, label)
 	}
+	etaAt := len(lines)
 	if p.Phase != "finished" && p.interrupted.IsZero() {
 		if estimate := p.estimate(age); estimate != "" {
 			for i, line := range strings.Split(estimate, "\n") {
@@ -335,10 +337,23 @@ func (m model) viewDeployPlan(width, height int) string {
 	}
 
 	clocks := p.clockLines(width, age, true)
-	if len(p.Nodes) > 0 && len(lines)+len(clocks) >= height {
+	budget := height
+	if len(p.Nodes) > 0 {
+		budget-- // резервируем строку текущего этапа
+	}
+	if m.width < minWidthForSteps && len(lines)+len(meter)+len(clocks) > budget {
+		meter = nil // над журналом показываем полосу вместе с легендой, только если они помещаются
+	}
+	if len(lines)+len(meter)+len(clocks) > budget {
 		clocks = p.clockLines(width, age, false)
 	}
-	lines = slices.Insert(lines, clockAt, clocks...)
+	if len(lines)+len(meter)+len(clocks) > budget {
+		lines = lines[:etaAt]
+	}
+	if len(lines)+len(meter)+len(clocks) > budget {
+		meter = nil
+	}
+	lines = slices.Insert(lines, clockAt, append(meter, clocks...)...)
 
 	// Длинный план показывает активный этап. Переносим и раскрашиваем лишь видимую часть списка.
 	room := height - len(lines)
@@ -351,13 +366,6 @@ func (m model) viewDeployPlan(width, height int) string {
 	}
 	focus := p.focusNode()
 	from, to := max(0, focus-room), min(len(p.Nodes), focus+room+1)
-	if room >= 3 {
-		key := p.stageLegend(p.Nodes[from:to], width)
-		if len(key) <= room-2 {
-			lines = append(lines, key...)
-			room -= len(key)
-		}
-	}
 	var rows []string
 	focusRow := 0
 	for i := from; i < to; i++ {
@@ -401,53 +409,15 @@ func (p deployPlan) focusNode() int {
 	return len(p.Nodes) - 1
 }
 
-// В легенде и строке этапа один и тот же знак и цвет.
-var deployMarks = map[string]struct {
-	icon, meaning string
-	style         lipgloss.Style
-}{
-	"done":    {"√", "готово", styleOkBold},
-	"active":  {"●", "текущий", lipgloss.NewStyle().Foreground(lipgloss.Color("117")).Bold(true)},
-	"pending": {"○", "впереди", styleMuted},
-}
-
-func (p deployPlan) stageLegend(nodes []deployNode, width int) []string {
-	var lines []string
-	line := ""
-	for _, status := range []string{"done", "active", "pending"} {
-		if status != "done" && (p.Phase == "finished" || !p.interrupted.IsZero()) {
-			continue
-		}
-		if !slices.ContainsFunc(nodes, func(n deployNode) bool { return n.Status == status }) {
-			continue
-		}
-		mark := deployMarks[status]
-		item := mark.style.Render(mark.icon + " " + mark.meaning)
-		if line != "" && lipgloss.Width(line+"  "+item) > width {
-			lines = append(lines, line)
-			line = ""
-		}
-		if line != "" {
-			line += "  "
-		}
-		line += item
-	}
-	if line != "" {
-		lines = append(lines, line)
-	}
-	return lines
-}
+var styleDeployCurrent = lipgloss.NewStyle().Foreground(lipgloss.Color("117")).Bold(true)
 
 func (n deployNode) render(width int, age float64, wait string, interrupted bool) string {
-	mark, ok := deployMarks[n.Status]
-	if !ok {
-		mark = deployMarks["pending"]
-	}
-	icon, style := mark.icon, mark.style
+	icon, style := "○", styleMuted
 	label := n.Title
 	seconds := n.ElapsedSeconds
 	switch n.Status {
 	case "active":
+		icon, style = "●", styleDeployCurrent
 		if interrupted {
 			icon, style = "?", styleWarn
 			label += " · результат неизвестен"
@@ -455,6 +425,8 @@ func (n deployNode) render(width int, age float64, wait string, interrupted bool
 		if wait == "" {
 			seconds += age
 		}
+	case "done":
+		icon, style = "√", styleOkBold
 	case "failed":
 		icon, style = "×", styleBadBold
 		label += " · ошибка"
