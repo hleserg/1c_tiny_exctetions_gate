@@ -5713,9 +5713,9 @@ exit $LASTEXITCODE
             $dumps['Адаптация']['Configuration.xml'] = $xml.Replace('>1<','>local<')
             $save = Invoke-Script @argsGit -Arguments '-GitImport' -Answers @(
                 @{Kind='one'; Header='правки после прошлой загрузки'; Item='^Выгрузить правки'},
-                @{Kind='one'; Header='сохранены в PR'; Item='Продолжить загрузку из Git'},
-                @{Kind='confirm'; Header='Загрузить в erp_temp_test из main'; Yes=$true})
+                @{Kind='one'; Header='сохранены в PR'; Item='Продолжить загрузку из Git'})
             Check-DeployCommon $save -LocksExpected $false
+            Check ($save.Unexpected.Count -eq 0 -and $save.UnusedAnswers -eq 0) ("после «Продолжить загрузку из Git» возникли лишние вопросы: " + ($save.Unexpected -join ' | '))
             $state = Read-GitStateFile $sb
             Check ($state.commit -eq $head -and -not $state.pendingCommit) 'продолжение после выгрузки не завершило загрузку main'
             $last = Get-Content -Raw -Encoding UTF8 (Join-Path $sb 'git/ext/last-import.json') | ConvertFrom-Json
@@ -5836,10 +5836,9 @@ exit $LASTEXITCODE
                 @{Kind='one'; Header='ещё не в main'; Item='Отмена'})
             Check ($cancel.ExitCode -eq 0 -and (Read-GitStateFile $sb).pendingCommit -eq $pending) 'отмена сняла ожидание PR'
             $load = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport' -Fake @{dumps=$dumps} -Com $com -Answers @(
-                @{Kind='one'; Header='ещё не в main'; Item='Загрузить main всё равно'},
-                @{Kind='confirm'; Header='Загрузить в erp_temp_test из main'; Yes=$true})
+                @{Kind='one'; Header='ещё не в main'; Item='Загрузить main всё равно'})
             $state = Read-GitStateFile $sb
-            Check ($load.ExitCode -eq 0 -and $state.commit -eq $head -and -not $state.pendingCommit) 'после загрузки main гейт продолжает ждать PR'
+            Check ($load.ExitCode -eq 0 -and $load.Unexpected.Count -eq 0 -and $load.UnusedAnswers -eq 0 -and $state.commit -eq $head -and -not $state.pendingCommit) 'после загрузки main гейт продолжает ждать PR или спросил лишнее подтверждение'
         }
     },
     @{
@@ -5939,6 +5938,135 @@ exit $LASTEXITCODE
             [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $state -Depth 6), $utf8Bom)
             $realMod = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
             Check ($realMod.ExitCode -eq 0 -and (Read-GitStateFile $sb).pendingCommit -and ($realMod.Output -match 'ObjectModule\.bsl')) 'ручная правка поверх промежуточного коммита была пропущена'
+        }
+    },
+    @{
+        Name = 'git-drift-readme-command-and-confirm'
+        Text = 'Не-1С файлы (README.md, tests/*) внутри processings/<папка>/ не вызывают дрифт и не удаляются; перестановка свойств <Command>/<Attribute> в Form.xml и промежуточная обработка с обновлёнными version/fileHash не создают ложный PR (но реальные правки и version на том же коммите ловятся); после «Загрузить main всё равно» повторный вопрос «Загрузить» не показывается, кроме случаев с предупреждением.'
+        Run = {
+            param($Name)
+            $sb = New-GitSandbox $Name
+            $gh = Get-FakeGh $sb
+            $com = New-ComState -TempProcessings @((New-PrintProcessing '1' $printOld))
+            $dumps = New-GitDumps
+            $boot = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{dumps=$dumps} -Com $com -Answers $gitBootstrapAnswers
+            Check-DeployCommon $boot -LocksExpected $false
+            $base = (Read-GitStateFile $sb).pendingCommit
+            $epfReadme = 'processings/Печать/README.md'
+            $epfTest = 'processings/Печать/tests/check.py'
+            $epfModule = 'processings/Печать/Печать/Ext/ObjectModule.bsl'
+            $epfFormDesc = 'processings/Печать/Печать/Forms/Форма.xml'
+            $epfForm = 'processings/Печать/Печать/Forms/Форма/Ext/Form.xml'
+            $formDesc = "<?xml version=`"1.0`" encoding=`"UTF-8`"?>`r`n<MetaDataObject xmlns=`"http://v8.1c.ru/8.3/MDClasses`"><Form><Properties><Name>Форма</Name></Properties></Form></MetaDataObject>`r`n"
+            $formV2Main = '<?xml version="1.0" encoding="UTF-8"?><Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core"><Attributes><Attribute name="Адрес" id="1"><Type><v8:Type>xs:string</v8:Type></Type></Attribute></Attributes><Commands><Command name="Догрузить" id="2"><Action>Догрузить</Action><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Догрузить</v8:content></v8:item></Title></Command></Commands></Form>'
+            $formV2Dump = '<?xml version="1.0" encoding="UTF-8"?><Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core"><Attributes><Attribute name="Адрес" id="1"><Type><v8:Type>xs:string</v8:Type></Type></Attribute></Attributes><Commands><Command name="Догрузить" id="2"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Догрузить</v8:content></v8:item></Title><Action>Догрузить</Action></Command></Commands></Form>'
+            $withDocs = New-GhCommit -Gh $gh -Parent $base -Changes @(
+                [pscustomobject]@{Path=$epfReadme; Bytes=$utf8.GetBytes("# Описание`n")},
+                [pscustomobject]@{Path=$epfTest; Bytes=$utf8.GetBytes("assert True`n")},
+                [pscustomobject]@{Path=$epfFormDesc; Bytes=$utf8.GetBytes($formDesc)},
+                [pscustomobject]@{Path=$epfForm; Bytes=$utf8.GetBytes($formV2Main)}) -Message 'Документация и форма'
+            Set-GhBranch -Gh $gh -Branch 'main' -Sha $withDocs
+            $stateFile = Join-Path $sb 'git/ext/state.json'
+            $work = Join-Path $sb 'git/ext/work'
+            $cacheMod = Join-Path $work $epfModule
+            $cacheFormDesc = Join-Path $work $epfFormDesc
+            $cacheForm = Join-Path $work $epfForm
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($cacheFormDesc))
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($cacheForm))
+            [IO.File]::WriteAllText($cacheFormDesc, $formDesc, $utf8Bom)
+            [IO.File]::WriteAllText($cacheForm, $formV2Dump, $utf8Bom)
+            $state = Read-GitStateFile $sb
+            $state.commit = $withDocs; $state.pendingBranch = ''; $state.pendingCommit = ''; $state.pendingUrl = ''; $state.pendingNumber = 0
+            [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $state -Depth 6), $utf8Bom)
+            [IO.File]::WriteAllText((Join-Path $sb 'run.ps1'), $gitRunStub, $utf8Bom)
+            # 1. README.md и tests/* в Git при совпадении 1С-дампа (с переставленными тегами <Command>) не вызывают дрифт и перезагрузку.
+            $sameImp = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
+            Check ($sameImp.ExitCode -eq 0 -and ($sameImp.Output -match 'загружать нечего')) 'README.md или порядок тегов <Command> вызвали ложную загрузку или PR'
+            $sameExp = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{dumps=$dumps} -Com $com
+            Check ($sameExp.ExitCode -eq 0 -and ($sameExp.Output -match 'выгружать нечего')) 'README.md или порядок тегов <Command> вызвали ложный PR при выгрузке'
+            # Изменение только README.md в main не требует пересборки/перезагрузки обработки.
+            $readmeOnly = New-GhCommit -Gh $gh -Parent $withDocs -Changes @(
+                [pscustomobject]@{Path=$epfReadme; Bytes=$utf8.GetBytes("# Обновлённое описание`n")}) -Message 'Правка README'
+            Set-GhBranch -Gh $gh -Branch 'main' -Sha $readmeOnly
+            $onlyReadmeImp = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
+            Check ($onlyReadmeImp.ExitCode -eq 0 -and ($onlyReadmeImp.Output -match 'загружать нечего')) 'изменение только README.md вызвало перезагрузку обработки'
+            # При реальной правке модуля в temp в PR попадает только ObjectModule.bsl, без удаления README.md и tests/*.
+            $modV2 = "Процедура Печать()`n// v2`nКонецПроцедуры`n"
+            $com.bases.erp_temp_test.processings[0].content = $modV2
+            $realEdit = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
+            $editPrSha = (Read-GitStateFile $sb).pendingCommit
+            Check ($realEdit.ExitCode -eq 0 -and $editPrSha -and ($realEdit.Output -match 'ObjectModule\.bsl') -and -not ($realEdit.Output -match 'README\.md|check\.py')) 'в PR с правкой модуля попало удаление README.md или tests/*'
+            $editPrFiles = Get-GhFiles $gh $editPrSha
+            Check ($editPrFiles.ContainsKey($epfReadme) -and $editPrFiles.ContainsKey($epfTest)) 'PR удалил README.md или tests/* из дерева'
+            # 2. Точный репро PR #293: промежуточная версия с README.md, переставленным <Command>, и новыми version/fileHash без loadedProcessings.
+            $middle = New-GhCommit -Gh $gh -Parent $readmeOnly -Changes @(
+                [pscustomobject]@{Path=$epfModule; Bytes=$utf8.GetBytes($modV2)}) -Message 'Промежуточная v2'
+            $modV3 = "Процедура Печать()`n// v3`nКонецПроцедуры`n"
+            $head = New-GhCommit -Gh $gh -Parent $middle -Changes @(
+                [pscustomobject]@{Path=$epfModule; Bytes=$utf8.GetBytes($modV3)}) -Message 'Новая v3'
+            Set-GhBranch -Gh $gh -Branch 'main' -Sha $head
+            $com.bases.erp_temp_test.processings[0].content = $modV2
+            $com.bases.erp_temp_test.processings[0].version = '2'
+            $sha256 = [Security.Cryptography.SHA256]::Create()
+            try { $newDash = [BitConverter]::ToString($sha256.ComputeHash($utf8.GetBytes($modV2))) } finally { $sha256.Dispose() }
+            $cacheFile = Join-Path $sb 'git/ext/work/processings.cache.json'
+            $cacheObj = [IO.File]::ReadAllText($cacheFile, $utf8).TrimStart([char]0xFEFF) | ConvertFrom-Json
+            $cacheObj.'Печать' = $cacheObj.'Печать' -replace '^[^|]+', $newDash
+            [IO.File]::WriteAllText($cacheFile, (ConvertTo-Json $cacheObj), $utf8Bom)
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($cacheFormDesc))
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($cacheForm))
+            [IO.File]::WriteAllText($cacheMod, $modV2.Replace("`n", "`r`n"), $utf8)
+            [IO.File]::WriteAllText($cacheFormDesc, $formDesc, $utf8Bom)
+            [IO.File]::WriteAllText($cacheForm, $formV2Dump, $utf8Bom)
+            $state = Read-GitStateFile $sb
+            $state.commit = $readmeOnly; $state.pendingBranch = ''; $state.pendingCommit = ''; $state.pendingUrl = ''; $state.pendingNumber = 0
+            $state.loadedProcessings = @{}
+            [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $state -Depth 6), $utf8Bom)
+            Reset-FakeState $sb
+            $repro = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport' -Fake @{dumps=$dumps} -Com $com -Answers @(
+                @{Kind='confirm'; Header='Загрузить в erp_temp_test из main'; Yes=$true})
+            Check-DeployCommon $repro -LocksExpected $false
+            Check ((Read-GitStateFile $sb).commit -eq $head -and -not (Read-GitStateFile $sb).pendingCommit) 'промежуточная обработка с README.md, <Command> и обновлённой карточкой создала ложный PR'
+            # Контроль: изменение значения <Action> в <Command> на том же коммите обязано попасть в PR.
+            [IO.File]::WriteAllText($cacheForm, $formV2Dump.Replace('<Action>Догрузить</Action>', '<Action>ДругаяКоманда</Action>'), $utf8Bom)
+            $state = Read-GitStateFile $sb
+            $state.commit = $middle; $state.pendingBranch = ''; $state.pendingCommit = ''; $state.pendingUrl = ''; $state.pendingNumber = 0
+            [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $state -Depth 6), $utf8Bom)
+            $realCmd = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
+            Check ($realCmd.ExitCode -eq 0 -and (Read-GitStateFile $sb).pendingCommit -and ($realCmd.Output -match 'Form\.xml')) 'реальное изменение <Action> в <Command> было пропущено'
+            # Контроль: изменение title карточки при промежуточной версии кода обязано попасть в PR (manifest.json).
+            [IO.File]::WriteAllText($cacheForm, $formV2Dump, $utf8Bom)
+            $com.bases.erp_temp_test.processings[0].title = 'Изменённый заголовок'
+            $state = Read-GitStateFile $sb
+            $state.commit = $readmeOnly; $state.pendingBranch = ''; $state.pendingCommit = ''; $state.pendingUrl = ''; $state.pendingNumber = 0
+            [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $state -Depth 6), $utf8Bom)
+            $realCard = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
+            Check ($realCard.ExitCode -eq 0 -and (Read-GitStateFile $sb).pendingCommit -and ($realCard.Output -match 'manifest\.json')) 'реальное изменение title карточки при промежуточной версии обработки было пропущено'
+            # 3. После «Загрузить main всё равно» повторный Confirm-Ui «Загрузить» не показывается (кроме предупреждений).
+            $com.bases.erp_temp_test.processings[0].title = 'Печать актов'
+            $com.bases.erp_temp_test.processings[0].content = '// ручная правка без main'
+            $state = Read-GitStateFile $sb
+            $state.commit = $readmeOnly; $state.pendingBranch = ''; $state.pendingCommit = ''; $state.pendingUrl = ''; $state.pendingNumber = 0
+            [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $state -Depth 6), $utf8Bom)
+            Reset-FakeState $sb
+            $noRepeat = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport' -Fake @{dumps=$dumps} -Com $com -Answers @(
+                @{Kind='one'; Header='правки после прошлой загрузки'; Item='^Загрузить main всё равно'})
+            Check-DeployCommon $noRepeat -LocksExpected $false
+            Check ($noRepeat.Unexpected.Count -eq 0 -and $noRepeat.UnusedAnswers -eq 0 -and (Read-GitStateFile $sb).commit -eq $head) ("после «Загрузить main всё равно» показан лишний вопрос: " + ($noRepeat.Unexpected -join ' | '))
+            # Контроль: при наличии предупреждения (в main удалено расширение, которое было в known) Confirm-Ui всё же показывается.
+            $headFilesNow = Get-GhFiles $gh $head
+            $delExt = @($headFilesNow.Keys | Where-Object { $_.StartsWith('extensions/Доработки/') } | ForEach-Object { [pscustomobject]@{Path=$_; Bytes=$null} })
+            $headNoExt = New-GhCommit -Gh $gh -Parent $head -Changes $delExt -Message 'Убрать Доработки из main'
+            Set-GhBranch -Gh $gh -Branch 'main' -Sha $headNoExt
+            $state = Read-GitStateFile $sb
+            $state.commit = $readmeOnly; $state.pendingBranch = ''; $state.pendingCommit = ''; $state.pendingUrl = ''; $state.pendingNumber = 0
+            [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $state -Depth 6), $utf8Bom)
+            Reset-FakeState $sb
+            $warnAsk = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport' -Fake @{dumps=$dumps} -Com $com -Answers @(
+                @{Kind='one'; Header='правки после прошлой загрузки'; Item='^Загрузить main всё равно'},
+                @{Kind='confirm'; Header='Загрузить в erp_temp_test из main'; Yes=$true})
+            Check-DeployCommon $warnAsk -LocksExpected $false
+            Check ($warnAsk.Unexpected.Count -eq 0 -and $warnAsk.UnusedAnswers -eq 0 -and (Read-GitStateFile $sb).commit -eq $headNoExt) 'при предупреждении о пропавшем расширении не запрошено подтверждение «Загрузить»'
         }
     },
     @{
@@ -6780,10 +6908,9 @@ $card.use = 'Отключена'
             [System.IO.File]::WriteAllText((Join-Path $sb 'run.ps1'), $gitRunStub, $utf8Bom)
             Reset-FakeState $sb
             $imp = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport' -Fake @{ dumps = (New-GitDumps) } -Com $com2 -Answers @(
-                @{ Kind = 'one'; Header = 'правки после прошлой загрузки'; Item = 'Загрузить main всё равно' },
-                @{ Kind = 'confirm'; Header = 'Загрузить в erp_temp_test из main'; Yes = $true })
+                @{ Kind = 'one'; Header = 'правки после прошлой загрузки'; Item = 'Загрузить main всё равно' })
             Check-DeployCommon $imp -LocksExpected $false
-            Check ($imp.Unexpected.Count -eq 0) ("при загрузке неожиданные вопросы: " + ($imp.Unexpected -join ' | '))
+            Check ($imp.Unexpected.Count -eq 0 -and $imp.UnusedAnswers -eq 0) ("при загрузке неожиданные или неиспользованные вопросы: " + ($imp.Unexpected -join ' | '))
             Check (@($imp.Output | Where-Object { $_ -match 'Печать~aaaaaaaa.*не основной элемент' }).Count -eq 1) 'не сказано, что правка не основного элемента не грузится'
             $stubs = @(Get-ChildItem -LiteralPath (Join-Path $sb 'runs') -Recurse -Filter 'stub.txt' -ErrorAction SilentlyContinue)
             Check ($stubs.Count -eq 1) 'загрузки не было'
