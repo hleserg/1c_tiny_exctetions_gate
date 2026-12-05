@@ -331,6 +331,18 @@ if (@($userPath -split ';' | Where-Object { $_.TrimEnd('\') -ieq $Target.TrimEnd
 & (Join-Path $Target 'check.ps1')
 if ($LASTEXITCODE -ne 0) { throw 'Проверка установленных скриптов завершилась ошибкой. Проверьте вывод check.ps1.' }
 
+# Фоновое создание локальной файловой базы метаданных (state\meta-ib), если её ещё нет.
+$metaIbScript = Join-Path $Target 'meta-ib.ps1'
+if (Test-Path -LiteralPath $metaIbScript -PathType Leaf) {
+    try {
+        . $metaIbScript
+        $null = Start-GateMetaIbBackgroundSync -RootDir $Target
+    }
+    catch {
+        Write-Verbose ("meta-ib background start skipped: {0}" -f $_.Exception.Message)
+    }
+}
+
 Write-Host ''
 Write-Host 'Готово.' -ForegroundColor Green
 if ($configFresh) { Write-Host '  Остальные настройки (канарейка, самопроверка, таймауты): settings.cmd или ci -> Настройки.' }
