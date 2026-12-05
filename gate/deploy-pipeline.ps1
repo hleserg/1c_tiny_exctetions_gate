@@ -4,12 +4,15 @@
 $script:DeployPipelineState = $null
 
 function Initialize-DeployPipeline {
+    $waitHistory = New-Object 'Collections.Generic.List[object]'
+    $waitHistory.Add(@{at=0.0; kind=''; operator=0.0; sessions=0.0})
     $script:DeployPipelineState = @{
         beganUtc = [datetime]::UtcNow; clock = [Diagnostics.Stopwatch]::StartNew()
         phase = 'discovery'; nodes = [ordered]@{}
-        downtimeActive = $false; downtimeStart = 0.0; downtimeSeconds = 0.0
-        waits = @{operator = 0; sessions = 0}; seconds = @{operator = 0.0; sessions = 0.0}
-        waitKind = ''; waitSince = 0.0; lastPublished = -30.0
+        downtimeActive = $false; downtimeBoundary = 0.0; downtimeSeconds = 0.0
+        downtimeWait = @{operator=0.0; sessions=0.0}; waitAtDowntimeStart = $null
+        waits = @{operator = 0; sessions = 0}; waitHistory = $waitHistory
+        waitKind = ''; lastPublished = -30.0
         historyFile = ''; history = @{}
     }
     $script:UiDeployPipelineActive = $true
@@ -46,16 +49,32 @@ function Get-DeployPipelineEstimate {
     return @{seconds = [int][Math]::Ceiling($median); confidence = $confidence}
 }
 
+# Накопленные ожидания к заданной секунде. Для живого снимка достаточно последней
+# смены состояния. Отложенная граница блокировки может попасть внутрь прежнего ожидания.
+function Get-DeployPipelineWaitsAt {
+    param($State, [double]$At)
+    $i = $State.waitHistory.Count - 1
+    while ($i -gt 0 -and $State.waitHistory[$i].at -gt $At) { $i-- }
+    $interval = $State.waitHistory[$i]
+    $wait = @{operator=$interval.operator; sessions=$interval.sessions}
+    if ($interval.kind) { $wait[$interval.kind] += $At - $interval.at }
+    return $wait
+}
+
 function Get-DeployPipelineTimes {
+    param([double]$Wall = $script:DeployPipelineState.clock.Elapsed.TotalSeconds)
     $state = $script:DeployPipelineState
-    $wall = $state.clock.Elapsed.TotalSeconds
-    $operator = $state.seconds.operator
-    $sessions = $state.seconds.sessions
-    if ($state.waitKind -eq 'operator') { $operator += $wall - $state.waitSince }
-    if ($state.waitKind -eq 'sessions') { $sessions += $wall - $state.waitSince }
+    $wait = Get-DeployPipelineWaitsAt $state $Wall
     $downtime = $state.downtimeSeconds
-    if ($state.downtimeActive) { $downtime += $wall - $state.downtimeStart }
-    return @{wall=$wall; work=($wall - $operator - $sessions); operator=$operator; sessions=$sessions; downtime=$downtime}
+    $downtimeWait = $state.downtimeWait.Clone()
+    if ($state.downtimeActive) {
+        $downtime += $Wall - $state.downtimeBoundary
+        foreach ($kind in 'operator','sessions') {
+            $downtimeWait[$kind] += $wait[$kind] - $state.waitAtDowntimeStart[$kind]
+        }
+    }
+    return @{wall=$Wall; work=($Wall - $wait.operator - $wait.sessions); operator=$wait.operator;
+        sessions=$wait.sessions; downtime=$downtime; downtimeWait=$downtimeWait}
 }
 
 function Publish-DeployPipeline {
@@ -97,6 +116,8 @@ function Publish-DeployPipeline {
     $snapshot = @{phase=$state.phase; nodes=$nodes; total=$nodes.Count; done=$done
         etaSeconds=$eta; etaUnknown=$unknown; confidence=$levels[$rating]; elapsedSeconds=[int][Math]::Floor($times.wall)
         workSeconds=[int][Math]::Floor([Math]::Max(0.0, $times.work)); downtimeSeconds=[int][Math]::Floor($times.downtime); downtimeActive=$state.downtimeActive
+        downtimeOperatorWaitSeconds=[int][Math]::Floor($times.downtimeWait.operator)
+        downtimeSessionWaitSeconds=[int][Math]::Floor($times.downtimeWait.sessions)
         operatorWaitSeconds=[int][Math]::Floor($times.operator); sessionWaitSeconds=[int][Math]::Floor($times.sessions); waitKind=$state.waitKind}
     if ($script:UiChannelDir) { Send-UiEvent (@{kind='deployPlan'} + $snapshot) }
     elseif (-not $Heartbeat) {
@@ -194,9 +215,15 @@ function Set-DeployPipelineDowntime {
     $state = $script:DeployPipelineState
     if (-not $state -or $state.downtimeActive -eq $Active) { return }
     $seconds = ($At.ToUniversalTime() - $state.beganUtc).TotalSeconds
-    $boundary = [Math]::Max(0.0, [Math]::Min($state.clock.Elapsed.TotalSeconds, $seconds))
-    if ($Active) { $state.downtimeStart = $boundary }
-    else { $state.downtimeSeconds += [Math]::Max(0.0, $boundary - $state.downtimeStart) }
+    $boundary = [Math]::Max($state.downtimeBoundary, [Math]::Min($state.clock.Elapsed.TotalSeconds, $seconds))
+    if ($Active) {
+        $state.waitAtDowntimeStart = Get-DeployPipelineWaitsAt $state $boundary
+    } else {
+        $times = Get-DeployPipelineTimes -Wall $boundary
+        $state.downtimeSeconds = $times.downtime
+        $state.downtimeWait = $times.downtimeWait
+    }
+    $state.downtimeBoundary = $boundary
     $state.downtimeActive = $Active
     Publish-DeployPipeline
 }
@@ -212,8 +239,9 @@ function Set-DeployPipelineWait {
     if ($state.waits.sessions) { $next = 'sessions' } elseif ($state.waits.operator) { $next = 'operator' }
     if ($next -eq $state.waitKind) { return }
     $now = $state.clock.Elapsed.TotalSeconds
-    if ($state.waitKind) { $state.seconds[$state.waitKind] += $now - $state.waitSince }
-    $state.waitSince = $now; $state.waitKind = $next
+    $wait = Get-DeployPipelineWaitsAt $state $now
+    $state.waitHistory.Add(@{at=$now; kind=$next; operator=$wait.operator; sessions=$wait.sessions})
+    $state.waitKind = $next
     Publish-DeployPipeline
 }
 
@@ -229,7 +257,6 @@ function Close-DeployPipeline {
             if ($Outcome -in @('failed','error','fail')) { $node.status = 'failed' } else { $node.status = 'notrun' }
         } elseif ($node.status -eq 'pending') { $node.status = 'notrun' }
     }
-    $state.seconds.operator = $times.operator; $state.seconds.sessions = $times.sessions
     $state.waitKind = ''; $state.phase = 'finished'
     Publish-DeployPipeline
     $script:DeployPipelineState = $null

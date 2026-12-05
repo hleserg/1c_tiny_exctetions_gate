@@ -211,44 +211,48 @@ func TestDeployUnexpectedExitFreezesLastSnapshot(t *testing.T) {
 	}
 }
 
-const timedDeploy = `{"kind":"deployPlan","phase":"execution","nodes":[{"id":"db","title":"Обновить конфигурацию БД","status":"active","elapsedSeconds":0}],"done":29,"total":51,"elapsedSeconds":1895,"workSeconds":1792,"downtimeSeconds":895,"downtimeActive":true,"etaSeconds":815,"etaUnknown":4,"confidence":"unknown","waitKind":"","operatorWaitSeconds":91,"sessionWaitSeconds":11}`
+const timedDeploy = `{"kind":"deployPlan","phase":"execution","nodes":[{"id":"db","title":"Обновить конфигурацию БД","status":"active","elapsedSeconds":0}],"done":29,"total":51,"elapsedSeconds":1895,"workSeconds":1792,"downtimeSeconds":895,"downtimeActive":true,"downtimeOperatorWaitSeconds":60,"downtimeSessionWaitSeconds":5,"etaSeconds":815,"etaUnknown":4,"confidence":"unknown","waitKind":"","operatorWaitSeconds":91,"sessionWaitSeconds":11}`
+
+func deployTimeTracks(panel string) []string {
+	var tracks []string
+	for _, line := range strings.Split(ansi.Strip(panel), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		for _, cells := range fields {
+			if lipgloss.Width(cells) >= 2 && strings.Trim(cells, "█▓░■·□") == "" {
+				tracks = append(tracks, cells)
+			}
+		}
+	}
+	return tracks
+}
 
 func TestDeployTimeBarFromOperatorScreen(t *testing.T) {
 	m := deployEvent(t, testModel(120, 35), timedDeploy)
 	panel := m.viewPipe(32, 30)
-	checkDeployTimes(t, panel, "План выкладки · этапы 29/51", "Прошло 31 мин 35 с", "█ Работа гейта 29 мин 52 с", "▓ Ждали ответа 1 мин 31 с", "░ Ждали выхода из 1С 11 с", "Из них простой базы 14 мин 55 с", "47%", "Вход в базу временно закрыт", "По части этапов ещё ~13 мин 35 с", "Этапов без оценки: 4", "Обновить конфигурацию БД")
+	checkDeployTimes(t, panel, "План выкладки · этапы 29/51", "Прошло 31 мин 35 с", "При открытом входе", "█ Работа гейта 16 мин 3 с", "▓ Ждали ответа 31 с", "░ Ждали выхода из 1С 6 с", "■ Простой базы 14 мин 55 с", "Вход в базу временно закрыт", "По части этапов ещё ~13 мин 35 с", "Этапов без оценки: 4", "Обновить конфигурацию БД")
 	checkDeployTextAbsent(t, panel, "56%", "готово 29", "пройдено 29", "впереди 21", "● текущий", "√ готово", "Гейт ждёт", "Точность")
 	if lipgloss.Width(panel) > 32 {
 		t.Errorf("панель шире 32 символов:\n%s", panel)
 	}
 
-	// Читаем шкалы отдельно от одиночных символов в подписях.
-	var primary, locked string
-	for _, line := range strings.Split(ansi.Strip(panel), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) == 0 || lipgloss.Width(fields[0]) <= 1 {
-			continue
+	tracks := deployTimeTracks(panel)
+	if len(tracks) != 1 {
+		t.Fatalf("ожидалась одна шкала для всего времени, получено %d:\n%s", len(tracks), panel)
+	}
+	bar := tracks[0]
+	for _, mark := range []string{"█", "▓", "░", "■"} {
+		checkDeployText(t, bar, mark)
+	}
+	// Внутри 895 с закрытого входа гейт 60 с ждал ответа и 5 с — сеансов.
+	// Оставшиеся 830 с входят в общие 1792 с работы. На шкале им отведён лишь жёлтый сектор.
+	for mark, seconds := range map[string]int{"█": 963, "▓": 31, "░": 6, "■": 895} {
+		want := float64(lipgloss.Width(bar)*seconds) / 1895
+		if got := float64(strings.Count(bar, mark)); got < want-2 || got > want+2 {
+			t.Errorf("доля %s за %d с не совпала со шкалой %q", mark, seconds, bar)
 		}
-		cells := fields[0]
-		switch {
-		case strings.Trim(cells, "█▓░") == "":
-			primary = cells
-			checkDeployTextAbsent(t, line, "%")
-		case strings.Trim(cells, "■·") == "":
-			locked = cells
-			checkDeployText(t, line, "47%")
-		}
-	}
-	if primary == "" || locked == "" || lipgloss.Width(primary) != lipgloss.Width(locked) {
-		t.Fatalf("обе шкалы должны быть видны и иметь один масштаб:\n%s", panel)
-	}
-	for _, mark := range []string{"█", "▓", "░"} {
-		checkDeployText(t, primary, mark)
-	}
-	work, width := strings.Count(primary, "█"), lipgloss.Width(primary)
-	blocked := strings.Count(locked, "■")
-	if work < width*1792/1895-1 || work > width*1792/1895+2 || blocked < width*895/1895-1 || blocked > width*895/1895+2 {
-		t.Errorf("доли полос не совпали с накопленным временем: %q, %q", primary, locked)
 	}
 
 	m = ask(m, uiEvent{Kind: "many", Header: "Выберите расширения", Items: []string{"Первое"}})
@@ -256,37 +260,75 @@ func TestDeployTimeBarFromOperatorScreen(t *testing.T) {
 	checkDeployText(t, m.dialog.planNote, "Вход в базу временно закрыт", "Гейт ждёт вашего ответа")
 	m.running = true
 	m.deploy.received = time.Now().Add(-10 * time.Second)
-	checkDeployTimes(t, m.viewPipe(32, 30), "Прошло 31 мин 45 с", "Работа гейта 29 мин 52 с", "Ждали ответа 1 мин 41 с", "Ждали выхода из 1С 11 с", "Из них простой базы 15 мин 5 с")
+	checkDeployTimes(t, m.viewPipe(32, 30), "Прошло 31 мин 45 с", "Работа гейта 16 мин 3 с", "Ждали ответа 31 с", "Ждали выхода из 1С 6 с", "Простой базы 15 мин 5 с", "Гейт ждёт вашего ответа")
 
 	m = deployEvent(t, m, strings.Replace(timedDeploy, `"waitKind":""`, `"waitKind":"sessions"`, 1))
 	m.deploy.received = time.Now().Add(-10 * time.Second)
-	checkDeployTimes(t, m.viewPipe(32, 30), "Прошло 31 мин 45 с", "Работа гейта 29 мин 52 с", "Ждали ответа 1 мин 31 с", "Ждали выхода из 1С 21 с", "Из них простой базы 15 мин 5 с", "Гейт ждёт завершения сеансов 1С")
+	checkDeployTimes(t, m.viewPipe(32, 30), "Прошло 31 мин 45 с", "Работа гейта 16 мин 3 с", "Ждали ответа 31 с", "Ждали выхода из 1С 6 с", "Простой базы 15 мин 5 с", "Гейт ждёт завершения сеансов 1С")
 
 	m = deployEvent(t, m, strings.Replace(timedDeploy, `"downtimeActive":true`, `"downtimeActive":false`, 1))
 	m.deploy.received = time.Now().Add(-10 * time.Second)
 	panel = m.viewPipe(32, 30)
-	checkDeployTimes(t, panel, "Прошло 31 мин 45 с", "Работа гейта 30 мин 2 с", "Ждали ответа 1 мин 31 с", "Ждали выхода из 1С 11 с", "Из них простой базы 14 мин 55 с")
+	checkDeployTimes(t, panel, "Прошло 31 мин 45 с", "Работа гейта 16 мин 13 с", "Ждали ответа 31 с", "Ждали выхода из 1С 6 с", "Простой базы 14 мин 55 с")
 	checkDeployTextAbsent(t, panel, "Вход в базу временно закрыт", "Гейт ждёт")
 	checkDeployTextAbsent(t, m.dialog.planNote, "закрыт", "Гейт ждёт")
 }
 
 func TestDeployShortLockRemainsVisible(t *testing.T) {
-	m := deployEvent(t, testModel(120, 35), timedDeploy)
-	for _, tc := range []struct {
-		seconds float64
-		pct     string
-	}{{1, "<1%"}, {1894, ">99%"}} {
-		m.deploy.DowntimeSeconds = tc.seconds
-		track := ""
-		for _, line := range strings.Split(ansi.Strip(m.viewPipe(32, 30)), "\n") {
-			if strings.HasSuffix(line, " "+tc.pct) {
-				track = line
-			}
-		}
-		if !strings.Contains(track, "■") || !strings.Contains(track, "·") {
-			t.Errorf("при простое %.0f с ожидались обе части шкалы и %s: %q", tc.seconds, tc.pct, track)
+	m := deployEvent(t, testModel(120, 35), `{"kind":"deployPlan","phase":"execution","elapsedSeconds":1895,"workSeconds":1895,"operatorWaitSeconds":0,"sessionWaitSeconds":0,"downtimeOperatorWaitSeconds":0,"downtimeSessionWaitSeconds":0}`)
+	for _, seconds := range []float64{1, 1894} {
+		m.deploy.DowntimeSeconds = seconds
+		tracks := deployTimeTracks(m.viewPipe(32, 30))
+		if len(tracks) != 1 || !strings.Contains(tracks[0], "■") || !strings.Contains(tracks[0], "█") {
+			t.Errorf("при простое %.0f с ожидалась одна шкала с обеими частями: %q", seconds, tracks)
 		}
 	}
+}
+
+func TestDeployTimeBarWithoutIntersection(t *testing.T) {
+	missing := strings.Replace(timedDeploy, `"downtimeOperatorWaitSeconds":60,"downtimeSessionWaitSeconds":5,`, "", 1)
+	m := deployEvent(t, testModel(120, 35), missing)
+	panel := m.viewPipe(32, 30)
+	checkDeployTimes(t, panel, "□ Вход открыт 16 мин 40 с", "■ Простой базы 14 мин 55 с", "За всю выкладку", "Работа гейта 29 мин 52 с", "Ждали ответа 1 мин 31 с", "Ждали выхода из 1С 11 с")
+	tracks := deployTimeTracks(panel)
+	if len(tracks) != 1 {
+		t.Fatalf("для старого снимка ожидалась одна шкала открытого и закрытого входа: %q", tracks)
+	}
+	checkDeployText(t, tracks[0], "□", "■")
+	checkDeployTextAbsent(t, tracks[0], "█", "▓", "░")
+	checkDeployTextAbsent(t, panel, "При открытом входе")
+}
+
+func TestDeploySessionWaitEntirelyDuringDowntime(t *testing.T) {
+	m := deployEvent(t, testModel(120, 35), `{"kind":"deployPlan","phase":"execution","elapsedSeconds":400,"workSeconds":240,"operatorWaitSeconds":100,"sessionWaitSeconds":60,"downtimeSeconds":200,"downtimeOperatorWaitSeconds":40,"downtimeSessionWaitSeconds":60}`)
+	panel := m.viewPipe(40, 30)
+	checkDeployTimes(t, panel, "Работа гейта 2 мин 20 с", "Ждали ответа 1 мин", "Простой базы 3 мин 20 с")
+	tracks := deployTimeTracks(panel)
+	if len(tracks) != 1 {
+		t.Fatalf("ожидалась одна шкала за 400 с: %q", tracks)
+	}
+	checkDeployTextAbsent(t, tracks[0], "░")
+	checkDeployText(t, tracks[0], "█", "▓", "■")
+}
+
+// Гейт передаёт целые секунды каждого таймера. На границе полусекунды
+// проверяем подписи по одним часам, не привязывая тест к скорости отрисовки.
+func TestDeployTimeBarRoundsWaitOnlyRun(t *testing.T) {
+	m := deployEvent(t, testModel(120, 35), `{"kind":"deployPlan","phase":"execution","waitKind":"sessions","elapsedSeconds":7,"workSeconds":0,"operatorWaitSeconds":2,"sessionWaitSeconds":4,"downtimeSeconds":3,"downtimeActive":true,"downtimeOperatorWaitSeconds":1,"downtimeSessionWaitSeconds":2}`)
+	for _, tc := range []struct {
+		age            float64
+		total, blocked string
+	}{{0, "7 с", "3 с"}, {0.5, "8 с", "4 с"}} {
+		panel := strings.Join(m.deploy.timeLines(32, tc.age, false), "\n")
+		checkDeployTimes(t, panel, "Прошло "+tc.total, "Ждали ответа 1 с", "Ждали выхода из 1С 3 с", "Простой базы "+tc.blocked)
+		checkDeployTextAbsent(t, panel, "Работа гейта", "█")
+	}
+
+	// Без блокировки 4 секунды разложились на 1+2 после округления вниз.
+	m = deployEvent(t, testModel(120, 35), `{"kind":"deployPlan","phase":"execution","waitKind":"sessions","elapsedSeconds":4,"workSeconds":0,"operatorWaitSeconds":1,"sessionWaitSeconds":2,"downtimeSeconds":0}`)
+	panel := strings.Join(m.deploy.timeLines(32, 0.5, false), "\n")
+	checkDeployTimes(t, panel, "Прошло 5 с", "Ждали ответа 1 с", "Ждали выхода из 1С 4 с")
+	checkDeployTextAbsent(t, panel, "Простой базы", "Работа гейта", "█")
 }
 
 func TestDeployTimeBarANSI256(t *testing.T) {
@@ -313,12 +355,12 @@ func TestDeployTimeBarMissingOrZeroTimes(t *testing.T) {
 		m := deployEvent(t, testModel(120, 35), snapshot)
 		panel := m.viewPipe(32, 25)
 		checkDeployTimes(t, panel, "Прошло 2 мин")
-		checkDeployTextAbsent(t, panel, "Работа гейта", "Ждали выхода из 1С", "Из них простой базы", "■")
+		checkDeployTextAbsent(t, panel, "Работа гейта", "Ждали выхода из 1С", "Простой базы", "■")
 	}
 	m := deployEvent(t, testModel(120, 35), `{"kind":"deployPlan","phase":"execution","elapsedSeconds":120,"workSeconds":120,"operatorWaitSeconds":0,"sessionWaitSeconds":0,"downtimeSeconds":0,"downtimeActive":false}`)
 	panel := m.viewPipe(32, 25)
 	checkDeployTimes(t, panel, "Работа гейта 2 мин")
-	checkDeployTextAbsent(t, panel, "Ждали ответа", "Ждали выхода из 1С", "▓", "░", "Из них простой базы")
+	checkDeployTextAbsent(t, panel, "Ждали ответа", "Ждали выхода из 1С", "▓", "░", "Простой базы")
 }
 
 func TestDeployTimeBarCompact(t *testing.T) {
@@ -327,6 +369,13 @@ func TestDeployTimeBarCompact(t *testing.T) {
 	checkDeployTimes(t, short, "Вход в базу временно закрыт", "● Обновить конфигурацию БД")
 	if lipgloss.Height(short) > 8 {
 		t.Errorf("низкая панель вытеснила журнал:\n%s", short)
+	}
+	m = deployEvent(t, testModel(80, 15), strings.Replace(timedDeploy, `"waitKind":""`, `"waitKind":"sessions"`, 1))
+	view := m.View()
+	checkDeployTimes(t, view, "Прошло 31:35", "█ Работа 16:03", "▓ Ответ 0:31", "░ Выход из 1С 0:06", "■ Простой базы 14:55", "Вход в базу временно закрыт", "Гейт ждёт завершения сеансов 1С", "● Обновить конфигурацию БД")
+	tracks := deployTimeTracks(view)
+	if len(tracks) != 1 || lipgloss.Height(view) > 15 || lipgloss.Width(view) > 80 {
+		t.Errorf("в окне 80×15 ожидалась одна шкала и видимый текущий этап:\n%s", view)
 	}
 	snapshot := strings.NewReplacer(`"elapsedSeconds":1895`, `"elapsedSeconds":374399`, `"workSeconds":1792`, `"workSeconds":374297`).Replace(timedDeploy)
 	m = deployEvent(t, testModel(19, 80), snapshot)
@@ -352,7 +401,10 @@ func TestDeployTimeBarStopsWithRun(t *testing.T) {
 			m = next.(model)
 		}
 		panel := m.viewPipe(52, 30)
-		checkDeployTimes(t, panel, "Прошло "+elapsed, "Работа гейта 29 мин 52 с", "Ждали ответа 1 мин 31 с", "Ждали выхода из 1С 11 с", "Из них простой базы 14 мин 55 с", "При последней проверке вход был закрыт")
+		checkDeployTimes(t, panel, "Прошло "+elapsed, "Работа гейта 16 мин 3 с", "Ждали ответа 31 с", "Ждали выхода из 1С 6 с", "Простой базы 14 мин 55 с", "При последней проверке вход был закрыт")
+		if !finished {
+			checkDeployText(t, panel, "По последнему замеру")
+		}
 		checkDeployTextAbsent(t, panel, "Вход в базу временно закрыт", "Гейт ждёт", "Осталось около")
 	}
 }
@@ -370,15 +422,15 @@ func TestDeployOverdueWorkAndDowntime(t *testing.T) {
 	m := deployEvent(t, testModel(120, 38), `{"kind":"deployPlan","phase":"execution","nodes":[{"id":"selfcheck","title":"Самопроверка","status":"active","elapsedSeconds":1587,"expectedSeconds":193,"overdue":true},{"id":"report","title":"Отчёт","status":"pending","expectedSeconds":120}],"done":0,"total":2,"elapsedSeconds":1800,"workSeconds":1620,"downtimeSeconds":1450,"downtimeActive":true,"etaSeconds":120,"etaUnknown":1,"waitKind":"","operatorWaitSeconds":150,"sessionWaitSeconds":30}`)
 	m.running = true
 	panel := m.viewPipe(96, 25)
-	checkDeployTimes(t, panel, "Прошло 30 мин", "Из них простой базы 24 мин 10 с")
+	checkDeployTimes(t, panel, "Прошло 30 мин", "Простой базы 24 мин 10 с")
 	checkDeployText(t, panel, "Вход в базу временно закрыт", "Самопроверка · дольше оценки", "26 мин 27 с", "оценка 3 мин 13 с", "По части этапов ещё ~2 мин", "Этапов без оценки: 1")
 	next, _ := m.Update(tea.WindowSizeMsg{Width: 81, Height: 22})
 	m = next.(model)
-	checkDeployText(t, m.View(), "Самопроверка · дольше оценки", "Вход в базу временно закрыт", "Из них простой базы 24 мин 10 с")
+	checkDeployText(t, m.View(), "Самопроверка · дольше оценки", "Вход в базу временно закрыт")
 	m.deploy.received = time.Now().Add(-10 * time.Second)
 	m = deployEvent(t, m, `{"kind":"progress","title":"Формы","elapsed":1587,"expected":193,"remaining":0,"remainingUnknown":0}`)
 	panel = m.viewPipe(96, 25)
-	checkDeployTimes(t, panel, "Прошло 30 мин 10 с", "Из них простой базы 24 мин 20 с")
+	checkDeployTimes(t, panel, "Прошло 30 мин 10 с", "Простой базы 24 мин 20 с")
 	checkDeployText(t, panel, "Вход в базу временно закрыт", "По части этапов ещё ~2 мин", "Этапов без оценки: 1")
 
 	m = deployEvent(t, m, `{"kind":"deployPlan","phase":"execution","nodes":[{"id":"selfcheck","title":"Самопроверка","status":"active","elapsedSeconds":190,"expectedSeconds":193}],"done":0,"total":1,"elapsedSeconds":190,"workSeconds":190,"downtimeSeconds":0,"downtimeActive":false,"etaSeconds":3,"etaUnknown":0,"confidence":"medium"}`)

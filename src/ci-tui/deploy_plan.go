@@ -20,17 +20,19 @@ type deployNode struct {
 }
 
 type deployPlanFields struct {
-	Phase               string       `json:"phase"`
-	Nodes               []deployNode `json:"nodes"`
-	ElapsedSeconds      float64      `json:"elapsedSeconds"`
-	WorkSeconds         *float64     `json:"workSeconds"`
-	OperatorWaitSeconds *float64     `json:"operatorWaitSeconds"`
-	SessionWaitSeconds  *float64     `json:"sessionWaitSeconds"`
-	DowntimeSeconds     float64      `json:"downtimeSeconds"`
-	DowntimeActive      bool         `json:"downtimeActive"`
-	ETASeconds          float64      `json:"etaSeconds"`
-	ETAUnknown          int          `json:"etaUnknown"`
-	WaitKind            string       `json:"waitKind"`
+	Phase                       string       `json:"phase"`
+	Nodes                       []deployNode `json:"nodes"`
+	ElapsedSeconds              float64      `json:"elapsedSeconds"`
+	WorkSeconds                 *float64     `json:"workSeconds"`
+	OperatorWaitSeconds         *float64     `json:"operatorWaitSeconds"`
+	SessionWaitSeconds          *float64     `json:"sessionWaitSeconds"`
+	DowntimeSeconds             float64      `json:"downtimeSeconds"`
+	DowntimeOperatorWaitSeconds *float64     `json:"downtimeOperatorWaitSeconds"`
+	DowntimeSessionWaitSeconds  *float64     `json:"downtimeSessionWaitSeconds"`
+	DowntimeActive              bool         `json:"downtimeActive"`
+	ETASeconds                  float64      `json:"etaSeconds"`
+	ETAUnknown                  int          `json:"etaUnknown"`
+	WaitKind                    string       `json:"waitKind"`
 }
 
 type deployPlan struct {
@@ -245,6 +247,9 @@ func deployDuration(seconds float64) string {
 }
 
 func (m model) viewDeployPlan(width, height int) string {
+	if width <= 0 || height <= 0 {
+		return ""
+	}
 	p := m.deploy
 	age := 0.0
 	if !p.interrupted.IsZero() {
@@ -261,11 +266,15 @@ func (m model) viewDeployPlan(width, height int) string {
 		add(styleDim, "Состав уточняется")
 	}
 	clockAt := len(lines)
+	var status []string
 	if label := p.entryStatus(); label != "" {
-		add(styleWarn, "! "+label)
+		status = append(status, "! "+label)
 	}
 	if label := p.waitLabel(); label != "" {
-		add(styleWarn, label)
+		status = append(status, label)
+	}
+	if len(status) > 0 {
+		add(styleWarn, strings.Join(status, " · "))
 	}
 	etaAt := len(lines)
 	if p.Phase != "finished" && p.interrupted.IsZero() {
@@ -291,7 +300,12 @@ func (m model) viewDeployPlan(width, height int) string {
 	if len(lines)+len(timing) > budget {
 		lines = lines[:etaAt]
 	}
-	lines = slices.Insert(lines, clockAt, timing...)
+	if len(lines)+len(timing) <= budget {
+		lines = slices.Insert(lines, clockAt, timing...)
+	} else {
+		// Частичная легенда не объясняет цвета. В тесном окне сохраняем статус и текущий этап.
+		lines = lines[:min(len(lines), budget)]
+	}
 
 	// Длинный план показывает активный этап. Переносим и раскрашиваем лишь видимую часть списка.
 	room := height - len(lines)

@@ -100,6 +100,11 @@ function New-ActionsKit {
 
 @(
     @{
+        Name = 'deploy-pipeline-downtime-overlap'
+        Text = 'Простой и вложенные ожидания ответа и сеансов с учётом фактического времени блокировки'
+        Run = { & (Join-Path $ciRoot 'test/deploy-pipeline-cases.ps1') -Case overlap }
+    }
+    @{
         Name = 'deploy-pipeline-overrun-and-downtime'
         Text = 'Ночной выпуск: исчерпанный прогноз, сигнал внимания и простой базы'
         Run = { & (Join-Path $ciRoot 'test/deploy-pipeline-cases.ps1') -Case overrun }

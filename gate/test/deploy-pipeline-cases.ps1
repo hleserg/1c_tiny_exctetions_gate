@@ -1,6 +1,6 @@
 ﻿#requires -Version 5.1
 # Отдельная область скрипта для часов и состояния остановки UI. Вызывается штатным test/tests.ps1.
-param([Parameter(Mandatory)][ValidateSet('overrun','history')][string]$Case)
+param([Parameter(Mandatory)][ValidateSet('overrun','history','overlap')][string]$Case)
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 $ciRoot = Split-Path -Parent $PSScriptRoot
@@ -11,6 +11,74 @@ $ciRoot = Split-Path -Parent $PSScriptRoot
 function Check {
     param([bool]$Condition, [string]$Text)
     if (-not $Condition) { throw $Text }
+}
+
+if ($Case -eq 'overlap') {
+    $script:UiChannelDir = 'fixture'
+    function Send-UiEvent { param($Data) $script:lastPipelineEvent = $Data }
+    function Check-Overlap {
+        param([int]$Downtime, [int]$Operator, [int]$Sessions)
+        $frame = $script:lastPipelineEvent
+        Check ($frame.ContainsKey('downtimeOperatorWaitSeconds') -and $frame.ContainsKey('downtimeSessionWaitSeconds')) 'В снимке отсутствует пересечение простоя с ожиданием'
+        Check ($frame.downtimeSeconds -eq $Downtime -and $frame.downtimeOperatorWaitSeconds -is [int] -and
+            $frame.downtimeSessionWaitSeconds -is [int] -and $frame.downtimeOperatorWaitSeconds -eq $Operator -and
+            $frame.downtimeSessionWaitSeconds -eq $Sessions) ("В {0} с ожидались простой {1}, ответ {2}, сеансы {3}" -f $frame.elapsedSeconds, $Downtime, $Operator, $Sessions)
+    }
+    Initialize-DeployPipeline
+    $clock = [pscustomobject]@{Elapsed=[TimeSpan]::Zero}
+    $clock | Add-Member ScriptMethod Stop {}
+    $script:DeployPipelineState.clock = $clock
+    $epoch = $script:DeployPipelineState.beganUtc
+    Set-DeployPipelinePlan execution @(@{id='check';title='Проверка'})
+    Check-Overlap 0 0 0
+
+    # Оператор ждёт с 10-й по 50-ю секунду. Ожидание сеансов 20–40 имеет приоритет.
+    $clock.Elapsed = [TimeSpan]::FromSeconds(10)
+    Set-DeployPipelineWait operator $true
+    Set-DeployPipelineWait operator $true
+    $clock.Elapsed = [TimeSpan]::FromSeconds(20)
+    Set-DeployPipelineWait sessions $true
+    $clock.Elapsed = [TimeSpan]::FromSeconds(30)
+    Set-DeployPipelineWait operator $false
+    $clock.Elapsed = [TimeSpan]::FromSeconds(40)
+    Set-DeployPipelineWait sessions $false
+    $clock.Elapsed = [TimeSpan]::FromSeconds(50)
+    Set-DeployPipelineWait operator $false
+
+    # Границы [15,65] приходят позже и попадают внутрь уже завершённых ожиданий.
+    $clock.Elapsed = [TimeSpan]::FromSeconds(55)
+    Set-DeployPipelineDowntime $true -At $epoch.AddSeconds(15)
+    Check-Overlap 40 15 20
+    $clock.Elapsed = [TimeSpan]::FromSeconds(60)
+    Set-DeployPipelineWait sessions $true
+    $clock.Elapsed = [TimeSpan]::FromSeconds(70)
+    Set-DeployPipelineWait operator $true
+    $clock.Elapsed = [TimeSpan]::FromSeconds(75)
+    Set-DeployPipelineWait sessions $false
+    $clock.Elapsed = [TimeSpan]::FromSeconds(80)
+    Publish-DeployPipeline
+    Check-Overlap 65 20 35
+    $clock.Elapsed = [TimeSpan]::FromSeconds(85)
+    Set-DeployPipelineDowntime $false -At $epoch.AddSeconds(65)
+    Check-Overlap 50 15 25
+    $clock.Elapsed = [TimeSpan]::FromSeconds(90)
+    Set-DeployPipelineWait operator $false
+    Check-Overlap 50 15 25
+
+    # Второй запрет пересекает хвост прошлого ожидания и остаётся активным в итоге.
+    $clock.Elapsed = [TimeSpan]::FromSeconds(95)
+    Set-DeployPipelineDowntime $true -At $epoch.AddSeconds(88)
+    Check-Overlap 57 17 25
+    $clock.Elapsed = [TimeSpan]::FromSeconds(96)
+    Set-DeployPipelineWait operator $true
+    $clock.Elapsed = [TimeSpan]::FromSeconds(100)
+    Close-DeployPipeline completed
+    Check-Overlap 62 21 25
+    $frame = $script:lastPipelineEvent
+    Check ($frame.phase -eq 'finished' -and $frame.downtimeActive -and $frame.waitKind -eq '' -and
+        $frame.elapsedSeconds -eq 100 -and $frame.operatorWaitSeconds -eq 39 -and $frame.sessionWaitSeconds -eq 35 -and
+        $frame.workSeconds -eq 26) 'Финальные итоги должны сохранить пересечение и всё календарное время'
+    return
 }
 
 if ($Case -eq 'overrun') {
