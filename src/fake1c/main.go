@@ -108,6 +108,11 @@ type processing struct {
 	WaitBuild       string   `json:"waitBuild"`
 	Old             string   `json:"old"`
 	NoResult        bool     `json:"noresult"`
+	NeedsSetup      string   `json:"needssetup"`
+	SetupReason     string   `json:"setupreason"`
+	SchedulesApplied string  `json:"schedulesapplied"`
+	NotifyMail      string   `json:"notifymail"`
+	NotifyTask      string   `json:"notifytask"`
 }
 
 type unitCase struct {
@@ -1122,6 +1127,21 @@ func processingRun(mode string, r processing, dir string, p map[string]string) {
 			kept = "1"
 		}
 		lines = append(lines, "commandsold=Печать", "commandsnew=Печать", "targetsold=Документ.Заказ", "targetsnew=Документ.Заказ", "targetskept="+kept, "publication=Используется")
+		if r.NeedsSetup != "" {
+			lines = append(lines, "needssetup="+r.NeedsSetup)
+		}
+		if r.SetupReason != "" {
+			lines = append(lines, "setupreason="+r.SetupReason)
+		}
+		if r.SchedulesApplied != "" {
+			lines = append(lines, "schedulesapplied="+r.SchedulesApplied)
+		}
+		if r.NotifyMail != "" {
+			lines = append(lines, "notifymail="+r.NotifyMail)
+		}
+		if r.NotifyTask != "" {
+			lines = append(lines, "notifytask="+r.NotifyTask)
+		}
 	}
 	writeUTF8(dir+"result.txt", strings.Join(lines, "\n"))
 }

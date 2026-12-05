@@ -65,15 +65,17 @@ function ConvertFrom-GhJsonString {
 
 function Get-GitBlobSha {
     # Хеш, под которым git хранит содержимое файла: SHA-1 от «blob <длина>\0<байты>».
-    param([byte[]]$Bytes)
+    param([byte[]]$Bytes, [System.Security.Cryptography.SHA1]$Sha = $null)
     $header = [System.Text.Encoding]::ASCII.GetBytes(('blob {0}' -f $Bytes.Length) + [char]0)
-    $sha = [System.Security.Cryptography.SHA1]::Create()
+    $own = ($null -eq $Sha)
+    if ($own) { $Sha = [System.Security.Cryptography.SHA1]::Create() }
+    else { $Sha.Initialize() }
     try {
-        [void]$sha.TransformBlock($header, 0, $header.Length, $null, 0)
-        [void]$sha.TransformFinalBlock($Bytes, 0, $Bytes.Length)
-        return ([System.BitConverter]::ToString($sha.Hash).Replace('-', '').ToLowerInvariant())
+        [void]$Sha.TransformBlock($header, 0, $header.Length, $null, 0)
+        [void]$Sha.TransformFinalBlock($Bytes, 0, $Bytes.Length)
+        return ([System.BitConverter]::ToString($Sha.Hash).Replace('-', '').ToLowerInvariant())
     }
-    finally { $sha.Dispose() }
+    finally { if ($own) { $Sha.Dispose() } }
 }
 
 function Test-GhTextBytes {
