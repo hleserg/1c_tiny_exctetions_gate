@@ -493,6 +493,31 @@ foreach ($source in @('new', 'changed', 'current')) {
 }
 $unitPassed = $false
 
+function Resolve-StepLogPath {
+    param([string]$RunDir, [string]$LogPath)
+    if (-not $LogPath) { return '' }
+    $runFull = [System.IO.Path]::GetFullPath($RunDir).TrimEnd('\', '/')
+    $runName = Split-Path -Leaf $runFull
+    $norm = $LogPath.Replace('/', '\')
+    $candidates = New-Object System.Collections.Generic.List[string]
+    $marker = '\' + $runName + '\'
+    $idx = $norm.LastIndexOf($marker, [System.StringComparison]::OrdinalIgnoreCase)
+    if ($idx -ge 0) {
+        $rel = $norm.Substring($idx + $marker.Length).TrimStart('\')
+        if ($rel -and -not ($rel -match '(^|\\)\.\.(\\|$)')) {
+            $candidates.Add((Join-Path $runFull $rel))
+        }
+    }
+    if (-not [System.IO.Path]::IsPathRooted($norm) -and -not ($norm -match '(^|\\)\.\.(\\|$)')) {
+        $candidates.Add((Join-Path $runFull $norm))
+    }
+    $candidates.Add((Join-Path $runFull (Split-Path -Leaf $norm)))
+    foreach ($candidate in $candidates) {
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+    }
+    return $candidates[0]
+}
+
 # Шаги, которые не прошли и не разбираются ниже по своим записям.
 foreach ($step in $steps) {
     $status = [string](Get-JsonProperty $step 'status' '')
@@ -520,9 +545,10 @@ foreach ($step in $steps) {
     $logTail = ''
     $logPath = [string](Get-JsonProperty $step 'log' '')
     if ($logPath) {
-        $localLog = Join-Path $RunDir (Split-Path -Leaf $logPath)
+        $localLog = Resolve-StepLogPath -RunDir $RunDir -LogPath $logPath
         $tailLines = @(Read-TextLines $localLog | Where-Object { $_.Trim().Length -gt 0 } | ForEach-Object { $_.Trim().TrimStart([char]0xFEFF) })
-        if ($tailLines.Count -gt 0) { $logTail = (@($tailLines | Select-Object -Last 3) -join ' | ') }
+        $tailLimit = if ($name -eq 'Модульные тесты') { 5 } else { 3 }
+        if ($tailLines.Count -gt 0) { $logTail = (@($tailLines | Select-Object -Last $tailLimit) -join ' | ') }
     }
     $why = $detail
     $todo = ''

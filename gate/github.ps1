@@ -65,15 +65,17 @@ function ConvertFrom-GhJsonString {
 
 function Get-GitBlobSha {
     # Хеш, под которым git хранит содержимое файла: SHA-1 от «blob <длина>\0<байты>».
-    param([byte[]]$Bytes)
+    param([byte[]]$Bytes, [System.Security.Cryptography.SHA1]$Sha = $null)
     $header = [System.Text.Encoding]::ASCII.GetBytes(('blob {0}' -f $Bytes.Length) + [char]0)
-    $sha = [System.Security.Cryptography.SHA1]::Create()
+    $own = ($null -eq $Sha)
+    if ($own) { $Sha = [System.Security.Cryptography.SHA1]::Create() }
+    else { $Sha.Initialize() }
     try {
-        [void]$sha.TransformBlock($header, 0, $header.Length, $null, 0)
-        [void]$sha.TransformFinalBlock($Bytes, 0, $Bytes.Length)
-        return ([System.BitConverter]::ToString($sha.Hash).Replace('-', '').ToLowerInvariant())
+        [void]$Sha.TransformBlock($header, 0, $header.Length, $null, 0)
+        [void]$Sha.TransformFinalBlock($Bytes, 0, $Bytes.Length)
+        return ([System.BitConverter]::ToString($Sha.Hash).Replace('-', '').ToLowerInvariant())
     }
-    finally { $sha.Dispose() }
+    finally { if ($own) { $Sha.Dispose() } }
 }
 
 function Test-GhTextBytes {
@@ -341,8 +343,9 @@ function Add-GhTreePortion {
 
 function New-GhCommit {
     # Коммит поверх Parent: Changes - список Path (через /) и Bytes ($null - удалить файл). Ветки не двигает,
-    # возвращает хеш коммита. Текст идёт прямо в дерево порциями (дерево поверх дерева), двоичное - блобами.
-    param($Gh, [string]$Parent, $Changes, [string]$Message)
+    # возвращает хеш коммита. Текст идёт прямо в дерево порциями (дерево поверх дерева), двоичное и крупные
+    # файлы (при BlobCache) - блобами с кэшированием по blob-sha.
+    param($Gh, [string]$Parent, $Changes, [string]$Message, [hashtable]$BlobCache = $null)
     if ($Gh.FakeDir) {
         $files = @{}
         if ($Parent) { $files = (Read-GhFakeCommit $Gh $Parent).Files }
@@ -368,16 +371,27 @@ function New-GhCommit {
         if ($null -eq $change.Bytes) {
             $entries.Add(('{"path":' + $pathJson + ',"mode":"100644","type":"blob","sha":null}'))
         }
-        elseif (Test-GhTextBytes ([byte[]]$change.Bytes)) {
-            $text = (New-Object System.Text.UTF8Encoding($false)).GetString([byte[]]$change.Bytes)
-            $entries.Add(('{"path":' + $pathJson + ',"mode":"100644","type":"blob","content":' + (ConvertTo-GhJsonString $text) + '}'))
-            $portion += $text.Length
-        }
         else {
-            $blobBody = '{"encoding":"base64","content":"' + [Convert]::ToBase64String([byte[]]$change.Bytes) + '"}'
-            $blobAnswer = Invoke-GhApi -Gh $Gh -Method 'POST' -Path ('/repos/{0}/git/blobs' -f $Gh.Repo) -Body $blobBody
-            $entries.Add(('{"path":' + $pathJson + ',"mode":"100644","type":"blob","sha":"' + (Get-GhJsonValue $blobAnswer.Text 'sha') + '"}'))
-            $portion += 200
+            $rawBytes = [byte[]]$change.Bytes
+            $blobKey = ''
+            if ($null -ne $BlobCache) { $blobKey = Get-GitBlobSha $rawBytes }
+            if ($blobKey -and $BlobCache.ContainsKey($blobKey)) {
+                $entries.Add(('{"path":' + $pathJson + ',"mode":"100644","type":"blob","sha":"' + $BlobCache[$blobKey] + '"}'))
+                $portion += 200
+            }
+            elseif ((Test-GhTextBytes $rawBytes) -and ($null -eq $BlobCache -or $rawBytes.Length -lt 65536)) {
+                $text = (New-Object System.Text.UTF8Encoding($false)).GetString($rawBytes)
+                $entries.Add(('{"path":' + $pathJson + ',"mode":"100644","type":"blob","content":' + (ConvertTo-GhJsonString $text) + '}'))
+                $portion += $text.Length
+            }
+            else {
+                $blobBody = '{"encoding":"base64","content":"' + [Convert]::ToBase64String($rawBytes) + '"}'
+                $blobAnswer = Invoke-GhApi -Gh $Gh -Method 'POST' -Path ('/repos/{0}/git/blobs' -f $Gh.Repo) -Body $blobBody
+                $blobSha = Get-GhJsonValue $blobAnswer.Text 'sha'
+                if ($blobKey) { $BlobCache[$blobKey] = $blobSha }
+                $entries.Add(('{"path":' + $pathJson + ',"mode":"100644","type":"blob","sha":"' + $blobSha + '"}'))
+                $portion += 200
+            }
         }
         # Порция дерева - до ~4 МБ текста или 400 файлов: один большой запрос GitHub может не принять.
         if ($portion -gt 4000000 -or $entries.Count -ge 400) {
