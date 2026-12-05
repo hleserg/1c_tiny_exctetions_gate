@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -242,45 +243,58 @@ func deployDuration(seconds float64) string {
 
 // Время закрытого входа входит в общее время. Текущий статус под цифрами
 // показывает, продолжает ли гейт держать блокировку.
-func (p deployPlan) clockLines(width int, age float64) []string {
+func (p deployPlan) clockLines(width int, age float64, hints bool) []string {
 	const elapsedLabel, downtimeLabel = "С начала", "Простой базы"
-	row := func(label, value string, valueStyle lipgloss.Style) string {
+	const elapsedHint, downtimeHint = "с ожиданиями", "из них без входа"
+	row := func(label, value, hint string, ink lipgloss.Style) []string {
+		var lines []string
 		if lipgloss.Width(label+" "+value) <= width {
-			return styleMuted.Render(label) + " " + valueStyle.Render(value)
+			lines = append(lines, ink.Render(label)+" "+ink.Bold(true).Render(value))
+		} else {
+			lines = append(lines, strings.Split(wrapBlock(label, width, ink), "\n")...)
+			lines = append(lines, strings.Split(wrapBlock(value, width, ink.Bold(true)), "\n")...)
 		}
-		return wrapBlock(label, width, styleMuted) + "\n" + wrapBlock(value, width, valueStyle)
+		if hints {
+			lines = append(lines, strings.Split(wrapBlock(hint, width, styleMuted), "\n")...)
+		}
+		return lines
 	}
 	elapsed := deployDuration(p.ElapsedSeconds + age)
 	if !p.DowntimeActive && p.DowntimeSeconds <= 0 {
-		return []string{row(elapsedLabel, elapsed, styleBold)}
+		return row(elapsedLabel, elapsed, elapsedHint, styleText)
 	}
 
 	downtime := p.DowntimeSeconds
-	valueStyle := styleBold
+	ink := styleText
 	if p.DowntimeActive {
-		valueStyle = styleWarnBold
+		ink = styleWarn
 		if p.interrupted.IsZero() && p.Phase != "finished" {
 			downtime += age
 		}
 	}
 	locked := deployDuration(downtime)
-	const gap = "   "
+	const gap = "  "
 	left := max(lipgloss.Width(elapsedLabel), lipgloss.Width(elapsed))
 	right := max(lipgloss.Width(downtimeLabel), lipgloss.Width(locked))
+	if hints {
+		left = max(left, lipgloss.Width(elapsedHint))
+		right = max(right, lipgloss.Width(downtimeHint))
+	}
 	if left+len(gap)+right <= width {
 		column := func(label string) string {
 			return label + strings.Repeat(" ", left-lipgloss.Width(label)) + gap
 		}
-		return []string{
-			styleMuted.Render(column(elapsedLabel) + downtimeLabel),
-			styleBold.Render(column(elapsed)) + valueStyle.Render(locked),
+		lines := []string{
+			styleText.Render(column(elapsedLabel)) + ink.Render(downtimeLabel),
+			styleBold.Render(column(elapsed)) + ink.Bold(true).Render(locked),
 		}
+		if hints {
+			lines = append(lines, styleMuted.Render(column(elapsedHint)+downtimeHint))
+		}
+		return lines
 	}
 	// Длинные показания в узком окне ставим друг под другом.
-	return []string{
-		row(elapsedLabel, elapsed, styleBold),
-		row(downtimeLabel, locked, valueStyle),
-	}
+	return append(row(elapsedLabel, elapsed, elapsedHint, styleText), row(downtimeLabel, locked, downtimeHint, ink)...)
 }
 
 func (m model) viewDeployPlan(width, height int) string {
@@ -301,9 +315,7 @@ func (m model) viewDeployPlan(width, height int) string {
 	} else if m.width >= minWidthForSteps && p.total > 0 {
 		lines = append(lines, m.overall.ViewAs(p.fraction())+fmt.Sprintf(" %d%%", int(100*p.fraction())))
 	}
-	for _, row := range p.clockLines(width, age) {
-		lines = append(lines, strings.Split(row, "\n")...)
-	}
+	clockAt := len(lines)
 	if label := p.entryStatus(); label != "" {
 		add(styleWarn, "! "+label)
 	}
@@ -322,6 +334,12 @@ func (m model) viewDeployPlan(width, height int) string {
 		}
 	}
 
+	clocks := p.clockLines(width, age, true)
+	if len(p.Nodes) > 0 && len(lines)+len(clocks) >= height {
+		clocks = p.clockLines(width, age, false)
+	}
+	lines = slices.Insert(lines, clockAt, clocks...)
+
 	// Длинный план показывает активный этап. Переносим и раскрашиваем лишь видимую часть списка.
 	room := height - len(lines)
 	if room <= 0 || len(p.Nodes) == 0 {
@@ -333,6 +351,13 @@ func (m model) viewDeployPlan(width, height int) string {
 	}
 	focus := p.focusNode()
 	from, to := max(0, focus-room), min(len(p.Nodes), focus+room+1)
+	if room >= 3 {
+		key := p.stageLegend(p.Nodes[from:to], width)
+		if len(key) <= room-2 {
+			lines = append(lines, key...)
+			room -= len(key)
+		}
+	}
 	var rows []string
 	focusRow := 0
 	for i := from; i < to; i++ {
@@ -376,13 +401,53 @@ func (p deployPlan) focusNode() int {
 	return len(p.Nodes) - 1
 }
 
+// В легенде и строке этапа один и тот же знак и цвет.
+var deployMarks = map[string]struct {
+	icon, meaning string
+	style         lipgloss.Style
+}{
+	"done":    {"√", "готово", styleOkBold},
+	"active":  {"●", "текущий", lipgloss.NewStyle().Foreground(lipgloss.Color("117")).Bold(true)},
+	"pending": {"○", "впереди", styleMuted},
+}
+
+func (p deployPlan) stageLegend(nodes []deployNode, width int) []string {
+	var lines []string
+	line := ""
+	for _, status := range []string{"done", "active", "pending"} {
+		if status != "done" && (p.Phase == "finished" || !p.interrupted.IsZero()) {
+			continue
+		}
+		if !slices.ContainsFunc(nodes, func(n deployNode) bool { return n.Status == status }) {
+			continue
+		}
+		mark := deployMarks[status]
+		item := mark.style.Render(mark.icon + " " + mark.meaning)
+		if line != "" && lipgloss.Width(line+"  "+item) > width {
+			lines = append(lines, line)
+			line = ""
+		}
+		if line != "" {
+			line += "  "
+		}
+		line += item
+	}
+	if line != "" {
+		lines = append(lines, line)
+	}
+	return lines
+}
+
 func (n deployNode) render(width int, age float64, wait string, interrupted bool) string {
-	icon, style := "○", styleTrack
+	mark, ok := deployMarks[n.Status]
+	if !ok {
+		mark = deployMarks["pending"]
+	}
+	icon, style := mark.icon, mark.style
 	label := n.Title
 	seconds := n.ElapsedSeconds
 	switch n.Status {
 	case "active":
-		icon, style = "●", styleAccentBold
 		if interrupted {
 			icon, style = "?", styleWarn
 			label += " · результат неизвестен"
@@ -390,10 +455,8 @@ func (n deployNode) render(width int, age float64, wait string, interrupted bool
 		if wait == "" {
 			seconds += age
 		}
-	case "done":
-		icon, style = "√", styleMuted
 	case "failed":
-		icon, style = "×", styleBad
+		icon, style = "×", styleBadBold
 		label += " · ошибка"
 	case "skipped":
 		icon, style = "-", styleDim
@@ -401,6 +464,10 @@ func (n deployNode) render(width int, age float64, wait string, interrupted bool
 	case "notrun":
 		icon, style = "-", styleDim
 		label += " · не выполнялся"
+	}
+	prefix := style.Render(icon) + " "
+	if n.Status == "done" {
+		style = styleText
 	}
 	// Движок присылает сигнал при превышении минимум на минуту и на 20 процентов.
 	// Между снимками тот же порог применяется к чистому времени работающего этапа.
@@ -420,5 +487,5 @@ func (n deployNode) render(width int, age float64, wait string, interrupted bool
 	if !interrupted && (n.Status == "pending" || n.Status == "active" || overdue) && n.ExpectedSeconds != nil {
 		label += " · оценка " + deployDuration(*n.ExpectedSeconds)
 	}
-	return hang(style.Render(icon)+" ", label, width, style)
+	return hang(prefix, label, width, style)
 }
