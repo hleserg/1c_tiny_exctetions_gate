@@ -7560,6 +7560,38 @@ if ($env:CI_FAKE_HTTP) {
         }
     },
     @{
+        Name = 'menu-startup-update-repo-case'
+        Text = 'разный регистр владельца и репозитория в ответе GitHub; комплект разрешён только с доверенного пути и числовым ID'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name @{ UpdateRepo = 'OwNeR/RePo'; GitHubTokenPassFile = 'secrets\github.txt' }
+            $fake = New-FakeGateRelease $sb $Name
+            $update = @{ Kind = 'one'; Header = 'Гейт расширений'; Item = '^Обновить гейт из GitHub' }
+            $r = Invoke-Script -Sandbox $sb -Arguments '-CheckUpdate' -WaitForMenuNote -Answers @(
+                $update, @{ Kind = 'one'; Header = 'Доступен гейт'; Item = '^Обновить до 20991231' },
+                @{ Kind = 'one'; Header = 'Гейт обновлён'; Item = '^Закрыть ci' })
+            $marker = Join-Path $sb 'installed-marker.txt'
+            Check ($r.ExitCode -eq 0 -and $r.UnusedAnswers -eq 0 -and $r.Unexpected.Count -eq 0 -and [IO.File]::Exists($marker)) 'каноническое имя owner/repo не принято для профиля OwNeR/RePo'
+            [IO.File]::Delete($marker)
+
+            $catalogFile = Join-Path $fake.Http 'https___api.github.com_repos_owner_repo_releases_per_page_30'
+            $catalog = [IO.File]::ReadAllText($catalogFile)
+            $asset = 'https://api.github.com/repos/owner/repo/releases/assets/1'
+            foreach ($badUrl in @('https://outside.example/repos/owner/repo/releases/assets/1',
+                'https://api.github.com/repos/owner/other/releases/assets/1',
+                'https://api.github.com/repos/owner/repo/releases/assets/abc')) {
+                [IO.File]::WriteAllText($catalogFile, $catalog.Replace($asset, $badUrl), $utf8)
+                $requests = Join-Path $fake.Http 'requests.log'
+                [IO.File]::Delete($requests)
+                $r = Invoke-Script -Sandbox $sb -Arguments '-CheckUpdate' -WaitForMenuNote -Answers @(
+                    $update, @{ Kind = 'one'; Header = 'Результат - выше'; Index = 0 },
+                    @{ Kind = 'one'; Header = 'Гейт расширений'; Item = '^Выход$' })
+                Check ($r.UnusedAnswers -eq 0 -and $r.Unexpected.Count -eq 0 -and ($r.Output -join ' ') -match 'Предложение обновления устарело') "допущена ссылка $badUrl"
+                Check ([IO.File]::ReadAllLines($requests).Count -eq 1 -and -not [IO.File]::Exists($marker)) "запрошен посторонний комплект $badUrl"
+            }
+        }
+    },
+    @{
         Name = 'menu-update-restart'
         Text = 'меню гейта: после «Обновить гейт из GitHub» - не «Вернуться в меню», а «Перезапустить ci» или «Закрыть ci»; ci.exe получает событие close (restart - по выбору), меню второй раз не открывается'
         Run = {

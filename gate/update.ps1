@@ -391,12 +391,13 @@ try {
     $token = Get-UpdateToken ([string](Get-UpdateSetting $cfg 'GitHubTokenPassFile' ''))
     if ($MenuOffer) {
         # Предложение принадлежит этому профилю и установке. Загружать можно только Release Asset того же API.
-        $assetPrefix = $api.TrimEnd('/') + '/repos/' + $repo + '/releases/assets/'
+        # GitHub возвращает канонический регистр owner/repo, даже если в настройках он другой.
+        $assetPattern = '\A{0}/repos/(?i:{1})/releases/assets/[0-9]+\z' -f [regex]::Escape($api.TrimEnd('/')), [regex]::Escape($repo)
         $release = $MenuOffer.Release
-        if ($MenuOffer.Installed -cne $installed -or $MenuOffer.Repo -cne $repo -or $MenuOffer.Api -cne $api -or
+        if ($MenuOffer.Installed -cne $installed -or -not [string]::Equals($MenuOffer.Repo, $repo, [StringComparison]::OrdinalIgnoreCase) -or $MenuOffer.Api -cne $api -or
             $release.Version -cnotmatch '^\d{8}\.\d{6}\z' -or $release.Version -le $installed -or
             $release.Tag -cne ($prefix + $release.Version) -or $release.Tag -cne [IO.Path]::GetFileName($release.Tag) -or
-            $release.AssetName -cnotmatch '^ci-gate_[\w.-]+\.zip\z' -or $release.AssetUrl -cnotmatch ('^' + [regex]::Escape($assetPrefix) + '[0-9]+\z')) {
+            $release.AssetName -cnotmatch '^ci-gate_[\w.-]+\.zip\z' -or -not [regex]::IsMatch([string]$release.AssetUrl, $assetPattern, [Text.RegularExpressions.RegexOptions]::CultureInvariant)) {
             throw 'Предложение обновления устарело или не соответствует профилю. Откройте список релизов заново.'
         }
         $targetVersion = $release.Version
