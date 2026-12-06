@@ -113,6 +113,7 @@ type processing struct {
 	SchedulesApplied string  `json:"schedulesapplied"`
 	NotifyMail      string   `json:"notifymail"`
 	NotifyTask      string   `json:"notifytask"`
+	ElapsedMs       string   `json:"elapsedms"`
 }
 
 type unitCase struct {
@@ -1141,6 +1142,9 @@ func processingRun(mode string, r processing, dir string, p map[string]string) {
 		}
 		if r.NotifyTask != "" {
 			lines = append(lines, "notifytask="+r.NotifyTask)
+		}
+		if r.ElapsedMs != "" {
+			lines = append(lines, "elapsedms="+r.ElapsedMs)
 		}
 	}
 	writeUTF8(dir+"result.txt", strings.Join(lines, "\n"))

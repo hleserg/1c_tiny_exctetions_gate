@@ -2766,9 +2766,15 @@ function Read-ProdProcessingSessionResult {
     if (-not $hasResult) {
         $message = ("Клиент {0} за {1} с не создал {2}. Результат записи неизвестен. Перед повтором сравни версию и файл карточки со снимком. Проверь вход клиента и журнал регистрации в момент запуска." -f $script:ProdBase, $Seconds, $resultFile)
     }
+    $itemSeconds = $null
+    $elapsedMsText = [string](Get-Setting $values 'elapsedms' '')
+    $elapsedMsVal = 0.0
+    if ($elapsedMsText -and [double]::TryParse($elapsedMsText.Replace(',', '.'), [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$elapsedMsVal) -and $elapsedMsVal -ge 0) {
+        $itemSeconds = $elapsedMsVal / 1000.0
+    }
     return [pscustomobject]@{
         Done = $hasResult; Status = [string](Get-Setting $values 'status' ''); Message = $message; Values = $values
-        FormErrors = $formErrors.ToArray(); OldB64 = $savedOld; Seconds = $Seconds; ResultFile = $resultFile
+        FormErrors = $formErrors.ToArray(); OldB64 = $savedOld; Seconds = $Seconds; ItemSeconds = $itemSeconds; ResultFile = $resultFile
     }
 }
 
@@ -5143,6 +5149,23 @@ function New-GitVerifiedCommit {
             if ($_.Kind -eq 'delete') { [pscustomobject]@{ Path = $_.Path; Bytes = $null } }
             else { [pscustomobject]@{ Path = $_.Path; Bytes = [System.IO.File]::ReadAllBytes($_.File) } }
         })
+    if ($list.Count -eq 0) { throw 'нет изменений для коммита. Ветки не трогаю' }
+    if ($Parent) {
+        $parentFiles = Get-GhFiles -Gh $Setup.Gh -Commit $Parent
+        $hasEffectiveChange = $false
+        foreach ($item in $Changes) {
+            if ($item.Kind -eq 'delete') {
+                if ($parentFiles.ContainsKey($item.Path)) { $hasEffectiveChange = $true; break }
+            }
+            else {
+                $itemSha = if ($item.PSObject.Properties['Sha'] -and $item.Sha) { [string]$item.Sha } else { Get-GitBlobSha ([System.IO.File]::ReadAllBytes($item.File)) }
+                if (-not $parentFiles.ContainsKey($item.Path) -or [string]$parentFiles[$item.Path] -cne $itemSha) { $hasEffectiveChange = $true; break }
+            }
+        }
+        if (-not $hasEffectiveChange) {
+            throw ("изменения полностью совпадают с коммитом {0}: пустой коммит не создаю. Ветки не трогаю" -f (Get-GitShort $Parent))
+        }
+    }
     $sha = New-GhCommit -Gh $Setup.Gh -Parent $Parent -Changes $list -Message $Message
     $check = Get-GhFiles -Gh $Setup.Gh -Commit $sha
     $bad = @($Changes | Where-Object { ($_.Kind -eq 'delete' -and $check.ContainsKey($_.Path)) -or ($_.Kind -ne 'delete' -and [string]$check[$_.Path] -ne $_.Sha) })
@@ -5531,7 +5554,7 @@ function Invoke-GitExport {
     $manifest = 'processings/manifest.json'
     $publishedFolders = [hashtable]::new([StringComparer]::Ordinal)
     foreach ($folder in $comparison.PublishedProcessings.Keys) { $publishedFolders[$folder] = $comparison.PublishedProcessings[$folder] }
-    if ($base -ne $head.Sha) {
+    if ($base -ne $head.Sha -or $comparison.PublishedVersion) {
         $sameFolders = @{}
         $keptChanges = New-Object System.Collections.Generic.List[object]
         foreach ($ch in $changes) {
@@ -6684,7 +6707,7 @@ function Invoke-GitImport {
     foreach ($folder in $comparison.PublishedProcessings.Keys) { $publishedFolders[$folder] = $comparison.PublishedProcessings[$folder] }
     # Совпадающее с main - не правка temp, а недогруженная прежняя загрузка (раздел 5.26: обрыв после первого объекта).
     $sameAsHead = @()
-    if ($drift.Count -gt 0 -and $known -and $known -ne $head.Sha) {
+    if ($drift.Count -gt 0 -and $head.Sha -and (($known -and $known -ne $head.Sha) -or $comparison.PublishedVersion)) {
         $sameAsHead = @($drift | Where-Object { Test-GitSameAsHead $_ $compareHead })
         if ($sameAsHead.Count -gt 0) {
             Write-Line ("  в {0} уже как в {1} (прежняя загрузка оборвалась?): {2} - это не правки, догружаю остальное" -f $script:TempBase, $Setup.Branch, (@($sameAsHead | ForEach-Object { $_.Path } | Select-Object -First 3) -join ', ')) 'Yellow'
@@ -10371,7 +10394,7 @@ function New-DeployProcessingRegSpec {
 }
 
 function Complete-DeployProcessingRegResult {
-    param($Proc, $Session, [string]$Title, [string]$ObjectStep)
+    param($Proc, $Session, [string]$Title, [string]$ObjectStep, [Nullable[double]]$ElapsedSeconds = $null)
     $values = $Session.Values
     $Proc.Ref = [string](Get-Setting $values 'ref' '')
     if ([string](Get-Setting $values 'objversion' '')) { $Proc.NewVersion = [string](Get-Setting $values 'objversion' '') }
@@ -10384,13 +10407,13 @@ function Complete-DeployProcessingRegResult {
         # Итога нет: записалась ли обработка, неизвестно. Прежняя версия успела сохраниться - откат возможен.
         $touchedProcessings.Add($Proc)
         Write-Line ("[FAIL] {0}: {1}" -f $Title, $Session.Message) 'Red'
-        Complete-DeployPipelineStep -Id $ObjectStep -Status failed
+        Complete-DeployPipelineStep -Id $ObjectStep -Status failed -ElapsedSeconds $ElapsedSeconds
         return $false
     }
     if ($Session.Status -ne 'done' -and -not $Proc.Ref) {
         # Не записана: справочник не менялся.
         Write-Line ("[FAIL] {0}: не записана, {1}" -f $Title, $Session.Message) 'Red'
-        Complete-DeployPipelineStep -Id $ObjectStep -Status failed
+        Complete-DeployPipelineStep -Id $ObjectStep -Status failed -ElapsedSeconds $ElapsedSeconds
         return $false
     }
     $touchedProcessings.Add($Proc)
@@ -10431,7 +10454,7 @@ function Complete-DeployProcessingRegResult {
             if ($Proc.SchedulesApplied) { Add-GateOperationLine -Context $script:DeployReport -Text ("  расписание из {0}: {1}" -f $script:TempBase, $Proc.SchedulesApplied) }
         }
     }
-    Complete-DeployPipelineStep -Id $ObjectStep
+    Complete-DeployPipelineStep -Id $ObjectStep -ElapsedSeconds $ElapsedSeconds
     return $true
 }
 
@@ -10493,10 +10516,15 @@ if (-not $failed -and $selectedProcessings.Count -gt 0) {
                 break
             }
             $sessions = @(Invoke-ProdProcessingBatch -Items $batchSpecs.ToArray() -BatchDir (Join-Path $procRoot ("batch_{0}" -f $batchIndex)) -Title ("Запись обработок ({0} шт.)" -f $batchGroup.Count))
+            $ranCount = @($sessions | Where-Object { $_.Done }).Count
+            if ($ranCount -le 0) { $ranCount = $batchGroup.Count }
+            $batchStartNode = if ($script:DeployPipelineState -and $batchGroup[0].PipelineStep -and $script:DeployPipelineState.nodes.Contains($batchGroup[0].PipelineStep)) { $script:DeployPipelineState.nodes[$batchGroup[0].PipelineStep] } else { $null }
+            $batchWallSeconds = if ($null -ne $batchStartNode -and $batchStartNode.status -eq 'active') { [Math]::Max(0.0, (Get-DeployPipelineTimes).work - $batchStartNode.started) } else { [double](@($sessions | Select-Object -First 1 | ForEach-Object { $_.Seconds })[0]) }
             for ($k = 0; $k -lt $batchGroup.Count; $k++) {
                 $item = $batchGroup[$k]
                 $title = Get-ProcessingStepTitle $item
-                $okItem = Complete-DeployProcessingRegResult -Proc $item -Session $sessions[$k] -Title $title -ObjectStep $item.PipelineStep
+                $itemElapsed = if ($null -ne $sessions[$k].ItemSeconds) { [double]$sessions[$k].ItemSeconds } elseif ($sessions[$k].Done) { $batchWallSeconds / [double]$ranCount } else { 0.0 }
+                $okItem = Complete-DeployProcessingRegResult -Proc $item -Session $sessions[$k] -Title $title -ObjectStep $item.PipelineStep -ElapsedSeconds $itemElapsed
                 if (-not $okItem) {
                     $failed = $true
                     for ($m = $k + 1; $m -lt $batchGroup.Count; $m++) { Complete-DeployPipelineStep -Id $batchGroup[$m].PipelineStep -Status skipped }
