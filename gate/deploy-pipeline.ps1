@@ -173,12 +173,12 @@ function Start-DeployPipelineStep {
 }
 
 function Complete-DeployPipelineStep {
-    param([string]$Id, [ValidateSet('done','skipped','failed')][string]$Status = 'done')
+    param([string]$Id, [ValidateSet('done','skipped','failed')][string]$Status = 'done', [Nullable[double]]$ElapsedSeconds = $null)
     $state = $script:DeployPipelineState
     if (-not $state -or -not $state.nodes.Contains($Id)) { return }
     $node = $state.nodes[$Id]
     if ($node.status -eq 'active') {
-        $node.elapsed = [Math]::Max(0.0, (Get-DeployPipelineTimes).work - $node.started)
+        $node.elapsed = if ($null -ne $ElapsedSeconds) { [Math]::Max(0.0, [double]$ElapsedSeconds) } else { [Math]::Max(0.0, (Get-DeployPipelineTimes).work - $node.started) }
         if ($Status -eq 'done' -and -not $node.operatorOnly -and (Get-Variable StatFile -Scope Script -ValueOnly -ErrorAction SilentlyContinue)) {
             Add-StatFact -Title ('deploy-stage/' + $Id) -Seconds ([Math]::Max(1.0, $node.elapsed)) -PipelineStage
         }

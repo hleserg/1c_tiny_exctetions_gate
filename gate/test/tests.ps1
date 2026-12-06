@@ -7452,6 +7452,66 @@ $card.use = 'Отключена'
         }
     },
     @{
+        Name = 'git-skip-empty-temp-pr'
+        Text = 'устаревшая запись loadedExtensions при state.commit == head.Sha не создаёт пустой pull request Правки temp ни в GitImport, ни в GitExport; New-GitVerifiedCommit отклоняет пустой коммит с нулевой разницей от родителя'
+        Run = {
+            param($Name)
+            $sb = New-GitSandbox $Name
+            $gh = Get-FakeGh $sb
+            $com = New-ComState -TempProcessings @((New-PrintProcessing '1' $printOld))
+            $boot = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{ dumps = (New-GitDumps) } -Com $com -Answers $gitBootstrapAnswers
+            Check-DeployCommon $boot -LocksExpected $false
+            $base = (Read-GitStateFile $sb).pendingCommit
+            Set-GhBranch -Gh $gh -Branch 'main' -Sha $base
+            $adaptNew = 'Процедура Новая() КонецПроцедуры'
+            $adaptBytes = $utf8Bom.GetPreamble() + $utf8.GetBytes($adaptNew)
+            $adaptPath = 'extensions/Адаптация/CommonModules/АГБ_Общий/Ext/Module.bsl'
+            $v1 = New-GhCommit -Gh $gh -Parent $base -Changes @([pscustomobject]@{ Path = $adaptPath; Bytes = $adaptBytes }) -Message 'Обновление Адаптации'
+            Set-GhBranch -Gh $gh -Branch 'main' -Sha $v1
+
+            $statePath = Join-Path $sb 'git\ext\state.json'
+            $st = Read-GitStateFile $sb
+            $st.commit = $v1
+            $st.pendingBranch = ''
+            $st.pendingNumber = 0
+            $st.pendingUrl = ''
+            $st.pendingCommit = ''
+            $st.loadedExtensions = [pscustomobject]@{ 'Адаптация' = [pscustomobject]@{ commit = $base; hash = ''; dumpSha256 = '' } }
+            [System.IO.File]::WriteAllText($statePath, ($st | ConvertTo-Json -Depth 6), $utf8)
+
+            $pullsFile = Join-Path $sb 'fake-github\pulls.txt'
+            $pullsBefore = if (Test-Path -LiteralPath $pullsFile) { [System.IO.File]::ReadAllText($pullsFile, $utf8) } else { '' }
+            Reset-FakeState $sb
+            [System.IO.File]::WriteAllText((Join-Path $sb 'run.ps1'), $gitRunStub, $utf8Bom)
+            $imp = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{ dumps = (New-GitDumps -Adapt $adaptNew) } -Com $com
+            Check-DeployCommon $imp -LocksExpected $false
+            Check ($imp.ExitCode -eq 0) ("GitImport код {0}, ждали 0" -f $imp.ExitCode)
+            $pullsAfterImp = if (Test-Path -LiteralPath $pullsFile) { [System.IO.File]::ReadAllText($pullsFile, $utf8) } else { '' }
+            Check ($pullsAfterImp -eq $pullsBefore) ("GitImport не должен создавать пустой PR при устаревшем loadedExtensions: " + $pullsAfterImp)
+
+            Reset-FakeState $sb
+            $exp = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{ dumps = (New-GitDumps -Adapt $adaptNew) } -Com $com
+            Check-DeployCommon $exp -LocksExpected $false
+            Check ($exp.ExitCode -eq 0) ("GitExport код {0}, ждали 0" -f $exp.ExitCode)
+            $pullsAfterExp = if (Test-Path -LiteralPath $pullsFile) { [System.IO.File]::ReadAllText($pullsFile, $utf8) } else { '' }
+            Check ($pullsAfterExp -eq $pullsBefore) ("GitExport не должен создавать пустой PR при устаревшем loadedExtensions: " + $pullsAfterExp)
+
+            $deployAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $sb 'deploy.ps1'), [ref]$null, [ref]$null)
+            foreach ($fnName in @('Get-GitShort', 'New-GitVerifiedCommit')) {
+                $fnAst = $deployAst.FindAll({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fnName }, $false) | Select-Object -First 1
+                Check ($null -ne $fnAst) ("не найдена функция $fnName")
+                . ([scriptblock]::Create($fnAst.Extent.Text))
+            }
+            function Write-RunLog { param([string]$m) }
+            $tmpFile = Join-Path $sb 'same.bsl'
+            [System.IO.File]::WriteAllBytes($tmpFile, $adaptBytes)
+            $noDiffErr = ''
+            try { $null = New-GitVerifiedCommit -Setup ([pscustomobject]@{ Gh = $gh }) -Parent $v1 -Changes @([pscustomobject]@{ Kind = 'set'; Path = $adaptPath; File = $tmpFile; Sha = (Get-GitBlobSha ([System.IO.File]::ReadAllBytes($tmpFile))) }) -Message 'empty' }
+            catch { $noDiffErr = $_.Exception.Message }
+            Check ($noDiffErr -match 'пустой коммит не создаю') ("New-GitVerifiedCommit должен отклонять коммит без отличий, получили: " + $noDiffErr)
+        }
+    },
+    @{
         Name = 'update-from-release'
         Text = 'обновление гейта из релиза GitHub: выбор новее, скачивание по переадресации (токен только в API), сумма, установщик комплекта без вопросов, ci.exe -> ci.exe.old, код 10; не та сумма - отказ'
         Run = {

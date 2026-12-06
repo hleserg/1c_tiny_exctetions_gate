@@ -133,5 +133,18 @@ if ($Case -eq 'history') {
         Check ($script:lastPipelineEvent.etaSeconds -eq 50 -and $script:lastPipelineEvent.etaUnknown -eq 0 -and
             $script:lastPipelineEvent.confidence -eq 'low' -and $script:lastPipelineEvent.done -eq 0) 'Следующий выпуск использует длительность стабильного ID и исключает ожидание имени'
         Close-DeployPipeline cancelled
+        Set-StatRun 'elapsed-override'
+        Initialize-DeployPipeline
+        Set-DeployPipelinePlan execution @(@{id='epf-1';title='Обр 1'},@{id='epf-2';title='Обр 2'})
+        Start-DeployPipelineStep epf-1
+        $clock.Elapsed = [TimeSpan]::FromSeconds(76)
+        Complete-DeployPipelineStep epf-1 -ElapsedSeconds 3.0
+        Start-DeployPipelineStep epf-2
+        Complete-DeployPipelineStep epf-2 -ElapsedSeconds 15.0
+        Close-DeployPipeline completed
+        $overFacts = @(Read-StatRows | Where-Object { $_.Run -eq 'elapsed-override' -and $_.Kind -eq 'deploy-stage' })
+        Check ($script:lastPipelineEvent.nodes[0].elapsedSeconds -eq 3 -and $script:lastPipelineEvent.nodes[1].elapsedSeconds -eq 15 -and
+            @($overFacts | Where-Object { $_.Title -eq 'deploy-stage/epf-1' -and $_.Fact -eq 3 }).Count -eq 1 -and
+            @($overFacts | Where-Object { $_.Title -eq 'deploy-stage/epf-2' -and $_.Fact -eq 15 }).Count -eq 1) 'Явное время шага переопределяет общий интервал конвейера и статистику'
     } finally { if (Test-Path $dir) { Remove-Item -LiteralPath $dir -Recurse -Force } }
 }

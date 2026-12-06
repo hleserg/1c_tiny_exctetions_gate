@@ -252,5 +252,51 @@
             $log2 = [System.IO.File]::ReadAllText((Join-Path $rec2.Dir 'run.log'), $utf8)
             Check ($log2.Contains('ЖР обработок: глубина 3 дн.')) ("при давности 3 дн. ожидалась глубина 3 дн.; run.log:`n" + $log2)
         }
+    },
+    @{
+        Name = 'deploy-perf-regepfbatch-timings'
+        Text = 'regepfbatch передаёт в deploy-pipeline собственное время elapsedms каждой обработки (а без elapsedms — долю общего времени пакета), не дублируя общее время пакета'
+        Run = {
+            param($Name)
+            $cfg = $deployConfig.Clone()
+            $cfg['BatchProcessingRegister'] = $true
+            $sb = New-Sandbox $Name -Config $cfg
+            $p1 = New-PrintProcessing '2' 'печать v2'
+            $p2 = @{ objName = 'НовОтчёт'; title = 'Новый отчёт'; version = '1.0'; kind = 'Отчёт'; content = 'новый отчёт v1'; schedules = @('Ежедневно') }
+            $com = New-ComState -TempHash 'h1' -ProdHash 'h1' -TempProcessings @($p1, $p2) -ProdProcessings @((New-PrintProcessing '1' 'печать v1'))
+            $fake = @{
+                regepf = @(
+                    @{ status = 'done'; isnew = '1'; objversion = '1.0'; elapsedms = '3210' },
+                    @{ status = 'done'; isnew = '0'; objversion = '2'; oldversion = '1'; elapsedms = '15400' }
+                )
+            }
+            $r = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Fake $fake -Com $com -Answers @(
+                @{ Kind = 'one'; Header = 'Обновление erp_base'; Item = '^Обновить только внешние' },
+                @{ Kind = 'many'; Header = 'внешние обработки'; Indexes = @(0, 1) },
+                $deployRiskAnswer, $deployNameAnswer)
+            Check-DeployCommon $r
+            Check ($r.ExitCode -eq 0) ("код {0}, ждали 0" -f $r.ExitCode)
+            $pipeLines = @($r.Output | Where-Object { $_.StartsWith('@@ui:') } | ForEach-Object { $_.Substring(5) | ConvertFrom-Json } | Where-Object { $_.PSObject.Properties['kind'] -and $_.kind -eq 'deployPlan' })
+            Check ($pipeLines.Count -gt 0) 'нет событий deployPlan'
+            $finalNodes = @($pipeLines[-1].nodes)
+            $nNew = @($finalNodes | Where-Object { $_.title -eq 'Записать в справочник НовОтчёт' } | Select-Object -First 1)
+            $nOld = @($finalNodes | Where-Object { $_.title -eq 'Записать в справочник Печать' } | Select-Object -First 1)
+            Check ($nNew.Count -eq 1 -and $nOld.Count -eq 1) 'не найдены шаги Записать в справочник для пакетных обработок'
+            Check ($nNew[0].elapsedSeconds -eq 3 -and $nOld[0].elapsedSeconds -eq 15) ("ждали elapsedSeconds 3 и 15, получили $($nNew[0].elapsedSeconds) и $($nOld[0].elapsedSeconds)")
+
+            $sbFb = New-Sandbox ($Name + '-fb') -Config $cfg
+            $fakeFb = @{
+                regepf = @(
+                    @{ status = 'done'; isnew = '1'; objversion = '1.0' },
+                    @{ status = 'done'; isnew = '0'; objversion = '2'; oldversion = '1' }
+                )
+            }
+            $rFb = Invoke-Script -Sandbox $sbFb -Script 'deploy.ps1' -Fake $fakeFb -Com $com -Answers @(
+                @{ Kind = 'one'; Header = 'Обновление erp_base'; Item = '^Обновить только внешние' },
+                @{ Kind = 'many'; Header = 'внешние обработки'; Indexes = @(0, 1) },
+                $deployRiskAnswer, $deployNameAnswer)
+            Check-DeployCommon $rFb
+            Check ($rFb.ExitCode -eq 0) ("fallback: код {0}, ждали 0" -f $rFb.ExitCode)
+        }
     }
 )
