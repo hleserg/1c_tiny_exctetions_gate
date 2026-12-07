@@ -6422,8 +6422,13 @@ function Get-GitCardComparison {
     $headFolders = [hashtable]::new([StringComparer]::Ordinal)
     foreach ($hfPath in $HeadFiles.Keys) {
         $hfStr = [string]$hfPath
-        if ($hfStr -cmatch '^processings/([^/]+)/' -and (Test-GitProcessingDumpPath $hfStr)) {
-            $headFolders[$Matches[1]] = $true
+        if ($hfStr -cmatch '^processings/([^/]+)/(.+)$') {
+            $hfFolder = $Matches[1]
+            $hfRel = $Matches[2]
+            $hfObj = ($hfFolder -split '~', 2)[0]
+            if (-not $hfObj -or $hfRel -ceq ($hfObj + '.xml') -or $hfRel.StartsWith($hfObj + '/', [System.StringComparison]::Ordinal)) {
+                $headFolders[$hfFolder] = $true
+            }
         }
     }
     $proven = @{}
@@ -6511,18 +6516,43 @@ function Select-GitCardChanges {
         if ($change.Path -cmatch '^processings/([^/]+)/') { $folders[$Matches[1]] = $true }
     }
     $dumpFolders = [hashtable]::new([StringComparer]::Ordinal)
-    if ($null -ne $Snapshot -and $null -ne $Snapshot.PSObject.Properties['Files'] -and $null -ne $Snapshot.Files) {
-        foreach ($snapPath in $Snapshot.Files.Keys) {
+    $snapFiles = $null
+    if ($null -ne $Snapshot) {
+        if ($Snapshot -is [System.Collections.IDictionary]) {
+            if ($Snapshot.Contains('Files')) { $snapFiles = $Snapshot['Files'] }
+        }
+        elseif ($null -ne $Snapshot.PSObject.Properties['Files']) { $snapFiles = $Snapshot.Files }
+    }
+    if ($null -ne $snapFiles) {
+        foreach ($snapPath in $snapFiles.Keys) {
             $snapStr = [string]$snapPath
-            if ($snapStr -cmatch '^processings/([^/]+)/' -and (Test-GitProcessingDumpPath $snapStr)) {
-                $dumpFolders[$Matches[1]] = $true
+            if ($snapStr -cmatch '^processings/([^/]+)/(.+)$') {
+                $snapFolder = $Matches[1]
+                $snapRel = $Matches[2]
+                $snapObj = ($snapFolder -split '~', 2)[0]
+                if (-not $snapObj -or $snapRel -ceq ($snapObj + '.xml') -or $snapRel.StartsWith($snapObj + '/', [System.StringComparison]::Ordinal)) {
+                    $dumpFolders[$snapFolder] = $true
+                }
             }
         }
     }
     $skippedSet = [hashtable]::new([StringComparer]::Ordinal)
-    if ($null -ne $Snapshot -and $null -ne $Snapshot.PSObject.Properties['Skipped'] -and $null -ne $Snapshot.Skipped) {
-        foreach ($sk in @($Snapshot.Skipped)) { if ($sk) { $skippedSet[[string]$sk] = $true } }
+    $snapSkipped = $null
+    if ($null -ne $Snapshot) {
+        if ($Snapshot -is [System.Collections.IDictionary]) {
+            if ($Snapshot.Contains('Skipped')) { $snapSkipped = $Snapshot['Skipped'] }
+        }
+        elseif ($null -ne $Snapshot.PSObject.Properties['Skipped']) { $snapSkipped = $Snapshot.Skipped }
     }
+    if ($null -ne $snapSkipped) {
+        foreach ($sk in @($snapSkipped)) { if ($sk) { $skippedSet[[string]$sk] = $true } }
+    }
+    $vendorVar = Get-Variable -Name vendorProcessings -ValueOnly -ErrorAction SilentlyContinue
+    $vendorList = @(if ($null -ne $vendorVar) { $vendorVar } else {
+        $cfgVar = Get-Variable -Name cfg -ValueOnly -ErrorAction SilentlyContinue
+        if ($null -ne $cfgVar) { Get-Setting $cfgVar 'VendorProcessings' @() | Where-Object { $_ } }
+    })
+    $hasPublishedVersionFn = $null -ne (Get-Command -Name 'Get-GitPublishedProcessingVersions' -CommandType Function -ErrorAction SilentlyContinue)
     $cardNotes = New-Object System.Collections.Generic.List[string]
     $result = [ordered]@{}
     $changed = $false
@@ -6543,20 +6573,26 @@ function Select-GitCardChanges {
         $objName = if ($row.PSObject.Properties['objectName'] -and $row.objectName) { [string]$row.objectName } else { '' }
         $source = $folderName -and $folders.ContainsKey($folderName)
         $publishedFolder = $null -ne $PublishedProcessings -and $folderName -and $PublishedProcessings.ContainsKey($folderName)
-        $isVendorOrExcluded = ($objName -and ($objName -in $vendorProcessings -or $objName -in $Cards.Excluded)) -or
-            ($folderName -and ($folderName -in $vendorProcessings -or $skippedSet.ContainsKey($folderName)))
+        $isVendorOrExcluded = ($objName -and ($objName -in $vendorList -or $objName -in $Cards.Excluded)) -or
+            ($folderName -and ($folderName -in $vendorList -or $skippedSet.ContainsKey($folderName)))
         $sourceMatchesGit = $publishedFolder -or (-not $source -and $folderName -and -not $isVendorOrExcluded -and $dumpFolders.ContainsKey($folderName))
         if ($null -eq $old) {
             if (-not $source -and ($Cards.Proven[$ref] -or ((Get-GitCardFingerprint $row) -and (Get-GitCardFingerprint $row) -ceq (Get-GitCardFingerprint $head)))) { continue }
+            $rowDeleted = [bool]($row.PSObject.Properties['deleted'] -and $row.deleted)
+            $rowUse = if ($row.PSObject.Properties['use'] -and $null -ne $row.use) { [string]$row.use } else { '' }
+            $rowTargets = @(if ($row.PSObject.Properties['targets'] -and $null -ne $row.targets) { $row.targets })
             if ($sourceMatchesGit -and $Cards.HasManifest -and -not $folderName.Contains('~') -and
                 $Cards.ContainsKey('HeadFolders') -and $Cards.HeadFolders.ContainsKey($folderName) -and
-                -not [bool](Get-UiField $row 'deleted' $false) -and
-                [string](Get-UiField $row 'use' '') -ceq 'Используется' -and
-                @(Get-UiField $row 'targets' @()).Count -eq 0) {
+                -not $rowDeleted -and
+                $rowUse -ceq 'Используется' -and
+                @($rowTargets).Count -eq 0) {
                 $newVer = if ($row.PSObject.Properties['version'] -and $null -ne $row.version) { [string]$row.version } else { '' }
                 $pubCommit = if ($publishedFolder) { [string]$PublishedProcessings[$folderName] } else { '' }
-                $allowedNew = Get-GitPublishedProcessingVersions -Setup $Setup -Folder $folderName -Commit $pubCommit -Ref $ref -Local $Snapshot.Files
-                if (-not $newVer -or $allowedNew.Contains($newVer)) { continue }
+                $allowedNew = $null
+                if ($hasPublishedVersionFn) {
+                    $allowedNew = Get-GitPublishedProcessingVersions -Setup $Setup -Folder $folderName -Commit $pubCommit -Ref $ref -Local $snapFiles
+                }
+                if (-not $newVer -or ($null -ne $allowedNew -and $allowedNew.Contains($newVer))) { continue }
             }
             $result[$ref] = $row
             $changed = $true
@@ -6597,8 +6633,11 @@ function Select-GitCardChanges {
             $verVal = Get-GitCardValue $row 'version'
             if ($verVal -and $verVal -cne (Get-GitCardValue $old 'version') -and $verVal -cne (Get-GitCardValue $head 'version')) {
                 $pubCommit = if ($publishedFolder) { [string]$PublishedProcessings[$folderName] } else { '' }
-                $allowedVersions = Get-GitPublishedProcessingVersions -Setup $Setup -Folder $folderName -Commit $pubCommit -Ref $ref -Local $Snapshot.Files
-                if ($allowedVersions.Contains([string]$row.version)) { $fields = @($fields -ne 'version') }
+                $allowedVersions = $null
+                if ($hasPublishedVersionFn) {
+                    $allowedVersions = Get-GitPublishedProcessingVersions -Setup $Setup -Folder $folderName -Commit $pubCommit -Ref $ref -Local $snapFiles
+                }
+                if ($null -ne $allowedVersions -and $allowedVersions.Contains([string]$row.version)) { $fields = @($fields -ne 'version') }
             }
         }
         $rowChangedFields = New-Object System.Collections.Generic.List[string]
@@ -6628,7 +6667,10 @@ function Select-GitCardChanges {
         [IO.File]::WriteAllBytes($file, $bytes)
         $kind = if ($Cards.HasManifest) { 'change' } else { 'add' }
         $notesArray = @($cardNotes.ToArray())
-        if ($notesArray.Count -gt 0) {
+        if ($notesArray.Count -gt 0 -and
+            $null -ne (Get-Variable -Name GateOperation -Scope Script -ErrorAction SilentlyContinue) -and
+            (Get-Variable -Name RunLogPath -Scope Script -ValueOnly -ErrorAction SilentlyContinue) -and
+            $null -ne (Get-Variable -Name Utf8Bom -ErrorAction SilentlyContinue)) {
             Write-RunLog ("git: карточки manifest.json ({0}): {1}" -f $notesArray.Count, ($notesArray -join '; '))
         }
         $changesOut += [pscustomobject]@{ Path=$manifest; Kind=$kind; File=$file; Sha=(Get-GitBlobSha $bytes); CardNotes=$notesArray }
