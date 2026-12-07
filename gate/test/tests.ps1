@@ -7933,9 +7933,31 @@ $card.use = 'Отключена'
             $stateA = [IO.File]::ReadAllText($stateAFile, $utf8).TrimStart([char]0xFEFF) | ConvertFrom-Json
             Set-GhBranch -Gh $gh -Branch 'main' -Sha $stateA.pendingCommit
 
-            $syncPath = 'git-state/erp_temp_test.json'
+            $sha256Sync = [Security.Cryptography.SHA256]::Create()
+            $syncHash8 = (-join ($sha256Sync.ComputeHash($utf8.GetBytes('erp_temp_test')) | ForEach-Object { $_.ToString('x2') })).Substring(0, 8)
+            $sha256Sync.Dispose()
+            $syncPath = ('git-state/erp_temp_test-' + $syncHash8 + '.json')
             $gateRunsHead1 = (Get-GhHead -Gh $gh -Branch 'gate-runs').Sha
-            Check ([bool](Get-GhFileAtRevision $gh $gateRunsHead1 $syncPath)) 'Save-GitState не записал git-state/erp_temp_test.json в gate-runs'
+            Check ([bool](Get-GhFileAtRevision $gh $gateRunsHead1 $syncPath)) ("Save-GitState не записал {0} в gate-runs" -f $syncPath)
+
+            # Разные кириллические BaseKey после санитайзинга не слипаются в один файл синхронизации.
+            $syncPaths = & {
+                $syncTokens = $null; $syncErrors = $null
+                $commonAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $sb 'common.ps1'), [ref]$syncTokens, [ref]$syncErrors)
+                $fnSetting = $commonAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-Setting' }, $false)
+                Invoke-Expression $fnSetting.Extent.Text
+                $deployAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $sb 'deploy.ps1'), [ref]$syncTokens, [ref]$syncErrors)
+                foreach ($fnName in @('Get-GitTextSha256', 'Get-GitStateSyncTarget')) {
+                    $fnNode = $deployAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName }, $false)
+                    Invoke-Expression $fnNode.Extent.Text
+                }
+                $cfg = @{ SyncGitState = $true; RunFilesRepo = 'owner/ext'; RunFilesBranch = 'gate-runs' }
+                @(
+                    (Get-GitStateSyncTarget ([pscustomobject]@{ Repo = 'owner/ext'; BaseKey = 'тест_temp' })).Path,
+                    (Get-GitStateSyncTarget ([pscustomobject]@{ Repo = 'owner/ext'; BaseKey = 'база_temp' })).Path
+                )
+            }
+            Check ($syncPaths[0] -cne $syncPaths[1] -and $syncPaths[0] -match '^git-state/.+-[0-9a-f]{8}\.json$' -and $syncPaths[1] -match '^git-state/.+-[0-9a-f]{8}\.json$') 'разные кириллические BaseKey дали одинаковый путь git-state'
 
             # Машина A загружает обновление из main (расширение + новая версия обработки без строки версии в коде).
             $mainHead = (Get-GhHead -Gh $gh -Branch 'main').Sha
@@ -8013,6 +8035,31 @@ exit 0
             Check ($impC.ExitCode -eq 0 -and ($impC.Output -match 'загружать нечего')) 'при SyncGitState=$false локальный режим сломался'
             $stateC = [IO.File]::ReadAllText((Join-Path $sb 'git-c\ext\state.json'), $utf8).TrimStart([char]0xFEFF) | ConvertFrom-Json
             Check ($stateC.pendingNumber -eq 0 -and -not $stateC.loadedProcessings.PSObject.Properties['Печать']) 'при SyncGitState=$false всё равно подтянулось удалённое состояние из gate-runs'
+
+            # Ручная правка Печать на машине A снимает квитанцию в stateA и в gate-runs; слияние не воскрешает её.
+            Check ([bool]$stateA.loadedProcessings.PSObject.Properties['Печать']) 'перед проверкой удаления нет квитанции Печать'
+            $comAfter3 = [IO.File]::ReadAllText((Join-Path $sb 'fake\com.json'), $utf8) | ConvertFrom-Json
+            $comAfter3.bases.erp_temp_test.processings[0].version = '3'
+            $comAfter3.bases.erp_temp_test.processings[0].content = ($printNew + "`n`nПроцедура ПравкаМашиныA()`nКонецПроцедуры")
+            [IO.File]::WriteAllText((Join-Path $sb 'fake\com.json'), (ConvertTo-Json $comAfter3 -Depth 10), $utf8)
+            Reset-FakeState $sb
+            $expA3 = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{ dumps = $dumps2 } -Answers @(@{ Kind = 'confirm'; Header = 'Выгрузить правки'; Yes = $true })
+            Check-DeployCommon $expA3 -LocksExpected $false
+            Check ($expA3.ExitCode -eq 0) ("Экспорт ручной правки на машине A завершился с кодом {0}" -f $expA3.ExitCode)
+            $stateA2 = [IO.File]::ReadAllText($stateAFile, $utf8).TrimStart([char]0xFEFF) | ConvertFrom-Json
+            Check (-not $stateA2.loadedProcessings.PSObject.Properties['Печать']) 'Merge-GitState воскресил удалённую квитанцию Печать в state.json машины A'
+            Check ([bool]$stateA2.loadedCleared.PSObject.Properties['proc:Печать']) 'в state.json машины A не сохранена отметка удаления proc:Печать'
+            $grHeadAfterClear = (Get-GhHead -Gh $gh -Branch 'gate-runs').Sha
+            $grBlobAfterClear = Get-GhFileAtRevision $gh $grHeadAfterClear $syncPath
+            $grStateAfterClear = $utf8.GetString((Get-GhBlob $gh $grBlobAfterClear)) | ConvertFrom-Json
+            Check (-not $grStateAfterClear.loadedProcessings.PSObject.Properties['Печать'] -and [bool]$grStateAfterClear.loadedCleared.PSObject.Properties['proc:Печать']) 'gate-runs сохранил старую квитанцию Печать вместо удаления'
+
+            # Машина B со старым локальным state.json при чтении из gate-runs тоже очищает удалённую квитанцию Печать.
+            Reset-FakeState $sb
+            $expB2 = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments ('-Config "{0}" -GitImport -GitUnattended' -f $cfgBPath) -Fake @{ dumps = $dumps2 }
+            Check-DeployCommon $expB2 -LocksExpected $false
+            $stateB2 = [IO.File]::ReadAllText($stateBFile, $utf8).TrimStart([char]0xFEFF) | ConvertFrom-Json
+            Check (-not $stateB2.loadedProcessings.PSObject.Properties['Печать']) 'машина B не удалила устаревшую локальную квитанцию Печать после слияния с gate-runs'
         }
     },
     @{

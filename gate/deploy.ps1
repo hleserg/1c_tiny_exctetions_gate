@@ -4725,19 +4725,29 @@ function Get-GitStateSyncTarget {
     $runFilesRepo = [string](Get-Setting $cfg 'RunFilesRepo' '')
     $runFilesBranch = [string](Get-Setting $cfg 'RunFilesBranch' '')
     if (-not $runFilesRepo -or -not $runFilesBranch -or $runFilesRepo -cne $Setup.Repo) { return $null }
-    $safeBase = ([string]$Setup.BaseKey -replace '[^A-Za-z0-9._-]', '_').ToLowerInvariant()
-    if (-not $safeBase) { $safeBase = 'default' }
-    return [pscustomobject]@{ Branch = $runFilesBranch; Path = ('git-state/' + $safeBase + '.json') }
+    $baseKeyNorm = ([string]$Setup.BaseKey).Trim().ToLowerInvariant()
+    $hash8 = (Get-GitTextSha256 $baseKeyNorm).Substring(0, 8)
+    $safeBase = ($baseKeyNorm -replace '[^a-z0-9._-]', '_').Trim('_')
+    if (-not $safeBase) { $safeBase = 'base' }
+    if ($safeBase.Length -gt 32) { $safeBase = $safeBase.Substring(0, 32).TrimEnd('_') }
+    return [pscustomobject]@{ Branch = $runFilesBranch; Path = ('git-state/' + $safeBase + '-' + $hash8 + '.json') }
+}
+
+function Get-GitUtcTime {
+    param([string]$Text)
+    $parsed = [datetime]::MinValue
+    if ($Text -and [datetime]::TryParse($Text, [System.Globalization.CultureInfo]::InvariantCulture, ([System.Globalization.DateTimeStyles]::AdjustToUniversal -bor [System.Globalization.DateTimeStyles]::AssumeUniversal), [ref]$parsed)) {
+        return $parsed
+    }
+    return [datetime]::MinValue
 }
 
 function Get-GitStateTimestamp {
     param($State)
     if ($null -eq $State) { return [datetime]::MinValue }
     $utcText = if ($State.Contains('updatedUtc')) { [string]$State['updatedUtc'] } else { '' }
-    $parsed = [datetime]::MinValue
-    if ($utcText -and [datetime]::TryParse($utcText, [System.Globalization.CultureInfo]::InvariantCulture, ([System.Globalization.DateTimeStyles]::AdjustToUniversal -bor [System.Globalization.DateTimeStyles]::AssumeUniversal), [ref]$parsed)) {
-        return $parsed
-    }
+    $parsed = Get-GitUtcTime $utcText
+    if ($parsed -gt [datetime]::MinValue) { return $parsed }
     $localText = if ($State.Contains('time')) { [string]$State['time'] } else { '' }
     if ($localText -and [datetime]::TryParseExact($localText, 'yyyy-MM-dd HH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeLocal, [ref]$parsed)) {
         return $parsed.ToUniversalTime()
@@ -4778,9 +4788,45 @@ function Get-GitStateComparableJson {
     return (ConvertTo-Json -InputObject $copy -Depth 7 -Compress)
 }
 
+function Merge-GitLoadedReceiptMap {
+    param($LocalMap, $RemoteMap, $ClearedMap, [string]$Prefix, [bool]$TakeRemote, [string[]]$MatchKeys, [string[]]$BackfillKeys)
+    $loc = ConvertTo-GitStateMap $LocalMap
+    $rem = ConvertTo-GitStateMap $RemoteMap
+    $merged = [hashtable]::new([StringComparer]::Ordinal)
+    foreach ($k in @($loc.Keys + $rem.Keys | Select-Object -Unique)) {
+        $hasLoc = $loc.ContainsKey($k) -and ($loc[$k] -is [System.Collections.IDictionary])
+        $hasRem = $rem.ContainsKey($k) -and ($rem[$k] -is [System.Collections.IDictionary])
+        if (-not $hasLoc -and -not $hasRem) { continue }
+        $locTime = if ($hasLoc) { Get-GitUtcTime ([string]$loc[$k]['updatedUtc']) } else { [datetime]::MinValue }
+        $remTime = if ($hasRem) { Get-GitUtcTime ([string]$rem[$k]['updatedUtc']) } else { [datetime]::MinValue }
+        $useRem = (-not $hasLoc) -or ($hasRem -and (($remTime -gt $locTime) -or ($remTime -eq $locTime -and $TakeRemote)))
+        $pick = ConvertTo-GitStateMap $(if ($useRem) { $rem[$k] } else { $loc[$k] })
+        $other = $(if ($useRem) { if ($hasLoc) { $loc[$k] } else { $null } } else { if ($hasRem) { $rem[$k] } else { $null } })
+        $bestTime = if ($useRem) { $remTime } else { $locTime }
+        if ($null -ne $other) {
+            $sameIdentity = $true
+            foreach ($mk in $MatchKeys) {
+                if ([string]$pick[$mk] -cne [string]$other[$mk]) { $sameIdentity = $false; break }
+            }
+            if ($sameIdentity) {
+                foreach ($bf in $BackfillKeys) {
+                    if (-not [string]$pick[$bf] -and [string]$other[$bf]) { $pick[$bf] = $other[$bf] }
+                }
+            }
+        }
+        $clrKey = $Prefix + $k
+        $clrTime = if ($ClearedMap.ContainsKey($clrKey)) { Get-GitUtcTime ([string]$ClearedMap[$clrKey]) } else { [datetime]::MinValue }
+        if ($clrTime -gt [datetime]::MinValue -and $clrTime -ge $bestTime) { continue }
+        if ($bestTime -gt $clrTime) { [void]$ClearedMap.Remove($clrKey) }
+        $merged[$k] = $pick
+    }
+    return $merged
+}
+
 function Merge-GitState {
     param($Local, $Remote)
     if ($null -eq $Remote -or [string]$Remote['repo'] -cne [string]$Local['repo']) { return $false }
+    if ([string]$Local['baseKey'] -and [string]$Remote['baseKey'] -and [string]$Local['baseKey'] -ine [string]$Remote['baseKey']) { return $false }
     $localCommit = [string]$Local['commit']
     $remoteCommit = [string]$Remote['commit']
     $localTime = Get-GitStateTimestamp $Local
@@ -4793,8 +4839,12 @@ function Merge-GitState {
     $loser = if ($takeRemote) { $Local } else { $Remote }
     $changed = $false
 
-    foreach ($scalar in @('commit', 'how', 'run', 'time', 'updatedUtc', 'pendingBranch', 'pendingNumber', 'pendingUrl', 'pendingCommit', 'actionDependenciesBlob', 'reviewCardBlob')) {
-        if ($takeRemote -and [string]$Local[$scalar] -cne [string]$Remote[$scalar]) {
+    foreach ($scalar in @('baseKey', 'commit', 'how', 'run', 'time', 'updatedUtc', 'pendingBranch', 'pendingNumber', 'pendingUrl', 'pendingCommit', 'actionDependenciesBlob', 'reviewCardBlob')) {
+        if ($takeRemote -and [string]$Remote[$scalar] -and [string]$Local[$scalar] -cne [string]$Remote[$scalar]) {
+            $Local[$scalar] = $Remote[$scalar]
+            $changed = $true
+        }
+        elseif ($takeRemote -and $scalar -cne 'baseKey' -and [string]$Local[$scalar] -cne [string]$Remote[$scalar]) {
             $Local[$scalar] = $Remote[$scalar]
             $changed = $true
         }
@@ -4816,52 +4866,43 @@ function Merge-GitState {
         $changed = $true
     }
 
-    $mergedExt = [hashtable]::new([StringComparer]::Ordinal)
-    foreach ($k in @($loser['loadedExtensions'].Keys)) { $mergedExt[$k] = $loser['loadedExtensions'][$k] }
-    foreach ($k in @($winner['loadedExtensions'].Keys)) {
-        $wRec = $winner['loadedExtensions'][$k]
-        if ($loser['loadedExtensions'].ContainsKey($k) -and ($wRec -is [System.Collections.IDictionary])) {
-            $lRec = $loser['loadedExtensions'][$k]
-            if (($lRec -is [System.Collections.IDictionary]) -and [string]$wRec['commit'] -eq [string]$lRec['commit']) {
-                foreach ($f in @('hash', 'dumpSha256', 'sourcePrint')) {
-                    if (-not [string]$wRec[$f] -and [string]$lRec[$f]) { $wRec[$f] = $lRec[$f] }
-                }
-            }
-        }
-        $mergedExt[$k] = $wRec
+    $mergedCleared = [hashtable]::new([StringComparer]::Ordinal)
+    $locCleared = ConvertTo-GitStateMap $Local['loadedCleared']
+    $remCleared = ConvertTo-GitStateMap $Remote['loadedCleared']
+    foreach ($ck in @($locCleared.Keys + $remCleared.Keys | Select-Object -Unique)) {
+        $ctL = if ($locCleared.ContainsKey($ck)) { Get-GitUtcTime ([string]$locCleared[$ck]) } else { [datetime]::MinValue }
+        $ctR = if ($remCleared.ContainsKey($ck)) { Get-GitUtcTime ([string]$remCleared[$ck]) } else { [datetime]::MinValue }
+        if ($ctR -gt $ctL) { $mergedCleared[$ck] = [string]$remCleared[$ck] }
+        elseif ($locCleared.ContainsKey($ck)) { $mergedCleared[$ck] = [string]$locCleared[$ck] }
+        elseif ($remCleared.ContainsKey($ck)) { $mergedCleared[$ck] = [string]$remCleared[$ck] }
     }
+
+    $mergedExt = Merge-GitLoadedReceiptMap -LocalMap $Local['loadedExtensions'] -RemoteMap $Remote['loadedExtensions'] -ClearedMap $mergedCleared -Prefix 'ext:' -TakeRemote $takeRemote -MatchKeys @('commit') -BackfillKeys @('hash', 'dumpSha256', 'sourcePrint', 'updatedUtc')
     if ((ConvertTo-Json (ConvertTo-GitCanonicalObject $Local['loadedExtensions']) -Depth 6 -Compress) -cne (ConvertTo-Json (ConvertTo-GitCanonicalObject $mergedExt) -Depth 6 -Compress)) {
         $Local['loadedExtensions'] = $mergedExt
         $changed = $true
     }
 
-    $mergedProc = [hashtable]::new([StringComparer]::Ordinal)
-    foreach ($k in @($loser['loadedProcessings'].Keys)) { $mergedProc[$k] = $loser['loadedProcessings'][$k] }
-    foreach ($k in @($winner['loadedProcessings'].Keys)) {
-        $wRec = $winner['loadedProcessings'][$k]
-        if ($loser['loadedProcessings'].ContainsKey($k) -and ($wRec -is [System.Collections.IDictionary])) {
-            $lRec = $loser['loadedProcessings'][$k]
-            if (($lRec -is [System.Collections.IDictionary]) -and [string]$wRec['sha256'] -ceq [string]$lRec['sha256'] -and [string]$wRec['ref'] -ceq [string]$lRec['ref']) {
-                foreach ($f in @('version', 'gitVersion', 'card', 'cardJson', 'gitCardJson', 'sourcePrint', 'commit')) {
-                    if (-not [string]$wRec[$f] -and [string]$lRec[$f]) { $wRec[$f] = $lRec[$f] }
-                }
-            }
-        }
-        $mergedProc[$k] = $wRec
-    }
+    $mergedProc = Merge-GitLoadedReceiptMap -LocalMap $Local['loadedProcessings'] -RemoteMap $Remote['loadedProcessings'] -ClearedMap $mergedCleared -Prefix 'proc:' -TakeRemote $takeRemote -MatchKeys @('sha256', 'ref') -BackfillKeys @('version', 'gitVersion', 'card', 'cardJson', 'gitCardJson', 'sourcePrint', 'commit', 'updatedUtc')
     if ((ConvertTo-Json (ConvertTo-GitCanonicalObject $Local['loadedProcessings']) -Depth 6 -Compress) -cne (ConvertTo-Json (ConvertTo-GitCanonicalObject $mergedProc) -Depth 6 -Compress)) {
         $Local['loadedProcessings'] = $mergedProc
+        $changed = $true
+    }
+
+    if ((ConvertTo-Json (ConvertTo-GitCanonicalObject $Local['loadedCleared']) -Depth 4 -Compress) -cne (ConvertTo-Json (ConvertTo-GitCanonicalObject $mergedCleared) -Depth 4 -Compress)) {
+        $Local['loadedCleared'] = $mergedCleared
         $changed = $true
     }
     return $changed
 }
 
 function ConvertFrom-GitStateJson {
-    param([string]$Text, [string]$ExpectedRepo)
+    param([string]$Text, [string]$ExpectedRepo, [string]$ExpectedBaseKey = '')
     $state = [ordered]@{
-        repo = $ExpectedRepo; commit = ''; how = ''; run = ''; time = ''; updatedUtc = ''; pendingBranch = ''; pendingNumber = 0; pendingUrl = ''; pendingCommit = ''; actionsDone = @(); actionDependenciesBlob = ''
+        repo = $ExpectedRepo; baseKey = $ExpectedBaseKey; commit = ''; how = ''; run = ''; time = ''; updatedUtc = ''; pendingBranch = ''; pendingNumber = 0; pendingUrl = ''; pendingCommit = ''; actionsDone = @(); actionDependenciesBlob = ''
         retiredCards = @{}; reviewCardBlob = ''
         loadedExtensions = [hashtable]::new([StringComparer]::Ordinal); loadedProcessings = [hashtable]::new([StringComparer]::Ordinal)
+        loadedCleared = [hashtable]::new([StringComparer]::Ordinal)
     }
     $read = $Text.TrimStart([char]0xFEFF) | ConvertFrom-Json
     foreach ($name in @($state.Keys)) { if ($null -ne $read.PSObject.Properties[$name]) { $state[$name] = $read.$name } }
@@ -4869,6 +4910,8 @@ function ConvertFrom-GitStateJson {
     $state['retiredCards'] = ConvertTo-GitStateMap $state['retiredCards']
     $state['loadedExtensions'] = ConvertTo-GitStateMap $state['loadedExtensions']
     $state['loadedProcessings'] = ConvertTo-GitStateMap $state['loadedProcessings']
+    $state['loadedCleared'] = ConvertTo-GitStateMap $state['loadedCleared']
+    if (-not [string]$state['baseKey'] -and $ExpectedBaseKey) { $state['baseKey'] = $ExpectedBaseKey }
     return $state
 }
 
@@ -4878,26 +4921,30 @@ function Read-GitState {
     # loadedExtensions/loadedProcessings - что сам гейт уже загрузил в temp (в том числе в прогоне без verdict.json).
     param($Setup)
     $state = [ordered]@{
-        repo = $Setup.Repo; commit = ''; how = ''; run = ''; time = ''; updatedUtc = ''; pendingBranch = ''; pendingNumber = 0; pendingUrl = ''; pendingCommit = ''; actionsDone = @(); actionDependenciesBlob = ''
+        repo = $Setup.Repo; baseKey = $Setup.BaseKey; commit = ''; how = ''; run = ''; time = ''; updatedUtc = ''; pendingBranch = ''; pendingNumber = 0; pendingUrl = ''; pendingCommit = ''; actionsDone = @(); actionDependenciesBlob = ''
         retiredCards = @{}; reviewCardBlob = ''
         loadedExtensions = [hashtable]::new([StringComparer]::Ordinal); loadedProcessings = [hashtable]::new([StringComparer]::Ordinal)
+        loadedCleared = [hashtable]::new([StringComparer]::Ordinal)
     }
     if (Test-Path -LiteralPath $Setup.StatePath) {
         try {
-            $state = ConvertFrom-GitStateJson -Text ([System.IO.File]::ReadAllText($Setup.StatePath, [System.Text.Encoding]::UTF8)) -ExpectedRepo $Setup.Repo
+            $state = ConvertFrom-GitStateJson -Text ([System.IO.File]::ReadAllText($Setup.StatePath, [System.Text.Encoding]::UTF8)) -ExpectedRepo $Setup.Repo -ExpectedBaseKey $Setup.BaseKey
         }
         catch { Write-RunLog ("git: state.json не прочитан: {0}" -f $_.Exception.Message) }
     }
-    if ([string]$state['repo'] -ne $Setup.Repo) {
+    $baseMismatch = ([string]$state['baseKey'] -and $Setup.BaseKey -and [string]$state['baseKey'] -ine $Setup.BaseKey)
+    if ([string]$state['repo'] -ne $Setup.Repo -or $baseMismatch) {
         foreach ($name in @('commit', 'how', 'run', 'time', 'updatedUtc', 'pendingBranch', 'pendingUrl', 'pendingCommit')) { $state[$name] = '' }
         $state['pendingNumber'] = 0
         $state['actionsDone'] = @()
         $state['actionDependenciesBlob'] = ''
         $state['loadedExtensions'] = [hashtable]::new([StringComparer]::Ordinal)
         $state['loadedProcessings'] = [hashtable]::new([StringComparer]::Ordinal)
+        $state['loadedCleared'] = [hashtable]::new([StringComparer]::Ordinal)
         $state['retiredCards'] = @{}
         $state['reviewCardBlob'] = ''
         $state['repo'] = $Setup.Repo
+        $state['baseKey'] = $Setup.BaseKey
     }
     $syncTarget = Get-GitStateSyncTarget $Setup
     if ($null -ne $syncTarget) {
@@ -4907,7 +4954,7 @@ function Read-GitState {
                 $blob = Get-GhFileAtRevision -Gh $Setup.Gh -Revision $head.Sha -Path $syncTarget.Path
                 if ($blob) {
                     $remoteText = (New-Object System.Text.UTF8Encoding($false)).GetString((Get-GhBlob -Gh $Setup.Gh -Sha $blob))
-                    $remoteState = ConvertFrom-GitStateJson -Text $remoteText -ExpectedRepo $Setup.Repo
+                    $remoteState = ConvertFrom-GitStateJson -Text $remoteText -ExpectedRepo $Setup.Repo -ExpectedBaseKey $Setup.BaseKey
                     if (Merge-GitState -Local $state -Remote $remoteState) {
                         [System.IO.File]::WriteAllText($Setup.StatePath, (ConvertTo-Json -InputObject $state -Depth 6), $Utf8Bom)
                         Write-RunLog ("git: общее состояние {0} получено из ветки {1}" -f $syncTarget.Path, $syncTarget.Branch)
@@ -4924,6 +4971,7 @@ function Read-GitState {
 
 function Save-GitState {
     param($Setup, $State, [switch]$LocalOnly)
+    if ($Setup.BaseKey -and -not [string]$State['baseKey']) { $State['baseKey'] = $Setup.BaseKey }
     $State['time'] = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
     $State['updatedUtc'] = [DateTime]::UtcNow.ToString('o')
     [System.IO.File]::WriteAllText($Setup.StatePath, (ConvertTo-Json -InputObject $State -Depth 6), $Utf8Bom)
@@ -4938,7 +4986,7 @@ function Save-GitState {
             $blob = Get-GhFileAtRevision -Gh $Setup.Gh -Revision $head.Sha -Path $syncTarget.Path
             if ($blob) {
                 $remoteText = $utf8NoBom.GetString((Get-GhBlob -Gh $Setup.Gh -Sha $blob))
-                $remoteState = ConvertFrom-GitStateJson -Text $remoteText -ExpectedRepo $Setup.Repo
+                $remoteState = ConvertFrom-GitStateJson -Text $remoteText -ExpectedRepo $Setup.Repo -ExpectedBaseKey $Setup.BaseKey
                 if ((Get-GitStateComparableJson $State) -ceq (Get-GitStateComparableJson $remoteState)) { return }
                 if (Merge-GitState -Local $State -Remote $remoteState) {
                     [System.IO.File]::WriteAllText($Setup.StatePath, (ConvertTo-Json -InputObject $State -Depth 6), $Utf8Bom)
@@ -5440,14 +5488,26 @@ function Clear-GitLoadedForChanges {
     # После выгрузки правок в PR основой для затронутых объектов становится новый снимок State.commit:
     # прежнюю пообъектную запись загрузки снимаем, чтобы повторная сверка и обратный откат правки работали точно.
     param($State, $Changes)
+    if (-not $State.Contains('loadedCleared') -or $null -eq $State['loadedCleared']) {
+        $State['loadedCleared'] = [hashtable]::new([StringComparer]::Ordinal)
+    }
+    $clearedUtc = [DateTime]::UtcNow.ToString('o')
     foreach ($ch in @($Changes)) {
         if ($null -eq $ch) { continue }
         $chPath = [string]$ch.Path
-        if ($chPath -cmatch '^extensions/([^/]+)/' -and $State.Contains('loadedExtensions') -and $null -ne $State['loadedExtensions'] -and $State['loadedExtensions'].ContainsKey($Matches[1])) {
-            $State['loadedExtensions'].Remove($Matches[1])
+        if ($chPath -cmatch '^extensions/([^/]+)/') {
+            $extName = $Matches[1]
+            if ($State.Contains('loadedExtensions') -and $null -ne $State['loadedExtensions'] -and $State['loadedExtensions'].ContainsKey($extName)) {
+                $State['loadedExtensions'].Remove($extName)
+            }
+            $State['loadedCleared']['ext:' + $extName] = $clearedUtc
         }
-        elseif ($chPath -cmatch '^processings/([^/]+)/' -and $State.Contains('loadedProcessings') -and $null -ne $State['loadedProcessings'] -and $State['loadedProcessings'].ContainsKey($Matches[1])) {
-            $State['loadedProcessings'].Remove($Matches[1])
+        elseif ($chPath -cmatch '^processings/([^/]+)/') {
+            $procFolder = $Matches[1]
+            if ($State.Contains('loadedProcessings') -and $null -ne $State['loadedProcessings'] -and $State['loadedProcessings'].ContainsKey($procFolder)) {
+                $State['loadedProcessings'].Remove($procFolder)
+            }
+            $State['loadedCleared']['proc:' + $procFolder] = $clearedUtc
         }
     }
 }
@@ -7920,7 +7980,11 @@ function Save-GitLoadedObjects {
                     $extRecord['dumpSha256'] = $extDumpSha
                 }
             }
+            $extRecord['updatedUtc'] = [DateTime]::UtcNow.ToString('o')
             $State['loadedExtensions'][$name] = $extRecord
+            if ($State.Contains('loadedCleared') -and $null -ne $State['loadedCleared']) {
+                [void]$State['loadedCleared'].Remove('ext:' + $name)
+            }
             $changed = $true
         }
     }
@@ -7960,7 +8024,11 @@ function Save-GitLoadedObjects {
                 $record['gitVersion'] = [string](Get-UiField $gitCards[$ref] 'version' '')
             }
         }
+        $record['updatedUtc'] = [DateTime]::UtcNow.ToString('o')
         $State['loadedProcessings'][$folder] = $record
+        if ($State.Contains('loadedCleared') -and $null -ne $State['loadedCleared']) {
+            [void]$State['loadedCleared'].Remove('proc:' + $folder)
+        }
         $changed = $true
         # Прогреваем work\processings и processings.cache.json исходниками из комплекта для только что загруженной обработки:
         # при следующем GitImport, если SHA-256 бинарника в temp не изменился, Конфигуратор не будет тратить ~1 мин на её повторную выгрузку.
@@ -8012,11 +8080,18 @@ function Set-GitLoaded {
     if ($Run -or -not $sameCommitLoad) { $State['run'] = $Run }
     if ($null -ne $Snapshot) { [void](Sync-GitStateActionDone -State $State -Snapshot $Snapshot) }
     $keptExt = [hashtable]::new([StringComparer]::Ordinal)
+    $dropUtc = [DateTime]::UtcNow.ToString('o')
     if ($State.Contains('loadedExtensions') -and $null -ne $State['loadedExtensions']) {
         foreach ($extName in @($State['loadedExtensions'].Keys)) {
             $rec = $State['loadedExtensions'][$extName]
             if ($null -ne $rec -and ($rec -is [System.Collections.IDictionary]) -and [string]$rec['hash'] -and [string]$rec['dumpSha256']) {
                 $keptExt[$extName] = $rec
+            }
+            else {
+                if (-not $State.Contains('loadedCleared') -or $null -eq $State['loadedCleared']) {
+                    $State['loadedCleared'] = [hashtable]::new([StringComparer]::Ordinal)
+                }
+                $State['loadedCleared']['ext:' + $extName] = $dropUtc
             }
         }
     }
