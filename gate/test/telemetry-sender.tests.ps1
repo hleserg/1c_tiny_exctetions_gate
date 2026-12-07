@@ -553,3 +553,28 @@
         }
     }
 }
+
+
+@{
+    Name = 'telemetry-sender-title-only-step'
+    Text = 'Шаг с одним title после нумерованного шага в status.md выводится как «Этап: ...», без «Шаг /N:»'
+    Run = {
+        param($Name)
+        $sb = New-GitSandbox $Name -Extra @{RunProgressToGit=$true;RunFilesRepo='owner/ext';PublishOperations=$false}
+        $profile = Join-Path $sb 'config.psd1'
+        $settings = Import-PowerShellDataFile $profile
+        $gh = Get-FakeGh $sb
+        . (Join-Path $sb 'publish.ps1') -Config (Join-Path $sb 'unused')
+        . (Join-Path $sb 'operations.ps1')
+        $op = Start-GateOperation $settings $profile 'deploy' -LocalOnly
+        Write-OperationEvent $op 'step' @{title='Подготовка'; step=1; total=3}
+        Write-OperationEvent $op 'step' @{title='Выгрузка обработок'}
+        $queue = Read-OperationQueue (Get-OperationRoot $settings) (Get-OperationRoute $settings) (Get-PublishSecrets $settings '') $false
+        Send-OperationBatch $gh 'gate-runs' $queue
+        $tree = Get-GhFiles $gh (Get-GhHead $gh 'gate-runs').Sha
+        $path = 'operations/' + (Split-Path -Leaf $op.Dir) + '/'
+        $md = $utf8.GetString((Get-GhBlob $gh $tree[$path + 'status.md']))
+        Check ($md.Contains('Этап: Выгрузка обработок')) ("в status.md ожидалось «Этап: Выгрузка обработок», получили:`n" + $md)
+        Check (-not ($md -match 'Шаг\s*/')) ("в status.md не должно быть «Шаг /N:», получили:`n" + $md)
+    }
+}

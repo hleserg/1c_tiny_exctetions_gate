@@ -298,5 +298,134 @@
             Check-DeployCommon $rFb
             Check ($rFb.ExitCode -eq 0) ("fallback: код {0}, ждали 0" -f $rFb.ExitCode)
         }
+    },
+    @{
+        Name = 'deploy-perf-ibcmd-git-snapshot-root'
+        Text = 'Add-GitProcessingSnapshot -> Get-ProcessingDump передаёт в Invoke-IbcmdExportEpf корень гейта $script:Root, а не параметр $Root (папку processings)'
+        Run = {
+            param($Name)
+            $dir = Join-Path $workRoot $Name
+            if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+            $gateRoot = Join-Path $dir 'gate-root'
+            $workProc = Join-Path $gateRoot 'git\ext\work\processings'
+            $epfDir = Join-Path $dir 'epf'
+            $runDir = Join-Path $dir 'run'
+            New-Item -ItemType Directory -Path $gateRoot, $epfDir, $runDir -Force | Out-Null
+            $epfFile = Join-Path $epfDir 'p1.epf'
+            [System.IO.File]::WriteAllBytes($epfFile, [byte[]]@(1, 2, 3))
+
+            $deployAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $ciRoot 'deploy.ps1'), [ref]$null, [ref]$null)
+            foreach ($fnName in @('Get-ProcessingDump', 'Add-GitProcessingSnapshot')) {
+                $fnAst = $deployAst.FindAll({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fnName }, $false) | Select-Object -First 1
+                Check ($null -ne $fnAst) ("не найдена функция $fnName")
+                . ([scriptblock]::Create($fnAst.Extent.Text))
+            }
+
+            $script:Root = $gateRoot
+            $script:RunDir = $runDir
+            $script:UseIbcmdMetaIb = $true
+            $script:V8 = 'fake1cv8.exe'
+            $script:IbcmdExe = 'fakeibcmd.exe'
+            $script:GitBinaryShas = @{}
+            $timeoutLoadSec = 60
+            $Utf8Bom = $utf8Bom
+
+            $captured = [ordered]@{ IbcmdRoots = @(); DesignerCalls = 0 }
+            function Write-RunLog { param([string]$Message) }
+            function Write-Line { param([string]$Message) }
+            function Test-UiStop {}
+            function Add-GitSnapshotFiles { param([hashtable]$Files, [string]$Dir, [string]$Prefix) }
+            function Get-GitProcessingManifest { param($Items, $Folders) return '[]' }
+            function Get-GitProcessingFolders { param($Items) return @{ 'ref-1' = 'ТестОбработка' } }
+            function Export-Processings {
+                New-Item -ItemType Directory -Path $epfDir -Force | Out-Null
+                [System.IO.File]::WriteAllBytes($epfFile, [byte[]]@(1, 2, 3))
+                return [pscustomobject]@{
+                    Ok = $true; Extensions = @(); ExtensionsOk = $true; ActionDone = @(); ActionDoneOk = $true
+                    Items = @([pscustomobject]@{ Ref = 'ref-1'; ObjName = 'ТестОбработка'; Title = 'Тест'; Hash = 'hash1'; File = $epfFile })
+                }
+            }
+            function Invoke-IbcmdExportEpf {
+                param([string]$RootDir, [string]$V8Exe, [string]$IbcmdExe, [string]$File, [string]$OutDir, [string]$LogPath, [int]$TimeoutSec)
+                $captured.IbcmdRoots += $RootDir
+                New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
+                [System.IO.File]::WriteAllText((Join-Path $OutDir 'ТестОбработка.xml'), '<MetaDataObject/>', $utf8Bom)
+                return [pscustomobject]@{ Ok = $true; Seconds = 1; NeedsSync = $false; Reason = '' }
+            }
+            function Invoke-Designer {
+                $captured.DesignerCalls++
+                return [pscustomobject]@{ ExitCode = 1; Text = 'unexpected' }
+            }
+
+            $files = @{}
+            $null = Add-GitProcessingSnapshot -Files $files -BaseName 'erp_temp_test' -Root $workProc -EpfDir $epfDir -Source 'temp'
+            Check ($captured.IbcmdRoots.Count -eq 1 -and $captured.IbcmdRoots[0] -eq $gateRoot) ("ждали RootDir=$gateRoot, получили: $($captured.IbcmdRoots -join ', ')")
+            Check ($captured.DesignerCalls -eq 0) ("не должно быть отката на Конфигуратор: $($captured.DesignerCalls)")
+        }
+    },
+    @{
+        Name = 'deploy-perf-git-processing-cache-incremental'
+        Text = 'Add-GitProcessingSnapshot сохраняет processings.cache.json после каждой выгрузки и при повторе пропускает уже выгруженные обработки'
+        Run = {
+            param($Name)
+            $dir = Join-Path $workRoot $Name
+            if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+            $workProc = Join-Path $dir 'work\processings'
+            $epfDir = Join-Path $dir 'epf'
+            New-Item -ItemType Directory -Path $workProc, $epfDir -Force | Out-Null
+            $epf1 = Join-Path $epfDir 'p1.epf'
+            $epf2 = Join-Path $epfDir 'p2.epf'
+            [System.IO.File]::WriteAllBytes($epf1, [byte[]]@(1))
+            [System.IO.File]::WriteAllBytes($epf2, [byte[]]@(2))
+
+            $deployAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $ciRoot 'deploy.ps1'), [ref]$null, [ref]$null)
+            $fnAst = $deployAst.FindAll({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq 'Add-GitProcessingSnapshot' }, $false) | Select-Object -First 1
+            Check ($null -ne $fnAst) 'не найдена Add-GitProcessingSnapshot'
+            . ([scriptblock]::Create($fnAst.Extent.Text))
+
+            $script:V8 = 'fake1cv8.exe'
+            $script:GitBinaryShas = @{}
+            $Utf8Bom = $utf8Bom
+            $state = [ordered]@{ FailSecond = $true; Dumped = @() }
+
+            function Write-RunLog { param([string]$Message) }
+            function Write-Line { param([string]$Message) }
+            function Test-UiStop {}
+            function Add-GitSnapshotFiles { param([hashtable]$Files, [string]$Dir, [string]$Prefix) }
+            function Get-GitProcessingManifest { param($Items, $Folders) return '[]' }
+            function Get-GitProcessingFolders { param($Items) return @{ 'ref-1' = 'А_Первая'; 'ref-2' = 'Б_Вторая' } }
+            function Export-Processings {
+                return [pscustomobject]@{
+                    Ok = $true; Extensions = @(); ExtensionsOk = $true; ActionDone = @(); ActionDoneOk = $true
+                    Items = @(
+                        [pscustomobject]@{ Ref = 'ref-1'; ObjName = 'А_Первая'; Title = 'Первая'; Hash = 'h1'; File = $epf1 },
+                        [pscustomobject]@{ Ref = 'ref-2'; ObjName = 'Б_Вторая'; Title = 'Вторая'; Hash = 'h2'; File = $epf2 }
+                    )
+                }
+            }
+            function Get-ProcessingDump {
+                param([string]$File, [string]$Dir, [string]$Title)
+                $leaf = Split-Path -Leaf $Dir
+                $state.Dumped += $leaf
+                if ($leaf -eq 'Б_Вторая' -and $state.FailSecond) { return '' }
+                New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+                [System.IO.File]::WriteAllText((Join-Path $Dir ($leaf + '.xml')), '<MetaDataObject/>', $utf8Bom)
+                return $Dir
+            }
+
+            $err = ''
+            try { $null = Add-GitProcessingSnapshot -Files @{} -BaseName 'erp_temp_test' -Root $workProc -EpfDir $epfDir -Source 'temp' }
+            catch { $err = $_.Exception.Message }
+            Check ($err -match 'не выгрузилась') 'ожидался сбой на второй обработке'
+            $cacheFile = Join-Path $dir 'work\processings.cache.json'
+            Check (Test-Path -LiteralPath $cacheFile) 'processings.cache.json должен сохраниться инкрементально после первой обработки'
+            $cacheObj = [System.IO.File]::ReadAllText($cacheFile, $utf8).TrimStart([char]0xFEFF) | ConvertFrom-Json
+            Check ($cacheObj.'А_Первая' -eq 'h1|fake1cv8.exe') ("в кеше ждали А_Первая=h1|fake1cv8.exe, получили: $($cacheObj.'А_Первая')")
+
+            $state.FailSecond = $false
+            $state.Dumped = @()
+            $null = Add-GitProcessingSnapshot -Files @{} -BaseName 'erp_temp_test' -Root $workProc -EpfDir $epfDir -Source 'temp'
+            Check (($state.Dumped -join ',') -eq 'Б_Вторая') ("повтор должен выгружать только Б_Вторая, а выгружал: $($state.Dumped -join ',')")
+        }
     }
 )

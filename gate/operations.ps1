@@ -533,7 +533,11 @@ function Format-OperationSnapshot {
         "Состояние: $($State.status)"
         "Начало: $($State.startedAt)"
         "Последняя проверка процесса: $($State.heartbeatAt) (прошло $($State.elapsedSeconds) с)"
-        if ($State['title'] -or $State.Contains('step')) { "Шаг $($State['step'])/$($State['total']): $($State['title'])" }
+        if ($State.Contains('step') -and $null -ne $State['step'] -and '' -ne [string]$State['step']) {
+            if ($State.Contains('total') -and $null -ne $State['total'] -and '' -ne [string]$State['total']) { "Шаг $($State['step'])/$($State['total']): $($State['title'])" }
+            else { "Шаг $($State['step']): $($State['title'])" }
+        }
+        elseif ($State['title']) { "Этап: $($State['title'])" }
         if ($State.Contains('done')) { "Внутри шага: $($State.done)/$($State['unitsTotal'])" }
         if ($State.Contains('etaSeconds') -and -not $State['pipeline']) { "Оценка до конца операции: $($State.etaSeconds) с (этапов без оценки: $($State['etaUnknown']))" }
         if ($State.Contains('stepEtaSeconds')) { "Оценка до конца шага: $($State.stepEtaSeconds) с" }

@@ -543,6 +543,22 @@ function Sync-GateMetaIb {
         return [pscustomobject]@{ Ready = $false; Action = 'busy'; Reason = 'locked'; DbDir = ''; DataDir = '' }
     }
 
+    # ** Хлебников С.Ю. 20261207 Подчищаем осиротевшие временные каталоги после прерванного фонового обновления.
+    $orphaned = @()
+    foreach ($dir in @(Get-ChildItem -LiteralPath $paths.BaseDir -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^\.(stage|old-db|old-data)-[0-9a-f]{8}$' })) {
+        try {
+            Remove-Item -LiteralPath $dir.FullName -Recurse -Force -ErrorAction Stop
+            $orphaned += $dir.Name
+        }
+        catch {
+            Write-GateMetaIbLog -RootDir $RootDir -Message ("orphan cleanup skipped ({0}): {1}" -f $dir.Name, $_.Exception.Message)
+        }
+    }
+    if ($orphaned.Count -gt 0) {
+        Write-GateMetaIbLog -RootDir $RootDir -Message ("cleaned orphaned dirs: {0}" -f ($orphaned -join ', '))
+    }
+    # ** Хлебников С.Ю. 20261207 конец
+
     $stage = Join-Path $paths.BaseDir ('.stage-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
     $oldDb = ''
     $oldData = ''
