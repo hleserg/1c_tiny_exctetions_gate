@@ -4727,6 +4727,61 @@ function Original-Save-ProcessWindows {
         }
     },
     @{
+        Name = 'unittests-processing-only-targeted'
+        Text = 'комплект только из внешних обработок: если есть тест с @Проверяет ExternalDataProcessor.<Имя>, запускается только он (GREEN на OK, RED на FAIL, эталон не портится); без совпадений YAxUnit не запускается'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name -Config $unitConfig
+            $source = Add-UnitTestSource -Dir (Join-Path $sb 'tests')
+            $modFile = Join-Path $source 'CommonModules\ОМ_Пример\Ext\Module.bsl'
+            $modText = [System.IO.File]::ReadAllText($modFile, $utf8)
+            $modText = $modText.Replace('// @Проверяет CommonModule.Пример.Сложить', '// @Проверяет ExternalDataProcessor.Печать')
+            $modText = $modText.Replace('// @Проверяет CommonModule.Пример.Вычесть', '// @Проверяет Document.ЗаказКлиента')
+            [System.IO.File]::WriteAllText($modFile, $modText, $utf8Bom)
+
+            $baseline = Join-Path $sb 'baseline\erp_temp_test\unittests.txt'
+            New-Item -ItemType Directory -Path (Split-Path -Parent $baseline) -Force | Out-Null
+            [System.IO.File]::WriteAllLines($baseline, [string[]]@("OK`tОМ_Пример.Сложение [Сервер]`tпрежний", "OK`tОМ_Пример.Вычитание [Сервер]`tпрежний"), $utf8Bom)
+            $baseHash = (Get-FileHash -LiteralPath $baseline).Hash
+
+            # 1) Другая обработка без @Проверяет: YAxUnit не запускается.
+            $otherEpf = Add-InboxFile $sb 'Другая.epf' 'stub'
+            $rSkip = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f $otherEpf) -Fake @{ absent = @('Тесты'); unittests = @($unitAllOk) }
+            Check-Common $rSkip; Check-Verdict $rSkip 'GREEN' 0
+            Check ((Get-Calls $rSkip @('RunUnitTests=')).Count -eq 0) 'для обработки без @Проверяет YAxUnit не должен запускаться'
+
+            # 2) Обработка Печать: запускается только ОМ_Пример.Сложение, эталон не меняется.
+            Start-Sleep -Seconds 2
+            Reset-FakeState $sb
+            $printEpf = Add-InboxFile $sb 'Печать.epf' 'stub'
+            $onlyAddOk = @{
+                exit = 0
+                cases = @($unitAllOk.cases[0])
+            }
+            $rHit = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f $printEpf) -Fake @{ absent = @('Тесты'); unittests = @($onlyAddOk) }
+            Check-Common $rHit; Check-Verdict $rHit 'GREEN' 0
+            Check-Step $rHit 'Модульные тесты' 'OK'
+            Check ((Get-Calls $rHit @('RunUnitTests=')).Count -eq 1) 'адресный YAxUnit для Печать.epf не запускался'
+            if ($rHit.RunDir) {
+                $yJson = [System.IO.File]::ReadAllText((Join-Path $rHit.RunDir 'unittests\yaxunit.json'), $utf8) | ConvertFrom-Json
+                Check ((@($yJson.filter.tests) -join ',') -eq 'ОМ_Пример.Сложение') ("ожидался фильтр ОМ_Пример.Сложение, получили: $(@($yJson.filter.tests) -join ',')")
+            }
+            Check ((Get-FileHash -LiteralPath $baseline).Hash -eq $baseHash) 'адресный прогон обработки не должен перезаписывать общий эталон'
+
+            # 3) Новое падение в адресном тесте делает вердикт RED.
+            Start-Sleep -Seconds 2
+            Reset-FakeState $sb
+            $printEpf = Add-InboxFile $sb 'Печать.epf' 'stub'
+            $onlyAddFail = @{
+                exit = 1
+                cases = @(@{ suite = 'ОМ_Пример'; name = 'Сложение'; status = 'FAIL'; msg = 'ошибка печати' })
+            }
+            $rFail = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f $printEpf) -Fake @{ unittests = @($onlyAddFail) }
+            Check-Common $rFail; Check-Verdict $rFail 'RED' 1
+            Check-Step $rFail 'Модульные тесты' 'FAIL'
+        }
+    },
+    @{
         Name = 'gate-unittests-no-exitcode'
         Text = 'модульные тесты: YAxUnit записал отчёт jUnit, но не код возврата и висит - итог по отчёту, клиент снят, шаг не красный'
         Run = {
@@ -6021,6 +6076,136 @@ exit $LASTEXITCODE
             [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $state -Depth 6), $utf8Bom)
             $realMod = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
             Check ($realMod.ExitCode -eq 0 -and (Read-GitStateFile $sb).pendingCommit -and ($realMod.Output -match 'ObjectModule\.bsl')) 'ручная правка поверх промежуточного коммита была пропущена'
+        }
+    },
+    @{
+        Name = 'git-drift-skd-filter-roundtrip'
+        Text = 'СКД в 8.3.27: сброс viewMode=QuickAccess (при userSettingID) и разворачивание простого непустого ValueListType в повторяющиеся dcsset:right не создают ложный PR, а изменения значения, Normal или v8:presentation сохраняются в PR'
+        Run = {
+            param($Name)
+            $sb = New-GitSandbox $Name
+            $gh = Get-FakeGh $sb
+            $com = New-ComState -TempProcessings @((New-PrintProcessing '1' $printOld))
+            $dumps = New-GitDumps
+            $boot = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{dumps=$dumps} -Com $com -Answers $gitBootstrapAnswers
+            Check-DeployCommon $boot -LocksExpected $false
+            $base = (Read-GitStateFile $sb).pendingCommit
+
+            $epfTemplate = 'processings/Печать/Печать/Templates/Схема/Ext/Template.xml'
+            $schemaSrc = @'
+<?xml version="1.0" encoding="UTF-8"?>
+<DataCompositionSchema xmlns="http://v8.1c.ru/8.1/data-composition-system/schema" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:dcsset="http://v8.1c.ru/8.1/data-composition-system/settings" xmlns:dcscor="http://v8.1c.ru/8.1/data-composition-system/core" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+	<settingsVariant>
+		<dcsset:settings>
+			<dcsset:filter>
+				<dcsset:item xsi:type="dcsset:FilterItemComparison">
+					<dcsset:left xsi:type="dcscor:Field">Статус</dcsset:left>
+					<dcsset:comparisonType>InList</dcsset:comparisonType>
+					<dcsset:right xsi:type="v8:ValueListType">
+						<v8:valueType/>
+						<v8:lastId xsi:type="xs:decimal">1</v8:lastId>
+						<v8:item>
+							<v8:value xsi:type="dcscor:DesignTimeValue">Перечисление.Статусы.Начат</v8:value>
+						</v8:item>
+						<v8:item>
+							<v8:value xsi:type="dcscor:DesignTimeValue">Перечисление.Статусы.Завершен</v8:value>
+						</v8:item>
+					</dcsset:right>
+					<dcsset:viewMode>QuickAccess</dcsset:viewMode>
+					<dcsset:userSettingID>6c1e2a90-3f4b-4d71-9a05-8e2c4b71a101</dcsset:userSettingID>
+				</dcsset:item>
+				<dcsset:item xsi:type="dcsset:FilterItemComparison">
+					<dcsset:left xsi:type="dcscor:Field">Цех</dcsset:left>
+					<dcsset:comparisonType>InList</dcsset:comparisonType>
+					<dcsset:right xsi:type="v8:ValueListType">
+						<v8:valueType/>
+						<v8:lastId xsi:type="xs:decimal">-1</v8:lastId>
+					</dcsset:right>
+					<dcsset:viewMode>QuickAccess</dcsset:viewMode>
+					<dcsset:userSettingID>0a5c6e34-7b8f-41b5-be49-2c6a8f15e105</dcsset:userSettingID>
+				</dcsset:item>
+				<dcsset:item xsi:type="dcsset:FilterItemComparison">
+					<dcsset:left xsi:type="dcscor:Field">Режим</dcsset:left>
+					<dcsset:comparisonType>Equal</dcsset:comparisonType>
+					<dcsset:right xsi:type="xs:string">Обычный</dcsset:right>
+					<dcsset:viewMode>Normal</dcsset:viewMode>
+					<dcsset:userSettingID>1b6d7f45-8c9a-42c6-cf5a-3d7b9a26f106</dcsset:userSettingID>
+				</dcsset:item>
+			</dcsset:filter>
+		</dcsset:settings>
+	</settingsVariant>
+</DataCompositionSchema>
+'@
+            $schemaDump = @'
+<?xml version="1.0" encoding="UTF-8"?>
+<DataCompositionSchema xmlns="http://v8.1c.ru/8.1/data-composition-system/schema" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:dcsset="http://v8.1c.ru/8.1/data-composition-system/settings" xmlns:dcscor="http://v8.1c.ru/8.1/data-composition-system/core" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+	<settingsVariant>
+		<dcsset:settings>
+			<dcsset:filter>
+				<dcsset:item xsi:type="dcsset:FilterItemComparison">
+					<dcsset:left xsi:type="dcscor:Field">Статус</dcsset:left>
+					<dcsset:comparisonType>InList</dcsset:comparisonType>
+					<dcsset:right xsi:type="dcscor:DesignTimeValue">Перечисление.Статусы.Начат</dcsset:right>
+					<dcsset:right xsi:type="dcscor:DesignTimeValue">Перечисление.Статусы.Завершен</dcsset:right>
+					<dcsset:userSettingID>6c1e2a90-3f4b-4d71-9a05-8e2c4b71a101</dcsset:userSettingID>
+				</dcsset:item>
+				<dcsset:item xsi:type="dcsset:FilterItemComparison">
+					<dcsset:left xsi:type="dcscor:Field">Цех</dcsset:left>
+					<dcsset:comparisonType>InList</dcsset:comparisonType>
+					<dcsset:right xsi:type="v8:ValueListType">
+						<v8:valueType/>
+						<v8:lastId xsi:type="xs:decimal">-1</v8:lastId>
+					</dcsset:right>
+					<dcsset:userSettingID>0a5c6e34-7b8f-41b5-be49-2c6a8f15e105</dcsset:userSettingID>
+				</dcsset:item>
+				<dcsset:item xsi:type="dcsset:FilterItemComparison">
+					<dcsset:left xsi:type="dcscor:Field">Режим</dcsset:left>
+					<dcsset:comparisonType>Equal</dcsset:comparisonType>
+					<dcsset:right xsi:type="xs:string">Обычный</dcsset:right>
+					<dcsset:viewMode>Normal</dcsset:viewMode>
+					<dcsset:userSettingID>1b6d7f45-8c9a-42c6-cf5a-3d7b9a26f106</dcsset:userSettingID>
+				</dcsset:item>
+			</dcsset:filter>
+		</dcsset:settings>
+	</settingsVariant>
+</DataCompositionSchema>
+'@
+            $head = New-GhCommit -Gh $gh -Parent $base -Changes @([pscustomobject]@{Path=$epfTemplate; Bytes=$utf8.GetBytes($schemaSrc)}) -Message 'СКД исходник'
+            Set-GhBranch -Gh $gh -Branch 'main' -Sha $head
+            $stateFile = Join-Path $sb 'git/ext/state.json'
+            $state = Read-GitStateFile $sb
+            $state.commit = $head
+            [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $state), $utf8Bom)
+            [IO.File]::WriteAllText((Join-Path $sb 'run.ps1'), $gitRunStub, $utf8Bom)
+            $cacheSchema = Join-Path (Join-Path $sb 'git/ext/work') $epfTemplate
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($cacheSchema))
+            [IO.File]::WriteAllText($cacheSchema, $schemaDump, $utf8Bom)
+
+            # 1. Шум выгрузки 8.3.27 не создаёт PR ни на -GitImport, ни на -GitExport.
+            $same = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
+            Check ($same.ExitCode -eq 0 -and ($same.Output -match 'загружать нечего')) 'шум СКД (ValueListType + QuickAccess) вызвал ложный PR при GitImport'
+            $exp = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{dumps=$dumps} -Com $com
+            Check ($exp.ExitCode -eq 0 -and ($exp.Output -match 'выгружать нечего')) 'шум СКД вызвал ложный PR при GitExport'
+
+            # 2. Реальное изменение значения отбора попадает в PR.
+            [IO.File]::WriteAllText($cacheSchema, $schemaDump.Replace('Перечисление.Статусы.Завершен', 'Перечисление.Статусы.Отменен'), $utf8Bom)
+            $realVal = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
+            Check ($realVal.ExitCode -eq 0 -and (Read-GitStateFile $sb).pendingCommit -and ($realVal.Output -match 'Template\.xml')) 'смена значения отбора СКД была пропущена'
+
+            # 3. Смена Normal -> Inaccessible попадает в PR.
+            $state = Read-GitStateFile $sb; $state.pendingBranch = ''; $state.pendingCommit = ''; $state.pendingUrl = ''; $state.pendingNumber = 0
+            [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $state -Depth 6), $utf8Bom)
+            [IO.File]::WriteAllText($cacheSchema, $schemaDump.Replace('<dcsset:viewMode>Normal</dcsset:viewMode>', '<dcsset:viewMode>Inaccessible</dcsset:viewMode>'), $utf8Bom)
+            $realVm = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
+            Check ($realVm.ExitCode -eq 0 -and (Read-GitStateFile $sb).pendingCommit -and ($realVm.Output -match 'Template\.xml')) 'смена viewMode Normal -> Inaccessible была пропущена'
+
+            # 4. Появление <v8:presentation> внутри ValueListType не теряется.
+            $state = Read-GitStateFile $sb; $state.pendingBranch = ''; $state.pendingCommit = ''; $state.pendingUrl = ''; $state.pendingNumber = 0
+            [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $state -Depth 6), $utf8Bom)
+            $withPres = $schemaSrc.Replace('<v8:value xsi:type="dcscor:DesignTimeValue">Перечисление.Статусы.Начат</v8:value>', '<v8:value xsi:type="dcscor:DesignTimeValue">Перечисление.Статусы.Начат</v8:value><v8:presentation>Начат</v8:presentation>')
+            [IO.File]::WriteAllText($cacheSchema, $withPres, $utf8Bom)
+            $realPres = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
+            Check ($realPres.ExitCode -eq 0 -and (Read-GitStateFile $sb).pendingCommit -and ($realPres.Output -match 'Template\.xml')) 'добавление v8:presentation внутри ValueListType было пропущено'
         }
     },
     @{
@@ -8452,8 +8637,16 @@ if ($env:CI_FAKE_HTTP) {
                 Check ((Read-GateMetaIbState $root).needsRefresh) 'unresolved-refs должен взводить needsRefresh'
                 Check (@(Get-ChildItem -LiteralPath $expDir2 -Force -ErrorAction SilentlyContinue).Count -eq 0) 'после unresolved-refs каталог выгрузки должен очищаться'
 
-                # Сбрасываем needsRefresh и проверяем Import: ok -> unknown -> busy.
-                $null = Sync-GateMetaIb -RootDir $root -V8Exe $fakeV8 -ConnectionArgs @('/F"stub"') -ConfigVersion '2.5.17.11' -Force
+                # Сбрасываем needsRefresh (+ очистка осиротевших .stage-*/.old-db-*) и проверяем Import: ok -> unknown -> busy.
+                $orphanBase = (Get-GateMetaIbPaths $root).BaseDir
+                $orphanStage = Join-Path $orphanBase '.stage-deadbeef'
+                $orphanOld = Join-Path $orphanBase '.old-db-12345678'
+                New-Item -ItemType Directory -Path $orphanStage, $orphanOld -Force | Out-Null
+                [System.IO.File]::WriteAllText((Join-Path $orphanStage 'leftover.txt'), 'stale', $utf8Bom)
+                $sOrphan = Sync-GateMetaIb -RootDir $root -V8Exe $fakeV8 -ConnectionArgs @('/F"stub"') -ConfigVersion '2.5.17.11' -Force
+                Check ($sOrphan.Ready -and $sOrphan.Action -eq 'updated') ("при -Force со stage ожидался updated: {0}" -f $sOrphan.Action)
+                Check (-not (Test-Path -LiteralPath $orphanStage) -and -not (Test-Path -LiteralPath $orphanOld)) 'Sync-GateMetaIb не очистил осиротевшие каталоги .stage-*/.old-db-*'
+                Check (Test-Path -LiteralPath ((Get-GateMetaIbPaths $root).DbFile)) 'после очистки сирот пропал актуальный 1Cv8.1CD'
                 $srcXml = Join-Path $cleanRoot 'Clean.xml'
                 $outEpfOk = Join-Path $dir 'built-ok.epf'
                 $im1 = Invoke-IbcmdImportEpf -RootDir $root -V8Exe $fakeV8 -XmlPath $srcXml -OutFile $outEpfOk -LogPath (Join-Path $dir 'imp1.log')

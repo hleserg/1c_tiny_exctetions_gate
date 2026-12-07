@@ -4570,11 +4570,54 @@ function Get-UtLogDiagnostic {
     return $joined
 }
 
+# ** Хлебников С.Ю. 20261207 Для комплекта только из внешних обработок ищем тесты YAxUnit с подходящим @Проверяет.
+function Get-UtProcessingTargets {
+    # Без @() при вызове (см. Get-UtCatalogs): возвращает одномерный string[] через унарную запятую.
+    param([object[]]$Processings = @())
+    if (-not $unitTestsDir -or @($unitTestExtensions).Count -eq 0 -or @($Processings).Count -eq 0) { return , [string[]]@() }
+    $targets = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($proc in $Processings) {
+        if ($null -eq $proc) { continue }
+        if ($proc.PSObject.Properties['Name'] -and $proc.Name) { $null = $targets.Add([string]$proc.Name) }
+        if ($proc.PSObject.Properties['ObjectName'] -and $proc.ObjectName) { $null = $targets.Add([string]$proc.ObjectName) }
+    }
+    if ($targets.Count -eq 0) { return , [string[]]@() }
+    $found = New-Object System.Collections.Generic.List[string]
+    foreach ($extension in $unitTestExtensions) {
+        $dir = Join-Path $unitTestsDir $extension
+        if (-not (Test-Path -LiteralPath (Join-Path $dir 'Configuration.xml'))) {
+            $dir = Get-UtTempDir $extension
+        }
+        if (-not (Test-Path -LiteralPath (Join-Path $dir 'Configuration.xml'))) { continue }
+        try {
+            $catalog = Get-UtCatalog -Dir $dir -Extension $extension
+        }
+        catch {
+            Write-RunLog ("Подбор тестов для обработок ({0}): {1}" -f $extension, $_.Exception.Message)
+            continue
+        }
+        foreach ($test in @($catalog.Tests)) {
+            if (-not $test.Registered -or $test.Disabled -or -not $test.Checks) { continue }
+            foreach ($token in ([string]$test.Checks -split '[,;\r\n]+')) {
+                $trimmed = $token.Trim()
+                if ($trimmed -match '^(?:ExternalDataProcessor|ExternalReport|ВнешняяОбработка|ВнешнийОтчет)\.([^.\s]+)') {
+                    if ($targets.Contains($Matches[1])) {
+                        $found.Add([string]$test.Key)
+                        break
+                    }
+                }
+            }
+        }
+    }
+    return , [string[]]@($found.ToArray() | Sort-Object -Unique)
+}
+# ** Хлебников С.Ю. 20261207 конец
+
 function Invoke-UtStep {
     # Шаг «Модульные тесты»: каталог тестов (замечания к описаниям), прогон YAxUnit, сравнение с эталоном.
     # Новое падение - красный; замечания к описаниям - жёлтый; известные падения (есть в эталоне) - не новое.
     # Filter - один тест «Модуль.Метод» (кнопка «Прогнать этот тест»): эталон тогда не трогается.
-    param([string]$StepName = 'Модульные тесты', [string]$Filter = '')
+    param([string]$StepName = 'Модульные тесты', [string]$Filter = '', [string[]]$FilterTests = @())
     $outDir = Join-Path $RunDir 'unittests'
     # Функции Get-Ut..., которые возвращают «, массив», - без @(): иначе массив в массиве.
     $catalogs = Get-UtCatalogs
@@ -4590,10 +4633,14 @@ function Invoke-UtStep {
         $problems += @($catalog.Problems).Count
     }
     $disabled = @($known | Where-Object { $_.Disabled })
+    $effectiveFilter = @()
+    if ($Filter) { $effectiveFilter = @($Filter) }
+    elseif (@($FilterTests).Count -gt 0) { $effectiveFilter = @($FilterTests) }
+    $isFiltered = ($effectiveFilter.Count -gt 0)
     $whitelist = @()
-    if ($Filter) { $whitelist = @($Filter) }
+    if ($isFiltered) { $whitelist = $effectiveFilter }
     elseif ($disabled.Count -gt 0) { $whitelist = @($known | Where-Object { -not $_.Disabled -and $_.Registered } | ForEach-Object { $_.Key }) }
-    if (($Filter -or $disabled.Count -gt 0) -and $whitelist.Count -eq 0) {
+    if (($isFiltered -or $disabled.Count -gt 0) -and $whitelist.Count -eq 0) {
         Add-StepResult -Name $StepName -Status 'OK' -Detail ("запускать нечего: все тесты выключены (@Выключен), выключено {0}" -f $disabled.Count) -UnitTests (New-UtTelemetry -Code all_disabled -Counts @{disabled=$disabled.Count})
         return
     }
@@ -4657,11 +4704,11 @@ function Invoke-UtStep {
         Add-StepResult -Name $StepName -Status 'FAIL' -Detail ("Не удалось прочитать отчёт jUnit. Проверь завершение записи в unittests\yaxunit.log и повтори модульные тесты. Ошибка чтения: {0}" -f $_.Exception.Message) -Log $session.Junit -Seconds $session.Seconds -UnitTests (New-UtTelemetry -Code report_invalid)
         return
     }
-    # Для карты покрытия: что выполнилось и с каким итогом (одиночный тест кнопкой карту не строит).
-    if (-not $Filter) { $script:UtRunResults = @($results) }
+    # Для карты покрытия: что выполнилось и с каким итогом (одиночный/выборочный прогон карту не строит).
+    if (-not $isFiltered) { $script:UtRunResults = @($results) }
     if ($results.Count -gt 0) { Write-UtTimings -Results $results -Path (Join-Path $RunDir 'unittests.timings.txt') }
     $expectedTests = @($known | Where-Object { $_.Registered -and -not $_.Disabled } | ForEach-Object { $_.Key })
-    if ($Filter) { $expectedTests = @($Filter) }
+    if ($isFiltered) { $expectedTests = $effectiveFilter }
     $reported = @{}
     foreach ($result in $results) {
         if ($result.Method) { $reported[($result.Key -replace '\s*\[.*$', '')] = $true }
@@ -4694,7 +4741,7 @@ function Invoke-UtStep {
     # ** Хлебников С.Ю. 20261120 Пустой и неполный отчёт - красный выше (сверка с запланированными). Здесь - тесты,
     # что были в эталоне, а в каталоге их больше нет (Gone): жёлтый, эталон их не теряет.
     $goneCount = 0
-    if (-not $Filter) { $goneCount = @($comparison.Gone).Count }
+    if (-not $isFiltered) { $goneCount = @($comparison.Gone).Count }
     $changedCount = @($comparison.ReasonChanged).Count
     # ** Хлебников С.Ю. 20261120 конец
     $detail = 'Прошло {0} из {1}.' -f $passed, $results.Count
@@ -4702,7 +4749,7 @@ function Invoke-UtStep {
     if (@($comparison.KnownFailed).Count -gt 0) { $detail += (' Падений, уже принятых в эталон: {0}.' -f @($comparison.KnownFailed).Count) }
     if ($changedCount -gt 0) { $detail += (' У {0} из них изменилась причина (unittests.changed.txt).' -f $changedCount) }
     if ($skippedCount -gt 0) { $detail += (' Пропущено {0}.' -f $skippedCount) }
-    if ($disabled.Count -gt 0 -and -not $Filter) { $detail += (' Выключено в настройках тестов: {0}.' -f $disabled.Count) }
+    if ($disabled.Count -gt 0 -and -not $isFiltered) { $detail += (' Выключено в настройках тестов: {0}.' -f $disabled.Count) }
     if (@($comparison.Fixed).Count -gt 0) { $detail += (' Теперь проходят: {0}.' -f @($comparison.Fixed).Count) }
     if ($goneCount -gt 0) { $detail += (' Тестов из эталона, которых больше нет в каталоге: {0}. Изменение принимается вручную.' -f $goneCount) }
     if (-not $comparison.HasBaseline) { $detail += ' Эталона для сравнения пока нет.' }
@@ -4733,7 +4780,7 @@ function Invoke-UtStep {
     # ** Хлебников С.Ю. 20261120 Эталон двигается сам, когда новых падений нет, - но только по подтверждённым OK
     # (Merge-UtBaseline): у падений, пропусков и пропавших тестов остаётся прежняя запись, и следующий прогон снова
     # их покажет. Прогон одного теста эталон не трогает. Целиком - только принятием.
-    if ($status -ne 'FAIL' -and -not $Filter) {
+    if ($status -ne 'FAIL' -and -not $isFiltered) {
         New-Item -ItemType Directory -Path $baselineDir -Force | Out-Null
         $mergedLines = Merge-UtBaseline -Current $results -BaselineFile $unitBaselineFile
         [System.IO.File]::WriteAllLines($unitBaselineFile, [string[]]$mergedLines, $Utf8Bom)
@@ -8431,7 +8478,7 @@ function Invoke-FastEpfBuild {
     if ($useMeta -and $v8Path -and $XmlPath -and (Get-Command Invoke-IbcmdImportEpf -ErrorAction SilentlyContinue)) {
         $ibLog = Join-Path $RunDir ('ibcmd_' + $LogName)
         if ($AllowEmptyIb) {
-            $ibEmpty = Invoke-IbcmdImportEpf -RootDir $Root -V8Exe $v8Path -IbcmdExe $ibcmdPath -XmlPath $XmlPath -OutFile $OutFile -LogPath $ibLog -TimeoutSec $TimeoutSec -UseEmptyIb
+            $ibEmpty = Invoke-IbcmdImportEpf -RootDir $script:Root -V8Exe $v8Path -IbcmdExe $ibcmdPath -XmlPath $XmlPath -OutFile $OutFile -LogPath $ibLog -TimeoutSec $TimeoutSec -UseEmptyIb
             if ($ibEmpty.Ok -and (Test-Path -LiteralPath $OutFile -PathType Leaf)) {
                 Write-RunLog ("{0}: собрано через ibcmd (empty-ib, {1} с)" -f $Title, $ibEmpty.Seconds)
                 return [pscustomobject]@{ ExitCode = 0; TimedOut = $false; Seconds = $ibEmpty.Seconds; Log = $ibEmpty.Log; Lines = $ibEmpty.Lines }
@@ -8447,7 +8494,7 @@ function Invoke-FastEpfBuild {
             }
         }
         else {
-            $ib = Invoke-IbcmdImportEpf -RootDir $Root -V8Exe $v8Path -IbcmdExe $ibcmdPath -XmlPath $XmlPath -OutFile $OutFile -LogPath $ibLog -TimeoutSec $TimeoutSec
+            $ib = Invoke-IbcmdImportEpf -RootDir $script:Root -V8Exe $v8Path -IbcmdExe $ibcmdPath -XmlPath $XmlPath -OutFile $OutFile -LogPath $ibLog -TimeoutSec $TimeoutSec
             if ($ib.Ok -and (Test-Path -LiteralPath $OutFile -PathType Leaf)) {
                 Write-RunLog ("{0}: собрано через ibcmd (meta-ib, {1} с)" -f $Title, $ib.Seconds)
                 return [pscustomobject]@{ ExitCode = 0; TimedOut = $false; Seconds = $ib.Seconds; Log = $ib.Log; Lines = $ib.Lines }
@@ -9233,6 +9280,9 @@ Set-StatRun $runId
 # режим regepf: после записи она подключается, как её подключает БСП, создаются объект и формы.
 $processingOnly = ($kitItems.Count -eq 0 -and $kitProcessings.Count -gt 0)
 $processingOnlyText = 'комплект только из внешних обработок: конфигурация и расширения не менялись, обработку проверила запись в справочник'
+$processingUnitTests = [string[]]@()
+if ($processingOnly -and $runUnitTests) { $processingUnitTests = Get-UtProcessingTargets -Processings $kitProcessings }
+$runUnitTestsThisRun = ($runUnitTests -and (-not $processingOnly -or $processingUnitTests.Count -gt 0))
 
 # ** Хлебников С.Ю. 20261202 Проверка конфигурации (все расширения или очередь CheckOnly) идёт параллельно с остальными
 # шагами после загрузки: самопроверка и модульные тесты от неё не зависят. Итог берётся перед вердиктом.
@@ -9273,7 +9323,7 @@ foreach ($proc in $kitProcessings) {
     if ($proc.Kind -eq 'epfdir') { $planSteps.Add(("Собрать {0} из файлов" -f $proc.Name)) }
     $planSteps.Add(("Записать в справочник {0}" -f $proc.Name))
 }
-if ($runUnitTests -and -not $processingOnly) {
+if ($runUnitTestsThisRun) {
     foreach ($unitName in $unitTestExtensions) { if (Test-UtSourceChanged $unitName) { $planSteps.Add(('Тесты: загрузить {0}' -f $unitName)) } }
 }
 if ($processingOnly) { $planSteps.Add('Проверки конфигуратором, канарейка, самопроверка') }
@@ -9301,7 +9351,7 @@ if (-not $processingOnly -and ($runSelfCheck -or $SkipSelfCheck)) {
     # С модульными тестами карта покрытия - после них (#16).
     if ($runCoverage -and -not $SkipSelfCheck -and -not ($runUnitTests -and -not $processingOnly)) { $planSteps.Add('Карта покрытия') }
 }
-if ($runUnitTests -and -not $processingOnly) { $planSteps.Add('Модульные тесты') }
+if ($runUnitTestsThisRun) { $planSteps.Add('Модульные тесты') }
 if ($runUnitTests -and -not $processingOnly -and $runCoverage -and -not $SkipSelfCheck -and ($runSelfCheck -or $SkipSelfCheck)) { $planSteps.Add('Карта покрытия') }
 # Параллельная проверка конфигурации кончается последней - перед вердиктом. Её итог может появиться и раньше
 # (шагу понадобился конфигуратор - гейт её дождался): экрану она названа параллельной, чтобы ранний итог
@@ -9859,14 +9909,14 @@ for ($procIndex = 0; $procIndex -lt $kitProcessings.Count; $procIndex++) {
                     $nextBuild = Get-ProcessingBuildArgs $nextProcessing
                     $nextCache = [string](Get-Setting $nextBuild 'CachePath' '')
                     $nextCanIbcmd = $false
-                    if ($useIbcmdMetaIb -and $v8 -and (Get-Command Get-GateIbcmdPath -ErrorAction SilentlyContinue) -and (Get-GateIbcmdPath -V8Exe $v8 -ExplicitPath $ibcmdExe -RootDir $Root)) {
+                    if ($useIbcmdMetaIb -and $v8 -and (Get-Command Get-GateIbcmdPath -ErrorAction SilentlyContinue) -and (Get-GateIbcmdPath -V8Exe $v8 -ExplicitPath $ibcmdExe -RootDir $script:Root)) {
                         if ($nextBuild.UseEmptyIb) {
                             $nextCanIbcmd = $true
                         }
                         else {
-                            $mPaths = Get-GateMetaIbPaths $Root
-                            $mState = Read-GateMetaIbState $Root
-                            if ((Test-Path -LiteralPath $mPaths.DbFile -PathType Leaf) -and -not (Test-GateMetaIbLocked $Root) -and -not ($null -ne $mState -and $mState.needsRefresh)) {
+                            $mPaths = Get-GateMetaIbPaths $script:Root
+                            $mState = Read-GateMetaIbState $script:Root
+                            if ((Test-Path -LiteralPath $mPaths.DbFile -PathType Leaf) -and -not (Test-GateMetaIbLocked $script:Root) -and -not ($null -ne $mState -and $mState.needsRefresh)) {
                                 $nextCanIbcmd = $true
                             }
                         }
@@ -9984,7 +10034,11 @@ if (-not $loadReused) {
 # пока конфигуратор свободен. Комплект не прошёл или он только из внешних обработок - тесты не нужны.
 # Выполняется в каждом прогоне, и в продолжении тоже: готовой не берётся.
 $script:StepPhase = 'testsload'
-if ($runUnitTests -and $proceed -and -not $processingOnly -and -not $script:StopRun) {
+if ($processingOnly -and $runUnitTests -and $proceed -and -not $script:StopRun) {
+    $processingUnitTests = Get-UtProcessingTargets -Processings $kitProcessings
+    $runUnitTestsThisRun = ($processingUnitTests.Count -gt 0)
+}
+if ($runUnitTestsThisRun -and $proceed -and -not $script:StopRun) {
     Invoke-UtPrepare
 }
 # Замечания тестовых расширений и движка тестов - не в счёт, и когда тесты не гоняются: в базе они всё равно стоят.
@@ -10394,7 +10448,7 @@ $script:StepPhase = 'unittests'
 if (Restore-Phase 'unittests') {
     # Взяты готовыми из прежнего прогона.
 }
-elseif ($runUnitTests -and -not $processingOnly) {
+elseif ($runUnitTestsThisRun) {
     $canaryBroken = (@($script:Steps | Where-Object { $_.name -like 'Канареечный вход*' -and $_.status -eq 'FAIL' }).Count -gt 0)
     $unitState = 'skipped'
     if (-not $proceed) { Add-StepResult -Name 'Модульные тесты' -Status 'SKIP' -Detail 'пропущено: загрузка не прошла' }
@@ -10403,7 +10457,11 @@ elseif ($runUnitTests -and -not $processingOnly) {
     else {
         # Запускаем снимок temp параллельно с YAxUnit (не более 2-3 сеансов одновременно).
         Start-CheckedStateSnapshot
-        Invoke-UtStep
+        if ($processingOnly) {
+            Write-RunLog ("Модульные тесты для внешних обработок (@Проверяет): {0}" -f ($processingUnitTests -join ', '))
+            Invoke-UtStep -FilterTests $processingUnitTests
+        }
+        else { Invoke-UtStep }
         $unitState = 'done'
     }
     Set-PhaseState 'unittests' $unitState
@@ -10830,7 +10888,7 @@ if ($useIbcmdMetaIb -and (Get-Command Start-GateMetaIbBackgroundSync -ErrorActio
                 if ($script:DetectedConfigVersion) { break }
             }
         }
-        $null = Start-GateMetaIbBackgroundSync -RootDir $Root -ConfigPath $Config -ConfigVersion $script:DetectedConfigVersion
+        $null = Start-GateMetaIbBackgroundSync -RootDir $script:Root -ConfigPath $Config -ConfigVersion $script:DetectedConfigVersion
     }
     catch {
         Write-RunLog ("Фоновое обновление meta-ib не запущено: {0}" -f $_.Exception.Message)

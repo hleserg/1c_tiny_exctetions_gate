@@ -3137,7 +3137,8 @@ function Get-ProcessingDump {
     New-Item -ItemType Directory -Path $Dir -Force | Out-Null
     if ($script:UseIbcmdMetaIb -and $script:V8 -and (Get-Command Invoke-IbcmdExportEpf -ErrorAction SilentlyContinue)) {
         $ibLog = Join-Path $script:RunDir ("ibcmd_epfdump_{0}.log" -f (Split-Path -Leaf $Dir))
-        $ibExport = Invoke-IbcmdExportEpf -RootDir $Root -V8Exe $script:V8 -IbcmdExe $script:IbcmdExe -File $File -OutDir $Dir -LogPath $ibLog -TimeoutSec $timeoutLoadSec
+        # ** Хлебников С.Ю. 20261207 Берём корень гейта $script:Root: внутри Add-GitProcessingSnapshot параметр $Root перекрывает его папкой processings.
+        $ibExport = Invoke-IbcmdExportEpf -RootDir $script:Root -V8Exe $script:V8 -IbcmdExe $script:IbcmdExe -File $File -OutDir $Dir -LogPath $ibLog -TimeoutSec $timeoutLoadSec
         if ($ibExport.Ok) {
             Write-RunLog ("{0}: выгружено через ibcmd (meta-ib, {1} с)" -f $Title, $ibExport.Seconds)
             return $Dir
@@ -3969,10 +3970,10 @@ function Update-SelfCheckEpf {
         $ibLog = Join-Path $script:RunDir 'ibcmd_build_tool_ВыполнитьПослеОбновления.log'
         $useEmptySelfCheck = -not (Test-EpfXmlNeedsConfigMetadata -Xml $xml)
         $ib = if ($useEmptySelfCheck) {
-            Invoke-IbcmdImportEpf -RootDir $Root -V8Exe $script:V8 -IbcmdExe $script:IbcmdExe -XmlPath $xml -OutFile $newFile -LogPath $ibLog -TimeoutSec $timeoutLoadSec -UseEmptyIb
+            Invoke-IbcmdImportEpf -RootDir $script:Root -V8Exe $script:V8 -IbcmdExe $script:IbcmdExe -XmlPath $xml -OutFile $newFile -LogPath $ibLog -TimeoutSec $timeoutLoadSec -UseEmptyIb
         }
         else {
-            Invoke-IbcmdImportEpf -RootDir $Root -V8Exe $script:V8 -IbcmdExe $script:IbcmdExe -XmlPath $xml -OutFile $newFile -LogPath $ibLog -TimeoutSec $timeoutLoadSec
+            Invoke-IbcmdImportEpf -RootDir $script:Root -V8Exe $script:V8 -IbcmdExe $script:IbcmdExe -XmlPath $xml -OutFile $newFile -LogPath $ibLog -TimeoutSec $timeoutLoadSec
         }
         if ($ib.Ok -and (Test-Path -LiteralPath $newFile -PathType Leaf)) {
             Write-RunLog ("Собрать обработку самопроверки из поставки: собрано через ibcmd ({0} с)" -f $ib.Seconds)
@@ -4184,7 +4185,7 @@ if ($SnapshotTemp) {
     [System.IO.File]::WriteAllText($SnapshotTemp, (ConvertTo-Json -InputObject $snapshot -Depth 5), $Utf8Bom)
     if ($script:UseIbcmdMetaIb -and $snapshot.ok -and (Get-Command Start-GateMetaIbBackgroundSync -ErrorAction SilentlyContinue)) {
         try {
-            $null = Start-GateMetaIbBackgroundSync -RootDir $Root -ConfigPath $Config -ConfigVersion $script:MetaIbConfigVersion
+            $null = Start-GateMetaIbBackgroundSync -RootDir $script:Root -ConfigPath $Config -ConfigVersion $script:MetaIbConfigVersion
         }
         catch {
             Write-RunLog ("Фоновое обновление meta-ib не запущено: {0}" -f $_.Exception.Message)
@@ -4943,6 +4944,8 @@ function Add-GitProcessingSnapshot {
         }
         catch { Write-RunLog ("git: {0} не прочитан, обработки выгружаю заново: {1}" -f $cachePath, $_.Exception.Message) }
     }
+    $savedCache = [ordered]@{}
+    foreach ($cacheKey in $cache.Keys) { $savedCache[$cacheKey] = $cache[$cacheKey] }
     $kept = [ordered]@{}
     $skipped = @()
     $dumpedCount = 0
@@ -4969,6 +4972,12 @@ function Add-GitProcessingSnapshot {
                 }
                 throw ("обработка {0} ({1}) из {2} не выгрузилась в файлы, см. run.log" -f $folder, $item.Title, $BaseName)
             }
+            # ** Хлебников С.Ю. 20261207 Фиксируем кеш после каждой выгруженной обработки атомарно, чтобы прерывание не теряло прогресс.
+            $savedCache[$folder] = $key
+            $tmpCache = $cachePath + '.tmp'
+            [System.IO.File]::WriteAllText($tmpCache, (ConvertTo-Json -InputObject $savedCache), $Utf8Bom)
+            Move-Item -LiteralPath $tmpCache -Destination $cachePath -Force
+            # ** Хлебников С.Ю. 20261207 конец
         }
         $kept[$folder] = $key
         Add-GitSnapshotFiles -Files $Files -Dir $dir -Prefix ('processings/' + $folder + '/')
@@ -5723,6 +5732,7 @@ function Get-GitDumpComparisonText {
     if ($Kind -eq 'schema') {
         $ns.AddNamespace('dcs', 'http://v8.1c.ru/8.1/data-composition-system/schema')
         $ns.AddNamespace('dcsset', 'http://v8.1c.ru/8.1/data-composition-system/settings')
+        $ns.AddNamespace('xsi', 'http://www.w3.org/2001/XMLSchema-instance')
         if (-not $xml.SelectSingleNode('/dcs:DataCompositionSchema', $ns)) { return $null }
         # Конфигуратор дописывает пространства имён оформления даже в вариантах, которые их не используют.
         $styleNamespaces = @{
@@ -5737,6 +5747,79 @@ function Get-GitDumpComparisonText {
                 if (-not $settings.OuterXml.Contains($attr.LocalName + ':')) { $null = $settings.RemoveAttributeNode($attr) }
             }
         }
+        # ** Хлебников С.Ю. 20261207 Конфигуратор 8.3.27 при выгрузке СКД опускает viewMode=QuickAccess (при userSettingID)
+        # и разворачивает простой непустой v8:ValueListType в повторяющиеся dcsset:right. Значения, порядок и Normal/пустой список сохраняются.
+        $xsiNs = 'http://www.w3.org/2001/XMLSchema-instance'
+        $dcssetNs = 'http://v8.1c.ru/8.1/data-composition-system/settings'
+        $vNs = 'http://v8.1c.ru/8.1/data/core'
+        $resolveXsiType = {
+            param([System.Xml.XmlElement]$Elem)
+            $rawType = $Elem.GetAttribute('type', $xsiNs)
+            if (-not $rawType) { return $null }
+            if ($rawType -cmatch '^([A-Za-z_][A-Za-z0-9_.-]*):(.+)$') {
+                $tUri = $Elem.GetNamespaceOfPrefix($Matches[1])
+                if (-not $tUri) { return $null }
+                return [pscustomobject]@{ Uri = $tUri; Local = $Matches[2] }
+            }
+            return [pscustomobject]@{ Uri = $Elem.GetNamespaceOfPrefix(''); Local = $rawType }
+        }
+        foreach ($filterItem in @($xml.SelectNodes('//dcsset:item', $ns))) {
+            $itemType = & $resolveXsiType $filterItem
+            if ($null -eq $itemType -or $itemType.Uri -cne $dcssetNs -or $itemType.Local -cne 'FilterItemComparison') { continue }
+            $userSettingIdNode = $filterItem.SelectSingleNode('dcsset:userSettingID[normalize-space()]', $ns)
+            if ($null -ne $userSettingIdNode) {
+                foreach ($vm in @($filterItem.SelectNodes("dcsset:viewMode[not(@* | *) and text()='QuickAccess']", $ns))) {
+                    Remove-GitXmlDumpNode $vm
+                }
+            }
+            foreach ($rightNode in @($filterItem.SelectNodes('dcsset:right', $ns))) {
+                $rType = & $resolveXsiType $rightNode
+                if ($null -eq $rType -or $rType.Uri -cne $vNs -or $rType.Local -cne 'ValueListType') { continue }
+                $canFlatten = $true
+                $itemValues = New-Object System.Collections.Generic.List[System.Xml.XmlElement]
+                foreach ($rc in @($rightNode.ChildNodes)) {
+                    if ($rc.NodeType -eq 'Whitespace') { continue }
+                    if ($rc.NodeType -ne 'Element' -or $rc.NamespaceURI -cne $vNs) { $canFlatten = $false; break }
+                    if ($rc.LocalName -ceq 'valueType') {
+                        if ($rc.HasAttributes -or $rc.SelectNodes('* | comment() | processing-instruction() | text()[normalize-space()]').Count -gt 0) {
+                            $canFlatten = $false; break
+                        }
+                    }
+                    elseif ($rc.LocalName -ceq 'lastId') {
+                        if ($rc.SelectNodes('* | comment() | processing-instruction()').Count -gt 0) {
+                            $canFlatten = $false; break
+                        }
+                    }
+                    elseif ($rc.LocalName -ceq 'item') {
+                        if ($rc.HasAttributes) { $canFlatten = $false; break }
+                        $itemElems = New-Object System.Collections.Generic.List[System.Xml.XmlElement]
+                        foreach ($ic in @($rc.ChildNodes)) {
+                            if ($ic.NodeType -eq 'Whitespace') { continue }
+                            if ($ic.NodeType -eq 'Element') { $itemElems.Add($ic) }
+                            else { $canFlatten = $false; break }
+                        }
+                        if (-not $canFlatten -or $itemElems.Count -ne 1 -or $itemElems[0].NamespaceURI -cne $vNs -or $itemElems[0].LocalName -cne 'value') {
+                            $canFlatten = $false; break
+                        }
+                        $itemValues.Add($itemElems[0])
+                    }
+                    else { $canFlatten = $false; break }
+                }
+                if (-not $canFlatten -or $itemValues.Count -lt 1) { continue }
+                foreach ($valEl in $itemValues) {
+                    $newRight = $xml.CreateElement($rightNode.Prefix, 'right', $rightNode.NamespaceURI)
+                    foreach ($vAttr in @($valEl.Attributes)) {
+                        $null = $newRight.Attributes.Append([System.Xml.XmlAttribute]$vAttr.CloneNode($true))
+                    }
+                    foreach ($vChild in @($valEl.ChildNodes)) {
+                        $null = $newRight.AppendChild($vChild.CloneNode($true))
+                    }
+                    $null = $filterItem.InsertBefore($newRight, $rightNode)
+                }
+                Remove-GitXmlDumpNode $rightNode
+            }
+        }
+        # ** Хлебников С.Ю. 20261207 конец
     }
     elseif ($Kind -eq 'xml') {
         if ($xml.LastChild.NodeType -eq 'Whitespace') { $null = $xml.RemoveChild($xml.LastChild) }
@@ -11790,7 +11873,7 @@ finally {
     if ($null -ne $deployGuard) { $deployGuard.Dispose() }
     if ($script:UseIbcmdMetaIb -and $script:MetaIbNeedsSync -and -not $UiStopState.Stopping -and (Get-Command Start-GateMetaIbBackgroundSync -ErrorAction SilentlyContinue)) {
         try {
-            $null = Start-GateMetaIbBackgroundSync -RootDir $Root -ConfigPath $Config -ConfigVersion $script:MetaIbConfigVersion
+            $null = Start-GateMetaIbBackgroundSync -RootDir $script:Root -ConfigPath $Config -ConfigVersion $script:MetaIbConfigVersion
         }
         catch {
             Write-RunLog ("Фоновое обновление meta-ib не запущено: {0}" -f $_.Exception.Message)
