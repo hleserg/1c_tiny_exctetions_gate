@@ -205,6 +205,7 @@
     # (раздел 5.22). Только вместе с RunReportRepo; тот же токен с Contents: write.
     # RunFilesRepo = 'владелец/репозиторий'
     RunFilesBranch = 'gate-runs'
+    SyncGitState = $true  # синхронизация git\<репозиторий>\state.json через RunFilesBranch между машинами (при RunFilesRepo == ExtensionsRepo)
     # PublishOperations = $true  # ** Хлебников С.Ю. 20261124 Журнал операций в отдельной ветке закрытого RunFilesRepo.
     # RunProgressToGit = $false  # ход операций в operations/<id>/status.json и ход прогона в live/<номер>.txt
     # Расширения и обработки через git (раздел 5.23): «Загрузить из git», «Выгрузить temp в git». Токен - тот же,

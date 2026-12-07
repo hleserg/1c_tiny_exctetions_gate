@@ -7697,6 +7697,372 @@ $card.use = 'Отключена'
         }
     },
     @{
+        Name = 'git-drift-card-same-source-and-form-defaults'
+        Text = 'Совпадающие с Git исходники не создают PR по fileHash, version из СведенияОВнешнейОбработке (включая локальную переменную Версия) и новой основной карточке существующей в main обработки; Form.xml игнорирует WeakSeparation и пустой RowFilter xsi:nil="true", но ручные правки и новая отсутствующая в main обработка попадают в PR с полями карточек'
+        Run = {
+            param($Name)
+            $sb = New-GitSandbox $Name
+            $gh = Get-FakeGh $sb
+            $mod1 = "Функция СведенияОВнешнейОбработке() Экспорт`n`tПараметрыРегистрации = Новый Структура;`n`tПараметрыРегистрации.Версия = `"07.12.2026`";`n`tВозврат ПараметрыРегистрации;`nКонецФункции`n"
+            $mod2 = "Функция СведенияОВнешнейОбработке() Экспорт`n`tВерсия = `"1.10`";`n`tР = Новый Структура;`n`tР.Вставить(`"Версия`", Версия);`n`tВозврат Р;`nКонецФункции`n"
+            $mod3 = "Функция СведенияОВнешнейОбработке() Экспорт`n`tПараметрыРегистрации = Новый Структура;`n`tПараметрыРегистрации.Версия = `"20261205.2`";`n`tВозврат ПараметрыРегистрации;`nКонецФункции`n"
+            $p1 = New-PrintProcessing '07.12.2026' $mod1
+            $p2 = @{ objName = 'Остатки'; title = 'Выгрузка остатков'; version = '1.10'; kind = 'Дополнительная обработка'; content = $mod2 }
+            $com = New-ComState -TempProcessings @($p1, $p2)
+            $dumps = New-GitDumps
+            $boot = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{ dumps = $dumps } -Com $com -Answers $gitBootstrapAnswers
+            Check-DeployCommon $boot -LocksExpected $false
+            $base = (Read-GitStateFile $sb).pendingCommit
+            $baseFiles = Get-GhFiles $gh $base
+            $manifestPath = 'processings/manifest.json'
+            $rows = @($utf8.GetString((Get-GhBlob $gh $baseFiles[$manifestPath])) | ConvertFrom-Json | ForEach-Object { $_ })
+            foreach ($r in $rows) {
+                if ($r.folder -eq 'Печать') {
+                    $r.version = '02.12.2026'
+                    $r.fileHash = 'sha256:' + ('1' * 64)
+                }
+                elseif ($r.folder -eq 'Остатки') {
+                    $r.version = '1.9'
+                    $r.fileHash = 'sha256:' + ('2' * 64)
+                }
+            }
+            $formDescPath = 'processings/Печать/Печать/Forms/Форма.xml'
+            $formXmlPath = 'processings/Печать/Печать/Forms/Форма/Ext/Form.xml'
+            $formDesc = "<?xml version=`"1.0`" encoding=`"UTF-8`"?>`r`n<MetaDataObject xmlns=`"http://v8.1c.ru/8.3/MDClasses`"><Form><Properties><Name>Форма</Name></Properties></Form></MetaDataObject>`r`n"
+            $formGit = '<?xml version="1.0" encoding="UTF-8"?><Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><ChildItems><UsualGroup name="ГруппаПараметры" id="5"><Group>Vertical</Group><Representation>WeakSeparation</Representation></UsualGroup><Table name="ТаблицаРезультатов" id="35"><DataPath>Таблица</DataPath></Table></ChildItems></Form>'
+            $formDump = '<?xml version="1.0" encoding="UTF-8"?><Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><ChildItems><UsualGroup name="ГруппаПараметры" id="5"><Group>Vertical</Group></UsualGroup><Table name="ТаблицаРезультатов" id="35"><DataPath>Таблица</DataPath><RowFilter xsi:nil="true"/></Table></ChildItems></Form>'
+            $p3Xml = '<?xml version="1.0" encoding="UTF-8"?><MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><ExternalDataProcessor><Properties><Name>НоваяВГит</Name></Properties></ExternalDataProcessor></MetaDataObject>'
+            $head = New-GhCommit -Gh $gh -Parent $base -Changes @(
+                [pscustomobject]@{ Path = $manifestPath; Bytes = $utf8.GetBytes((ConvertTo-Json -InputObject @($rows) -Depth 6)) },
+                [pscustomobject]@{ Path = $formDescPath; Bytes = $utf8.GetBytes($formDesc) },
+                [pscustomobject]@{ Path = $formXmlPath; Bytes = $utf8.GetBytes($formGit) },
+                [pscustomobject]@{ Path = 'processings/НоваяВГит/НоваяВГит.xml'; Bytes = $utf8.GetBytes($p3Xml) },
+                [pscustomobject]@{ Path = 'processings/НоваяВГит/НоваяВГит/Ext/ObjectModule.bsl'; Bytes = $utf8.GetBytes($mod3) }
+            ) -Message 'Устаревший манифест, форма с умолчаниями и новая обработка без строки в манифесте'
+            Set-GhBranch -Gh $gh -Branch 'main' -Sha $head
+
+            $p3 = @{ objName = 'НоваяВГит'; title = 'Новая в Git'; version = '20261205.2'; kind = 'Дополнительная обработка'; content = $mod3; use = 'Используется'; deleted = $false }
+            $com.bases.erp_temp_test.processings = @($p1, $p2, $p3)
+            $work = Join-Path $sb 'git\ext\work'
+            $cacheFile = Join-Path $work 'processings.cache.json'
+            $cacheObj = [IO.File]::ReadAllText($cacheFile, $utf8).TrimStart([char]0xFEFF) | ConvertFrom-Json
+            $sha256 = [Security.Cryptography.SHA256]::Create()
+            try {
+                $h3 = [BitConverter]::ToString($sha256.ComputeHash($utf8.GetBytes($mod3)))
+            } finally { $sha256.Dispose() }
+            $v8Ver = ($cacheObj.PSObject.Properties | Select-Object -First 1).Value.Split('|')[1]
+            $cacheObj | Add-Member -NotePropertyName 'НоваяВГит' -NotePropertyValue ($h3 + '|' + $v8Ver) -Force
+            [IO.File]::WriteAllText($cacheFile, (ConvertTo-Json $cacheObj), $utf8Bom)
+            $workFormDesc = Join-Path $work $formDescPath
+            $workFormXml = Join-Path $work $formXmlPath
+            $workP3Xml = Join-Path $work 'processings\НоваяВГит\НоваяВГит.xml'
+            $workP3Mod = Join-Path $work 'processings\НоваяВГит\НоваяВГит\Ext\ObjectModule.bsl'
+            foreach ($p in @($workFormDesc, $workFormXml, $workP3Xml, $workP3Mod)) {
+                [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($p))
+            }
+            [IO.File]::WriteAllText($workFormDesc, $formDesc, $utf8Bom)
+            [IO.File]::WriteAllText($workFormXml, $formDump, $utf8Bom)
+            [IO.File]::WriteAllText($workP3Xml, $p3Xml, $utf8Bom)
+            [IO.File]::WriteAllText($workP3Mod, $mod3.Replace("`n", "`r`n"), $utf8)
+
+            $stateFile = Join-Path $sb 'git\ext\state.json'
+            $state = Read-GitStateFile $sb
+            $state.commit = $head; $state.pendingBranch = ''; $state.pendingCommit = ''; $state.pendingUrl = ''; $state.pendingNumber = 0
+            $state.loadedProcessings = @{}
+            [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $state -Depth 6), $utf8Bom)
+            [IO.File]::WriteAllText((Join-Path $sb 'run.ps1'), $gitRunStub, $utf8Bom)
+
+            $pullsFile = Join-Path $sb 'fake-github\pulls.txt'
+            $pullsBefore = [IO.File]::ReadAllText($pullsFile, $utf8)
+            Reset-FakeState $sb
+            $impSame = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{ dumps = $dumps } -Com $com
+            Check-DeployCommon $impSame -LocksExpected $false
+            Check ($impSame.ExitCode -eq 0 -and ($impSame.Output -match 'загружать нечего')) 'совпадающие исходники, умолчания Form.xml или новая карточка вызвали ложный дрифт в GitImport'
+            Check ([IO.File]::ReadAllText($pullsFile, $utf8) -ceq $pullsBefore) 'GitImport создал мусорный PR при совпадающих исходниках'
+
+            Reset-FakeState $sb
+            $expSame = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{ dumps = $dumps } -Com $com
+            Check-DeployCommon $expSame -LocksExpected $false
+            Check ($expSame.ExitCode -eq 0 -and ($expSame.Output -match 'выгружать нечего')) 'совпадающие исходники, умолчания Form.xml или новая карточка вызвали ложный дрифт в GitExport'
+            Check ([IO.File]::ReadAllText($pullsFile, $utf8) -ceq $pullsBefore) 'GitExport создал мусорный PR при совпадающих исходниках'
+
+            # Контроль 1: ручная правка version и title карточки обязана попасть в PR с выводом полей карточки.
+            $p1.version = '9.99'
+            $p1.title = 'Ручное название'
+            Reset-FakeState $sb
+            $manualCard = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{ dumps = $dumps } -Com $com
+            Check ($manualCard.ExitCode -eq 0 -and (Read-GitStateFile $sb).pendingCommit) 'ручная правка version/title не создала PR'
+            Check ((($manualCard.Output -join "`n") -match 'карточки:.*Печать:')) 'в выводе GitImport не показаны изменённые поля карточки'
+            $p1.version = '07.12.2026'
+            $p1.title = 'Печать актов'
+            $state = Read-GitStateFile $sb; $state.commit = $head; $state.pendingBranch = ''; $state.pendingCommit = ''; $state.pendingUrl = ''; $state.pendingNumber = 0
+            [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $state -Depth 6), $utf8Bom)
+
+            # Контроль 2: значимое изменение Representation в Form.xml не должно игнорироваться.
+            [IO.File]::WriteAllText($workFormXml, $formGit.Replace('WeakSeparation', 'StrongSeparation'), $utf8Bom)
+            Reset-FakeState $sb
+            $realRep = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{ dumps = $dumps } -Com $com
+            Check ($realRep.ExitCode -eq 0 -and (Read-GitStateFile $sb).pendingCommit -and ($realRep.Output -match 'Form\.xml')) 'замена WeakSeparation на StrongSeparation в Form.xml была пропущена'
+            $state = Read-GitStateFile $sb; $state.commit = $head; $state.pendingBranch = ''; $state.pendingCommit = ''; $state.pendingUrl = ''; $state.pendingNumber = 0
+            [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $state -Depth 6), $utf8Bom)
+
+            # Контроль 3: непустой RowFilter в Form.xml не должен игнорироваться.
+            [IO.File]::WriteAllText($workFormXml, $formDump.Replace('<RowFilter xsi:nil="true"/>', '<RowFilter><v8:item/></RowFilter>'), $utf8Bom)
+            Reset-FakeState $sb
+            $realRf = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{ dumps = $dumps } -Com $com
+            Check ($realRf.ExitCode -eq 0 -and (Read-GitStateFile $sb).pendingCommit -and ($realRf.Output -match 'Form\.xml')) 'непустой RowFilter в Form.xml был пропущен'
+            [IO.File]::WriteAllText($workFormXml, $formDump, $utf8Bom)
+            $state = Read-GitStateFile $sb; $state.commit = $head; $state.pendingBranch = ''; $state.pendingCommit = ''; $state.pendingUrl = ''; $state.pendingNumber = 0
+            [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $state -Depth 6), $utf8Bom)
+
+            # Контроль 4: действительно новая обработка в базе, отсутствующая в main, обязана попасть в PR.
+            $p4 = @{ objName = 'СовсемНовая'; title = 'Совсем новая'; version = '1.0'; kind = 'Дополнительная обработка'; content = '// new'; use = 'Используется'; deleted = $false }
+            $com.bases.erp_temp_test.processings = @($p1, $p2, $p3, $p4)
+            Reset-FakeState $sb
+            $newProc = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{ dumps = $dumps } -Com $com
+            $newProcSha = (Read-GitStateFile $sb).pendingCommit
+            Check ($newProc.ExitCode -eq 0 -and $newProcSha) 'реально новая обработка не попала в PR'
+            if ($newProcSha) {
+                $prFiles = Get-GhFiles $gh $newProcSha
+                Check ($prFiles.ContainsKey('processings/СовсемНовая/СовсемНовая.xml')) 'в PR отсутствует файл реально новой обработки'
+            }
+        }
+    },
+    @{
+        Name = 'git-drift-retired-action-from-live-register'
+        Text = 'При пустом локальном state.json (actionsDone и retiredCards пусты) архивная карточка из GitProcessingCardProofs подтверждается по живому регистру ActionsRegister (включая действия в actions/archive/) и не создаёт PR; подмена файла архивного действия по-прежнему ловится'
+        Run = {
+            param($Name)
+            $sb = New-GitSandbox $Name -Extra @{ ActionsRegister = 'ВыполненныеДействия' }
+            $gh = Get-FakeGh $sb
+            $card = New-PrintProcessing '1' $printOld
+            $card.ref = 'aabbaabb-0000-0000-0000-000000000001'
+            $card.use = 'Используется'
+            $card.deleted = $false
+            $other = New-PrintProcessing '2' 'Другой модуль'
+            $other.objName = 'Сверка'
+            $other.ref = 'ddccddcc-0000-0000-0000-000000000002'
+            $com = New-ComState -TempProcessings @($card, $other)
+            $git = @{ Sandbox = $sb; Script = 'deploy.ps1'; Fake = @{ dumps = (New-GitDumps) } }
+            $boot = Invoke-Script @git -Arguments '-GitExport' -Com $com -Answers $gitBootstrapAnswers
+            Check-DeployCommon $boot -LocksExpected $false
+            $base = (Read-GitStateFile $sb).commit
+            Set-GhBranch $gh main $base
+            $files = Get-GhFiles $gh $base
+            $manifest = 'processings/manifest.json'
+            $rows = $utf8.GetString((Get-GhBlob $gh $files[$manifest])) | ConvertFrom-Json
+            $remaining = @($rows | Where-Object { $_.ref -ne $card.ref })
+            $changes = @($files.Keys | Where-Object { $_ -like 'processings/Печать/*' } | ForEach-Object { [pscustomobject]@{ Path = $_; Bytes = $null } })
+            $changes += [pscustomobject]@{ Path = $manifest; Bytes = $utf8.GetBytes((ConvertTo-Json -InputObject $remaining -Depth 5)) }
+            $changes += [pscustomobject]@{ Path = 'actions/01-Архив.bsl'; Bytes = $utf8.GetBytes('// @Действие Архивировать карточку') }
+            $head = New-GhCommit $gh $base $changes 'Снять обработку и архивировать её карточку'
+            Set-GhBranch $gh main $head
+            $archive = @'
+$com = [IO.File]::ReadAllText($env:CI_FAKE_COM) | ConvertFrom-Json
+$card = $com.bases.erp_temp_test.processings[0]
+if ([IO.File]::ReadAllLines($GitCardWatchFile) -contains $card.ref) {
+    [IO.File]::AppendAllText((Join-Path $dir 'actions.txt'), ('archived=01-Архив|' + $card.ref + '|' + $card.use + [Environment]::NewLine), (New-Object Text.UTF8Encoding($false)))
+}
+$card.deleted = $true
+$card.use = 'Отключена'
+[IO.File]::WriteAllText($env:CI_FAKE_COM, (ConvertTo-Json $com -Depth 10), (New-Object Text.UTF8Encoding($false)))
+'@
+            [IO.File]::WriteAllText((Join-Path $sb 'run.ps1'), $gitRunStub.Replace('exit 0', ($archive + [Environment]::NewLine + 'exit 0')), $utf8Bom)
+            $load = Invoke-Script @git -Arguments '-GitImport' -Answers @(@{ Kind = 'confirm'; Header = 'Загрузить в erp_temp_test из main'; Yes = $true })
+            Check-DeployCommon $load -LocksExpected $false
+            $stateFile = Join-Path $sb 'git\ext\state.json'
+            $retiredFp = [string](Read-GitStateFile $sb).retiredCards.($card.ref)
+            Check ([bool]$retiredFp) 'не зафиксирован отпечаток архивной карточки'
+
+            $actionBlob = (Get-GhFiles $gh $head)['actions/01-Архив.bsl']
+            $archivedActionCommit = New-GhCommit $gh $head @(
+                [pscustomobject]@{ Path = 'actions/01-Архив.bsl'; Bytes = $null },
+                [pscustomobject]@{ Path = 'actions/archive/01-Архив.bsl'; Bytes = (Get-GhBlob $gh $actionBlob) }
+            ) 'Перенести действие в архив'
+            Set-GhBranch $gh main $archivedActionCommit
+
+            $proofRule = @{ Repo = 'owner/ext'; Ref = $card.ref; Fingerprint = $retiredFp; Action = '01-Архив'; ActionBlob = $actionBlob }
+            [IO.File]::WriteAllText((Join-Path $sb 'config.site.psd1'), (ConvertTo-Psd1 @{ GitProcessingCardProofs = @($proofRule) }), $utf8Bom)
+
+            # Полностью очищаем локальный state.json от actionsDone и retiredCards; выполненное действие берётся из живого регистра COM.
+            $cleanState = Read-GitStateFile $sb
+            $cleanState.commit = $archivedActionCommit
+            $cleanState.actionsDone = @()
+            $cleanState.retiredCards = @{}
+            $cleanState.pendingBranch = ''; $cleanState.pendingCommit = ''; $cleanState.pendingUrl = ''; $cleanState.pendingNumber = 0
+            [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $cleanState -Depth 6), $utf8Bom)
+
+            $comNow = [IO.File]::ReadAllText((Join-Path $sb 'fake\com.json'), $utf8) | ConvertFrom-Json
+            $comNow.bases.erp_temp_test | Add-Member -NotePropertyName doneActions -NotePropertyValue @('01-Архив') -Force
+            [IO.File]::WriteAllText((Join-Path $sb 'fake\com.json'), (ConvertTo-Json $comNow -Depth 10), (New-Object Text.UTF8Encoding($false)))
+
+            foreach ($mode in @('-GitImport -GitUnattended', '-GitExport')) {
+                Reset-FakeState $sb
+                $res = Invoke-Script @git -Arguments $mode
+                Check ($res.ExitCode -eq 0 -and ($res.Output -match '(загружать|выгружать) нечего') -and -not (Read-GitStateFile $sb).pendingCommit) ("архивная карточка при живом регистре и пустом state.json вызвала ложный PR при " + $mode)
+            }
+
+            # Контроль: при изменении файла действия в actions/archive/ подтверждение снимается.
+            $tampered = New-GhCommit $gh $archivedActionCommit @(
+                [pscustomobject]@{ Path = 'actions/archive/01-Архив.bsl'; Bytes = $utf8.GetBytes('// подменено') }
+            ) 'Подмена архивного действия'
+            Set-GhBranch $gh main $tampered
+            $stNow = Read-GitStateFile $sb
+            $stNow.commit = $tampered; $stNow.actionsDone = @(); $stNow.retiredCards = @{}
+            $stNow.pendingBranch = ''; $stNow.pendingCommit = ''; $stNow.pendingUrl = ''; $stNow.pendingNumber = 0
+            [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $stNow -Depth 6), $utf8Bom)
+            Reset-FakeState $sb
+            $tamperedRes = Invoke-Script @git -Arguments '-GitImport -GitUnattended'
+            Check ($tamperedRes.ExitCode -eq 0 -and [bool](Read-GitStateFile $sb).pendingCommit) 'подмена файла в actions/archive/ должна отменять подтверждение архивной карточки'
+        }
+    },
+    @{
+        Name = 'git-state-sync-multi-machine'
+        Text = 'Общая синхронизация state.json через git-state/<база>.json в RunFilesBranch передаёт квитанции между машинами, не делает лишних коммитов при неизменном состоянии и уважает SyncGitState=$false'
+        Run = {
+            param($Name)
+            $sb = New-GitSandbox $Name -Extra @{ GitDir = 'git-a'; RunFilesRepo = 'owner/ext'; RunFilesBranch = 'gate-runs' }
+            $gh = Get-FakeGh $sb
+            $seedMain = (Get-GhHead -Gh $gh -Branch 'main').Sha
+            Set-GhBranch -Gh $gh -Branch 'gate-runs' -Sha $seedMain -Create
+            $com = New-ComState -TempProcessings @((New-PrintProcessing '1' $printOld))
+            $dumps = New-GitDumps
+            $boot = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{ dumps = $dumps } -Com $com -Answers $gitBootstrapAnswers
+            Check-DeployCommon $boot -LocksExpected $false
+            $stateAFile = Join-Path $sb 'git-a\ext\state.json'
+            $stateA = [IO.File]::ReadAllText($stateAFile, $utf8).TrimStart([char]0xFEFF) | ConvertFrom-Json
+            Set-GhBranch -Gh $gh -Branch 'main' -Sha $stateA.pendingCommit
+
+            $sha256Sync = [Security.Cryptography.SHA256]::Create()
+            $syncHash8 = (-join ($sha256Sync.ComputeHash($utf8.GetBytes('erp_temp_test')) | ForEach-Object { $_.ToString('x2') })).Substring(0, 8)
+            $sha256Sync.Dispose()
+            $syncPath = ('git-state/erp_temp_test-' + $syncHash8 + '.json')
+            $gateRunsHead1 = (Get-GhHead -Gh $gh -Branch 'gate-runs').Sha
+            Check ([bool](Get-GhFileAtRevision $gh $gateRunsHead1 $syncPath)) ("Save-GitState не записал {0} в gate-runs" -f $syncPath)
+
+            # Разные кириллические BaseKey после санитайзинга не слипаются в один файл синхронизации.
+            $syncPaths = & {
+                $syncTokens = $null; $syncErrors = $null
+                $commonAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $sb 'common.ps1'), [ref]$syncTokens, [ref]$syncErrors)
+                $fnSetting = $commonAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-Setting' }, $false)
+                Invoke-Expression $fnSetting.Extent.Text
+                $deployAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $sb 'deploy.ps1'), [ref]$syncTokens, [ref]$syncErrors)
+                foreach ($fnName in @('Get-GitTextSha256', 'Get-GitStateSyncTarget')) {
+                    $fnNode = $deployAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName }, $false)
+                    Invoke-Expression $fnNode.Extent.Text
+                }
+                $cfg = @{ SyncGitState = $true; RunFilesRepo = 'owner/ext'; RunFilesBranch = 'gate-runs' }
+                @(
+                    (Get-GitStateSyncTarget ([pscustomobject]@{ Repo = 'owner/ext'; BaseKey = 'тест_temp' })).Path,
+                    (Get-GitStateSyncTarget ([pscustomobject]@{ Repo = 'owner/ext'; BaseKey = 'база_temp' })).Path
+                )
+            }
+            Check ($syncPaths[0] -cne $syncPaths[1] -and $syncPaths[0] -match '^git-state/.+-[0-9a-f]{8}\.json$' -and $syncPaths[1] -match '^git-state/.+-[0-9a-f]{8}\.json$') 'разные кириллические BaseKey дали одинаковый путь git-state'
+
+            # Машина A загружает обновление из main (расширение + новая версия обработки без строки версии в коде).
+            $mainHead = (Get-GhHead -Gh $gh -Branch 'main').Sha
+            $mainFiles = Get-GhFiles $gh $mainHead
+            $mRows = @($utf8.GetString((Get-GhBlob $gh $mainFiles['processings/manifest.json'])) | ConvertFrom-Json | ForEach-Object { $_ })
+            $mRows[0].version = '2'
+            $workModA = Join-Path $sb 'git-a\ext\work\processings\Печать\Печать\Ext\ObjectModule.bsl'
+            $modBytesV2 = [IO.File]::ReadAllBytes($workModA)
+            $hasBomV2 = ($modBytesV2.Length -ge 3 -and $modBytesV2[0] -eq 0xEF -and $modBytesV2[1] -eq 0xBB -and $modBytesV2[2] -eq 0xBF)
+            $modTextV2 = $printNew.Replace("`n", "`r`n")
+            $modBytesV2Full = if ($hasBomV2) { $utf8Bom.GetPreamble() + $utf8.GetBytes($modTextV2) } else { $utf8.GetBytes($modTextV2) }
+            $v2 = New-GhCommit $gh $mainHead @(
+                [pscustomobject]@{ Path = 'extensions/Доработки/CommonModules/Д/Ext/Module.bsl'; Bytes = ($utf8Bom.GetPreamble() + $utf8.GetBytes('Процедура Д2() КонецПроцедуры')) },
+                [pscustomobject]@{ Path = 'processings/Печать/Печать/Ext/ObjectModule.bsl'; Bytes = $modBytesV2Full },
+                [pscustomobject]@{ Path = 'processings/manifest.json'; Bytes = $utf8.GetBytes((ConvertTo-Json -InputObject @($mRows) -Depth 6)) }
+            ) 'Обновление с машины A'
+            Set-GhBranch -Gh $gh -Branch 'main' -Sha $v2
+            $syncRunStub = $gitRunStub.Replace('exit 0', @'
+$comNow = [IO.File]::ReadAllText($env:CI_FAKE_COM) | ConvertFrom-Json
+$p = $comNow.bases.erp_temp_test.processings[0]
+$p.version = '2'
+$p.content = "__PRINT_NEW__"
+[IO.File]::WriteAllText($env:CI_FAKE_COM, (ConvertTo-Json $comNow -Depth 10), (New-Object Text.UTF8Encoding($false)))
+$shaAlg = [Security.Cryptography.SHA256]::Create()
+$shaHex = -join ($shaAlg.ComputeHash([Text.Encoding]::UTF8.GetBytes([string]$p.content)) | ForEach-Object { $_.ToString('x2') })
+$verdict.kitProcessings = @(@{ name = 'Печать'; folder = 'Печать'; ref = [string]$p.ref; loaded = $true; loadedSha256 = $shaHex; newVersion = '2' })
+[System.IO.File]::WriteAllText((Join-Path $dir 'verdict.json'), (ConvertTo-Json -InputObject $verdict -Depth 5), (New-Object System.Text.UTF8Encoding($true)))
+exit 0
+'@).Replace('"__PRINT_NEW__"', ("'{0}'" -f $printNew.Replace("'", "''")))
+            [IO.File]::WriteAllText((Join-Path $sb 'run.ps1'), $syncRunStub, $utf8Bom)
+            Reset-FakeState $sb
+            $impA = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{ dumps = $dumps } -Com $com
+            Check-DeployCommon $impA -LocksExpected $false
+            Check ($impA.ExitCode -eq 0) ("Импорт на машине A завершился с кодом {0}" -f $impA.ExitCode)
+            $stateA = [IO.File]::ReadAllText($stateAFile, $utf8).TrimStart([char]0xFEFF) | ConvertFrom-Json
+            Check ($stateA.commit -eq $v2) 'машина A не обновила state.json на v2'
+            Check ([bool]$stateA.loadedProcessings.PSObject.Properties['Печать']) 'машина A не записала loadedProcessings[Печать] в state.json'
+
+            # Машина B с совершенно пустым локальным каталогом git-b проверяет базу — должна подтянуть состояние из gate-runs и не создать PR.
+            $cfgB = Import-PowerShellDataFile -LiteralPath (Join-Path $sb 'config.psd1')
+            $cfgB['GitDir'] = 'git-b'
+            $cfgBPath = Join-Path $sb 'config-b.psd1'
+            [IO.File]::WriteAllText($cfgBPath, (ConvertTo-Psd1 $cfgB), $utf8Bom)
+            $pullsFile = Join-Path $sb 'fake-github\pulls.txt'
+            $pullsBefore = [IO.File]::ReadAllText($pullsFile, $utf8)
+            $gateRunsBeforeB = (Get-GhHead -Gh $gh -Branch 'gate-runs').Sha
+            $dumps2 = New-GitDumps -Extra 'Процедура Д2() КонецПроцедуры'
+
+            Reset-FakeState $sb
+            $impB = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments ('-Config "{0}" -GitImport -GitUnattended' -f $cfgBPath) -Fake @{ dumps = $dumps2 }
+            Check-DeployCommon $impB -LocksExpected $false
+            Check ($impB.ExitCode -eq 0 -and ($impB.Output -match 'загружать нечего')) 'машина B не подтянула состояние из gate-runs'
+            Check ([IO.File]::ReadAllText($pullsFile, $utf8) -ceq $pullsBefore) 'машина B создала лишний PR'
+            $stateBFile = Join-Path $sb 'git-b\ext\state.json'
+            Check (Test-Path -LiteralPath $stateBFile) 'у машины B не сохранился локальный state.json'
+            $stateB = [IO.File]::ReadAllText($stateBFile, $utf8).TrimStart([char]0xFEFF) | ConvertFrom-Json
+            Check ($stateB.commit -eq $v2 -and $stateB.pendingNumber -eq 0 -and [bool]$stateB.loadedProcessings.PSObject.Properties['Печать']) 'state.json машины B не синхронизирован с машиной A'
+            $gateRunsAfterB = (Get-GhHead -Gh $gh -Branch 'gate-runs').Sha
+            Check ($gateRunsAfterB -eq $gateRunsBeforeB) 'повторное сохранение неизменного логического состояния создало лишний коммит в gate-runs'
+
+            Reset-FakeState $sb
+            $expB = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments ('-Config "{0}" -GitExport' -f $cfgBPath) -Fake @{ dumps = $dumps2 }
+            Check-DeployCommon $expB -LocksExpected $false
+            Check ($expB.ExitCode -eq 0 -and ($expB.Output -match 'выгружать нечего')) 'GitExport на машине B создал лишний PR'
+
+            # Контроль: при SyncGitState = $false машина C не ходит в gate-runs (квитанция loadedProcessings не подтягивается).
+            $cfgC = $cfgB.Clone()
+            $cfgC['GitDir'] = 'git-c'
+            $cfgC['SyncGitState'] = $false
+            $cfgCPath = Join-Path $sb 'config-c.psd1'
+            [IO.File]::WriteAllText($cfgCPath, (ConvertTo-Psd1 $cfgC), $utf8Bom)
+            Reset-FakeState $sb
+            $impC = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments ('-Config "{0}" -GitImport -GitUnattended' -f $cfgCPath) -Fake @{ dumps = $dumps2 }
+            Check-DeployCommon $impC -LocksExpected $false
+            Check ($impC.ExitCode -eq 0 -and ($impC.Output -match 'загружать нечего')) 'при SyncGitState=$false локальный режим сломался'
+            $stateC = [IO.File]::ReadAllText((Join-Path $sb 'git-c\ext\state.json'), $utf8).TrimStart([char]0xFEFF) | ConvertFrom-Json
+            Check ($stateC.pendingNumber -eq 0 -and -not $stateC.loadedProcessings.PSObject.Properties['Печать']) 'при SyncGitState=$false всё равно подтянулось удалённое состояние из gate-runs'
+
+            # Ручная правка Печать на машине A снимает квитанцию в stateA и в gate-runs; слияние не воскрешает её.
+            Check ([bool]$stateA.loadedProcessings.PSObject.Properties['Печать']) 'перед проверкой удаления нет квитанции Печать'
+            $comAfter3 = [IO.File]::ReadAllText((Join-Path $sb 'fake\com.json'), $utf8) | ConvertFrom-Json
+            $comAfter3.bases.erp_temp_test.processings[0].version = '3'
+            $comAfter3.bases.erp_temp_test.processings[0].content = ($printNew + "`n`nПроцедура ПравкаМашиныA()`nКонецПроцедуры")
+            [IO.File]::WriteAllText((Join-Path $sb 'fake\com.json'), (ConvertTo-Json $comAfter3 -Depth 10), $utf8)
+            Reset-FakeState $sb
+            $expA3 = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{ dumps = $dumps2 } -Answers @(@{ Kind = 'confirm'; Header = 'Выгрузить правки'; Yes = $true })
+            Check-DeployCommon $expA3 -LocksExpected $false
+            Check ($expA3.ExitCode -eq 0) ("Экспорт ручной правки на машине A завершился с кодом {0}" -f $expA3.ExitCode)
+            $stateA2 = [IO.File]::ReadAllText($stateAFile, $utf8).TrimStart([char]0xFEFF) | ConvertFrom-Json
+            Check (-not $stateA2.loadedProcessings.PSObject.Properties['Печать']) 'Merge-GitState воскресил удалённую квитанцию Печать в state.json машины A'
+            Check ([bool]$stateA2.loadedCleared.PSObject.Properties['proc:Печать']) 'в state.json машины A не сохранена отметка удаления proc:Печать'
+            $grHeadAfterClear = (Get-GhHead -Gh $gh -Branch 'gate-runs').Sha
+            $grBlobAfterClear = Get-GhFileAtRevision $gh $grHeadAfterClear $syncPath
+            $grStateAfterClear = $utf8.GetString((Get-GhBlob $gh $grBlobAfterClear)) | ConvertFrom-Json
+            Check (-not $grStateAfterClear.loadedProcessings.PSObject.Properties['Печать'] -and [bool]$grStateAfterClear.loadedCleared.PSObject.Properties['proc:Печать']) 'gate-runs сохранил старую квитанцию Печать вместо удаления'
+
+            # Машина B со старым локальным state.json при чтении из gate-runs тоже очищает удалённую квитанцию Печать.
+            Reset-FakeState $sb
+            $expB2 = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments ('-Config "{0}" -GitImport -GitUnattended' -f $cfgBPath) -Fake @{ dumps = $dumps2 }
+            Check-DeployCommon $expB2 -LocksExpected $false
+            $stateB2 = [IO.File]::ReadAllText($stateBFile, $utf8).TrimStart([char]0xFEFF) | ConvertFrom-Json
+            Check (-not $stateB2.loadedProcessings.PSObject.Properties['Печать']) 'машина B не удалила устаревшую локальную квитанцию Печать после слияния с gate-runs'
+        }
+    },
+    @{
         Name = 'update-from-release'
         Text = 'обновление гейта из релиза GitHub: выбор новее, скачивание по переадресации (токен только в API), сумма, установщик комплекта без вопросов, ci.exe -> ci.exe.old, код 10; не та сумма - отказ'
         Run = {
