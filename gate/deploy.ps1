@@ -4701,16 +4701,17 @@ function ConvertTo-GitStateMap {
     if ($Source -is [System.Collections.IDictionary]) {
         foreach ($key in $Source.Keys) {
             $val = $Source[$key]
-            if ($val -is [System.Collections.IDictionary] -or $val -is [pscustomobject]) { $map[[string]$key] = ConvertTo-GitStateMap $val }
+            # В PS 5.1 [pscustomobject] совпадает с [PSObject] и ловит строки ConvertTo-Json.
+            if ($val -is [System.Collections.IDictionary] -or $val -is [System.Management.Automation.PSCustomObject]) { $map[[string]$key] = ConvertTo-GitStateMap $val }
             elseif ($null -ne $val) { $map[[string]$key] = [string]$val }
             else { $map[[string]$key] = '' }
         }
         return $map
     }
-    if ($Source -is [pscustomobject]) {
+    if ($Source -is [System.Management.Automation.PSCustomObject]) {
         foreach ($prop in $Source.PSObject.Properties) {
             $val = $prop.Value
-            if ($val -is [System.Collections.IDictionary] -or $val -is [pscustomobject]) { $map[[string]$prop.Name] = ConvertTo-GitStateMap $val }
+            if ($val -is [System.Collections.IDictionary] -or $val -is [System.Management.Automation.PSCustomObject]) { $map[[string]$prop.Name] = ConvertTo-GitStateMap $val }
             elseif ($null -ne $val) { $map[[string]$prop.Name] = [string]$val }
             else { $map[[string]$prop.Name] = '' }
         }
@@ -4803,6 +4804,9 @@ function Merge-GitLoadedReceiptMap {
         $pick = ConvertTo-GitStateMap $(if ($useRem) { $rem[$k] } else { $loc[$k] })
         $other = $(if ($useRem) { if ($hasLoc) { $loc[$k] } else { $null } } else { if ($hasRem) { $rem[$k] } else { $null } })
         $bestTime = if ($useRem) { $remTime } else { $locTime }
+        foreach ($bf in $BackfillKeys) {
+            if ($pick.ContainsKey($bf) -and $null -ne $pick[$bf] -and $pick[$bf] -isnot [string]) { $pick[$bf] = '' }
+        }
         if ($null -ne $other) {
             $sameIdentity = $true
             foreach ($mk in $MatchKeys) {
@@ -4810,7 +4814,9 @@ function Merge-GitLoadedReceiptMap {
             }
             if ($sameIdentity) {
                 foreach ($bf in $BackfillKeys) {
-                    if (-not [string]$pick[$bf] -and [string]$other[$bf]) { $pick[$bf] = $other[$bf] }
+                    $pickOk = $pick.ContainsKey($bf) -and ($pick[$bf] -is [string]) -and [string]$pick[$bf]
+                    $otherVal = if ($other.ContainsKey($bf)) { $other[$bf] } else { $null }
+                    if (-not $pickOk -and ($otherVal -is [string]) -and $otherVal) { $pick[$bf] = $otherVal }
                 }
             }
         }
@@ -4910,6 +4916,14 @@ function ConvertFrom-GitStateJson {
     $state['retiredCards'] = ConvertTo-GitStateMap $state['retiredCards']
     $state['loadedExtensions'] = ConvertTo-GitStateMap $state['loadedExtensions']
     $state['loadedProcessings'] = ConvertTo-GitStateMap $state['loadedProcessings']
+    foreach ($pk in @($state['loadedProcessings'].Keys)) {
+        $rec = $state['loadedProcessings'][$pk]
+        if ($rec -is [System.Collections.IDictionary]) {
+            foreach ($rk in @('cardJson', 'gitCardJson')) {
+                if ($rec.ContainsKey($rk) -and $null -ne $rec[$rk] -and $rec[$rk] -isnot [string]) { $rec[$rk] = '' }
+            }
+        }
+    }
     $state['loadedCleared'] = ConvertTo-GitStateMap $state['loadedCleared']
     if (-not [string]$state['baseKey'] -and $ExpectedBaseKey) { $state['baseKey'] = $ExpectedBaseKey }
     return $state
@@ -5679,7 +5693,7 @@ function Restore-GitRegistrationVersions {
                 (Get-UiField $original 'version' $null) -isnot [string]) { continue }
             $record['version'] = [string]$proc.newVersion
             $record['gitVersion'] = [string]$original.version
-            $record['gitCardJson'] = ConvertTo-Json -InputObject $original -Compress -Depth 5
+            $record['gitCardJson'] = [string](ConvertTo-Json -InputObject $original -Compress -Depth 5)
             $wanted.Remove($folder)
             $restored = $true
             Write-RunLog ("git: восстановлена версия {0} из подтверждённой регистрации {1}" -f $folder,$dir.Name)
@@ -6616,8 +6630,18 @@ function Select-GitCardChanges {
         if ($folderName) {
             $record = $Cards.Loaded[$folderName]
             if ($null -ne $record -and $record['ref'] -eq $ref) {
-                if ($record['cardJson']) { $written = ConvertFrom-Json -InputObject $record['cardJson'] }
-                if ($record['gitCardJson']) { $atRegistration = ConvertFrom-Json -InputObject $record['gitCardJson'] }
+                if ($record.ContainsKey('cardJson') -and ($record['cardJson'] -is [string])) {
+                    $cj = ([string]$record['cardJson']).TrimStart()
+                    if ($cj.StartsWith('{')) {
+                        try { $written = ConvertFrom-Json -InputObject $cj } catch { $written = $null }
+                    }
+                }
+                if ($record.ContainsKey('gitCardJson') -and ($record['gitCardJson'] -is [string])) {
+                    $gcj = ([string]$record['gitCardJson']).TrimStart()
+                    if ($gcj.StartsWith('{')) {
+                        try { $atRegistration = ConvertFrom-Json -InputObject $gcj } catch { $atRegistration = $null }
+                    }
+                }
                 if (('sha256:' + $record['sha256']) -ceq $row.fileHash) {
                     if ($null -eq $atRegistration -or (Get-GitCardValue $atRegistration 'fileHash') -ceq (Get-GitCardValue $old 'fileHash')) { $fields = @($fields -ne 'fileHash') }
                     $legacy = $Cards.LegacyVersions[$ref]
@@ -8056,13 +8080,13 @@ function Save-GitLoadedObjects {
                 $row.folder = $folder
                 $record['version'] = [string]$row.version
                 $record['card'] = Get-GitCardFingerprint $row
-                $record['cardJson'] = ConvertTo-Json -InputObject $row -Compress -Depth 5
+                $record['cardJson'] = [string](ConvertTo-Json -InputObject $row -Compress -Depth 5)
             }
         }
         if (($record['cardJson'] -or $record['version']) -and $HeadFiles.ContainsKey('processings/manifest.json')) {
             if ($null -eq $gitCards) { $gitCards = Read-GitCardRows (Get-GhBlob $Setup.Gh $HeadFiles['processings/manifest.json']) }
             if ($gitCards.Contains($ref)) {
-                $record['gitCardJson'] = ConvertTo-Json -InputObject $gitCards[$ref] -Compress -Depth 5
+                $record['gitCardJson'] = [string](ConvertTo-Json -InputObject $gitCards[$ref] -Compress -Depth 5)
                 $record['gitVersion'] = [string](Get-UiField $gitCards[$ref] 'version' '')
             }
         }

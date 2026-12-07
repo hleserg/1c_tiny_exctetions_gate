@@ -8105,6 +8105,150 @@ exit 0
         }
     },
     @{
+        Name = 'git-state-cardjson-ps51-wrap'
+        Text = 'ConvertTo-GitStateMap и ConvertTo-OperationFieldMap не превращают строки ConvertTo-Json в @{Length=...} в PowerShell 5.1; ConvertFrom-GitStateJson, Merge-GitState и Select-GitCardChanges безопасно очищают и чинят битые cardJson/gitCardJson'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name
+            $res = & {
+                Set-StrictMode -Version 2.0
+                . (Join-Path $sb 'common.ps1')
+                $dAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $sb 'deploy.ps1'), [ref]$null, [ref]$null)
+                $oAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $sb 'operations.ps1'), [ref]$null, [ref]$null)
+                $dFns = @('Get-Setting','Get-GitUtcTime','Get-GitStateTimestamp','ConvertTo-GitCanonicalObject','ConvertTo-GitStateMap','Merge-GitLoadedReceiptMap','Merge-GitState','ConvertFrom-GitStateJson','Get-GitCardValue','Select-GitCardChanges','Get-GitFolderPrint','Format-GitCardRows','Get-GitBlobSha')
+                foreach ($node in $dAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $dFns -contains $n.Name }, $false)) {
+                    . ([scriptblock]::Create($node.Extent.Text))
+                }
+                foreach ($node in $oAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'ConvertTo-OperationFieldMap' }, $false)) {
+                    . ([scriptblock]::Create($node.Extent.Text))
+                }
+                $cfg = @{ ExtensionsRepo = 'owner/ext' }
+
+                # 1. ConvertTo-Json в PS 5.1 оборачивает строку в PSObject (-is [pscustomobject] = $true).
+                $rowObj = [pscustomobject]@{
+                    folder = 'Печать'
+                    objectName = 'Печать'
+                    title = 'Печать'
+                    kind = 'Дополнительная обработка'
+                    use = 'Используется'
+                    safeMode = $false
+                    deleted = $false
+                    ref = '11111111-1111-1111-1111-111111111111'
+                    file = 'Печать.epf'
+                    fileHash = ('sha256:' + ('a' * 64))
+                    version = '2.0'
+                    targets = @()
+                }
+                $gitRowObj = $rowObj.PSObject.Copy()
+                $gitRowObj.version = '1.0'
+                $gitRowObj.fileHash = ('sha256:' + ('b' * 64))
+
+                $rawCardJson = ConvertTo-Json -InputObject $rowObj -Compress -Depth 5
+                $rawGitCardJson = ConvertTo-Json -InputObject $gitRowObj -Compress -Depth 5
+                $mapped = ConvertTo-GitStateMap ([ordered]@{
+                    loadedProcessings = [ordered]@{
+                        'Печать' = [ordered]@{
+                            commit = 'c1'
+                            ref = $rowObj.ref
+                            sha256 = ('a' * 64)
+                            version = '2.0'
+                            gitVersion = '1.0'
+                            cardJson = $rawCardJson
+                            gitCardJson = $rawGitCardJson
+                            updatedUtc = '2026-12-08T00:00:00.0000000Z'
+                        }
+                    }
+                })
+                $recMapped = $mapped['loadedProcessings']['Печать']
+                $mappedOk = ($recMapped['cardJson'] -is [string]) -and ($recMapped['cardJson'] -ceq $rawCardJson) -and
+                            ($recMapped['gitCardJson'] -is [string]) -and ($recMapped['gitCardJson'] -ceq $rawGitCardJson)
+
+                # 2. Битые квитанции {"Length":"475"} в локальном и/или удалённом JSON очищаются, а исправная сторона делает backfill.
+                $badJsonObj = [ordered]@{
+                    repo = 'owner/ext'
+                    baseKey = 'erp_temp_test'
+                    commit = 'c1'
+                    updatedUtc = '2026-12-08T00:00:00.0000000Z'
+                    loadedProcessings = [ordered]@{
+                        'Печать' = [ordered]@{
+                            commit = 'c1'
+                            ref = $rowObj.ref
+                            sha256 = ('a' * 64)
+                            version = '2.0'
+                            gitVersion = '1.0'
+                            cardJson = [ordered]@{ Length = '475' }
+                            gitCardJson = [ordered]@{ Length = '561' }
+                            updatedUtc = '2026-12-08T00:00:00.0000000Z'
+                        }
+                    }
+                }
+                $badState = ConvertFrom-GitStateJson -Text (ConvertTo-Json -InputObject $badJsonObj -Depth 8) -ExpectedRepo 'owner/ext' -ExpectedBaseKey 'erp_temp_test'
+                $badCleaned = ($badState['loadedProcessings']['Печать']['cardJson'] -ceq '') -and ($badState['loadedProcessings']['Печать']['gitCardJson'] -ceq '')
+
+                $goodState = ConvertFrom-GitStateJson -Text (ConvertTo-Json -InputObject ([ordered]@{
+                    repo = 'owner/ext'
+                    baseKey = 'erp_temp_test'
+                    commit = 'c1'
+                    updatedUtc = '2026-12-07T23:00:00.0000000Z'
+                    loadedProcessings = $mapped['loadedProcessings']
+                }) -Depth 8) -ExpectedRepo 'owner/ext' -ExpectedBaseKey 'erp_temp_test'
+                $stateForMerge = ConvertFrom-GitStateJson -Text (ConvertTo-Json -InputObject $badJsonObj -Depth 8) -ExpectedRepo 'owner/ext' -ExpectedBaseKey 'erp_temp_test'
+                $null = Merge-GitState -Local $stateForMerge -Remote $goodState
+                $backfilledRec = $stateForMerge['loadedProcessings']['Печать']
+                $mergeBackfillOk = ($backfilledRec['cardJson'] -is [string]) -and ($backfilledRec['cardJson'] -ceq $rawCardJson) -and
+                                   ($backfilledRec['gitCardJson'] -is [string]) -and ($backfilledRec['gitCardJson'] -ceq $rawGitCardJson)
+
+                # 3. Вызов Select-GitCardChanges с очищенными/битыми и валидными квитанциями не падает.
+                $actualRow = $rowObj.PSObject.Copy()
+                $cardsBothBad = @{
+                    Before = @{ $rowObj.ref = $gitRowObj }
+                    Head = @{ $rowObj.ref = $gitRowObj }
+                    Actual = @{ $rowObj.ref = $actualRow }
+                    Loaded = @{ 'Печать' = $badState['loadedProcessings']['Печать'] }
+                    LegacyVersions = @{}
+                    Proven = @{}
+                    Excluded = @()
+                    HasManifest = $true
+                    HeadFolders = @{ 'Печать' = $true }
+                }
+                $dummyManifest = Join-Path $sb 'dummy-manifest.json'
+                $selBad = Select-GitCardChanges $cardsBothBad @() @{ Files = @{ 'processings/manifest.json' = $dummyManifest } }
+                $cardsRestored = @{
+                    Before = @{ $rowObj.ref = $gitRowObj }
+                    Head = @{ $rowObj.ref = $gitRowObj }
+                    Actual = @{ $rowObj.ref = $actualRow }
+                    Loaded = @{ 'Печать' = $backfilledRec }
+                    LegacyVersions = @{}
+                    Proven = @{}
+                    Excluded = @()
+                    HasManifest = $true
+                    HeadFolders = @{ 'Печать' = $true }
+                }
+                $selGood = Select-GitCardChanges $cardsRestored @() @{ Files = @{ 'processings/manifest.json' = $dummyManifest } }
+
+                # 4. ConvertTo-OperationFieldMap не должен принимать строку ConvertTo-Json за объект.
+                $opStr = ConvertTo-OperationFieldMap (ConvertTo-Json -InputObject @{ a = 1 } -Compress)
+                $opObj = ConvertTo-OperationFieldMap (ConvertFrom-Json '{"a":1}')
+                $opOk = ($null -eq $opStr) -and ($opObj -is [hashtable]) -and ($opObj['a'] -eq 1)
+
+                [pscustomobject]@{
+                    MappedOk = $mappedOk
+                    BadCleaned = $badCleaned
+                    MergeBackfillOk = $mergeBackfillOk
+                    SelBadNoChange = (@($selBad).Count -eq 0)
+                    SelGoodNoChange = (@($selGood).Count -eq 0)
+                    OpOk = $opOk
+                }
+            }
+            Check $res.MappedOk 'ConvertTo-GitStateMap испортил строку ConvertTo-Json (превратил в @{Length=...})'
+            Check $res.BadCleaned 'ConvertFrom-GitStateJson не очистил битые не-строковые cardJson/gitCardJson'
+            Check $res.MergeBackfillOk 'Merge-GitState не восстановил строковые cardJson/gitCardJson из исправной стороны'
+            Check $res.SelBadNoChange 'Select-GitCardChanges упал или дал лишнее изменение при пустых/очищенных квитанциях'
+            Check $res.SelGoodNoChange 'Select-GitCardChanges не учёл валидные квитанции после Merge-GitState'
+            Check $res.OpOk 'ConvertTo-OperationFieldMap неверно обработал строку ConvertTo-Json или объект ConvertFrom-Json'
+        }
+    },
+    @{
         Name = 'update-from-release'
         Text = 'обновление гейта из релиза GitHub: выбор новее, скачивание по переадресации (токен только в API), сумма, установщик комплекта без вопросов, ci.exe -> ci.exe.old, код 10; не та сумма - отказ'
         Run = {
