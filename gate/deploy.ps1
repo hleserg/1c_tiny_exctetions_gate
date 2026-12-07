@@ -6588,8 +6588,11 @@ function Select-GitCardChanges {
                 @($rowTargets).Count -eq 0) {
                 $newVer = if ($row.PSObject.Properties['version'] -and $null -ne $row.version) { [string]$row.version } else { '' }
                 $pubCommit = if ($publishedFolder) { [string]$PublishedProcessings[$folderName] } else { '' }
-                $allowedNew = if ($hasPublishedVersionFn) { Get-GitPublishedProcessingVersions -Setup $Setup -Folder $folderName -Commit $pubCommit -Ref $ref -Local $snapFiles } else { [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal) }
-                if (-not $newVer -or $allowedNew.Contains($newVer)) { continue }
+                $allowedNew = $null
+                if ($hasPublishedVersionFn) {
+                    $allowedNew = Get-GitPublishedProcessingVersions -Setup $Setup -Folder $folderName -Commit $pubCommit -Ref $ref -Local $snapFiles
+                }
+                if (-not $newVer -or ($null -ne $allowedNew -and $allowedNew.Contains($newVer))) { continue }
             }
             $result[$ref] = $row
             $changed = $true
@@ -6630,8 +6633,11 @@ function Select-GitCardChanges {
             $verVal = Get-GitCardValue $row 'version'
             if ($verVal -and $verVal -cne (Get-GitCardValue $old 'version') -and $verVal -cne (Get-GitCardValue $head 'version')) {
                 $pubCommit = if ($publishedFolder) { [string]$PublishedProcessings[$folderName] } else { '' }
-                $allowedVersions = if ($hasPublishedVersionFn) { Get-GitPublishedProcessingVersions -Setup $Setup -Folder $folderName -Commit $pubCommit -Ref $ref -Local $snapFiles } else { [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal) }
-                if ($allowedVersions.Contains([string]$row.version)) { $fields = @($fields -ne 'version') }
+                $allowedVersions = $null
+                if ($hasPublishedVersionFn) {
+                    $allowedVersions = Get-GitPublishedProcessingVersions -Setup $Setup -Folder $folderName -Commit $pubCommit -Ref $ref -Local $snapFiles
+                }
+                if ($null -ne $allowedVersions -and $allowedVersions.Contains([string]$row.version)) { $fields = @($fields -ne 'version') }
             }
         }
         $rowChangedFields = New-Object System.Collections.Generic.List[string]

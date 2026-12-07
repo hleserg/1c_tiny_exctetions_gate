@@ -7840,18 +7840,34 @@ $card.use = 'Отключена'
                 $astFiles = Get-GhFiles $gh $head
                 $localManifest = Join-Path $sb 'ast-manifest.json'
                 [IO.File]::WriteAllBytes($localManifest, (Get-GhBlob $gh $astFiles[$manifestPath]))
-                $astSnap = @{ Files = @{ $manifestPath = $localManifest } }
+                $astSnap = @{
+                    Files = @{
+                        $manifestPath = $localManifest
+                        'processings/Печать/Печать.xml' = $localManifest
+                        'processings/НоваяВГит/НоваяВГит.xml' = $localManifest
+                    }
+                }
                 $astCards = Get-GitCardComparison @{ Repo = 'owner/ext'; Gh = $gh; Branch = 'main' } @{ retiredCards = @{}; actionsDone = @(); loadedProcessings = @{} } $astSnap $astFiles $astFiles
                 $cleanDelta = Select-GitCardChanges $astCards @() $astSnap
                 $astRows = Read-GitCardRows ([IO.File]::ReadAllBytes($localManifest))
-                $firstKey = @($astRows.Keys)[0]
-                $astRows[$firstKey].safeMode = -not [bool]$astRows[$firstKey].safeMode
+                $firstKey = @($astRows.Keys | Where-Object { $astRows[$_].folder -eq 'Печать' } | Select-Object -First 1)[0]
+                $astRows[$firstKey].version = '77.7'
+                $newRow = $astRows[$firstKey].PSObject.Copy()
+                $newRow.ref = '11111111-1111-1111-1111-111111111111'
+                $newRow.folder = 'НоваяВГит'
+                $newRow.objectName = 'НоваяВГит'
+                $newRow.version = '2.0'
+                $newRow.deleted = $false
+                $newRow.use = 'Используется'
+                $newRow.targets = @()
+                $astRows[$newRow.ref] = $newRow
                 [IO.File]::WriteAllText($localManifest, (Format-GitCardRows $astRows), $utf8)
                 $astMutCards = Get-GitCardComparison @{ Repo = 'owner/ext'; Gh = $gh; Branch = 'main' } @{ retiredCards = @{}; actionsDone = @(); loadedProcessings = @{} } $astSnap $astFiles $astFiles
                 $mutDelta = Select-GitCardChanges $astMutCards @() $astSnap
                 [pscustomobject]@{ Clean = $cleanDelta; Mutated = $mutDelta }
             }
-            Check ($null -ne $astDelta -and @($astDelta.Clean).Count -eq 0 -and @($astDelta.Mutated).Count -eq 1 -and @($astDelta.Mutated[0].CardNotes).Count -gt 0) 'автономный вызов Select-GitCardChanges по AST без $vendorProcessings/ui.ps1/$script:GateOperation упал или дал неверный результат'
+            $astNotesJoined = if ($null -ne $astDelta -and @($astDelta.Mutated).Count -eq 1) { (@($astDelta.Mutated[0].CardNotes) -join '; ') } else { '' }
+            Check ($null -ne $astDelta -and @($astDelta.Clean).Count -eq 0 -and @($astDelta.Mutated).Count -eq 1 -and ($astNotesJoined -match 'Печать:.*version') -and ($astNotesJoined -match 'НоваяВГит: новая карточка')) 'автономный вызов Select-GitCardChanges по AST без Get-GitPublishedProcessingVersions/$vendorProcessings упал или дал неверный результат'
         }
     },
     @{
