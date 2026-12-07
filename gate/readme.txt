@@ -4368,3 +4368,8 @@ rac infobase summary list --cluster=<UUID>. При каждом новом ра�
              умолчанию <Representation>WeakSeparation</Representation> и пустой <RowFilter xsi:nil="true"/>;
              добавлена общая синхронизация state.json через RunFilesBranch (git-state/<база>.json,
              настройка SyncGitState) и подробная диагностика изменённых полей карточек manifest.json.
+@@ВЕРСИЯ@@  Исправлена ошибка загрузки из Git «Invalid JSON primitive: System.Collections.Hashtable»
+             в Windows PowerShell 5.1: в ConvertTo-GitStateMap и ConvertTo-OperationFieldMap проверка
+             [pscustomobject] заменена на [System.Management.Automation.PSCustomObject], чтобы строки
+             ConvertTo-Json (cardJson и gitCardJson) не сворачивались в @{Length=...}; добавлена
+             автоматическая очистка и восстановление уже повреждённых записей в state.json и git-state.

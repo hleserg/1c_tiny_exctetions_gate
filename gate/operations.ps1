@@ -85,7 +85,8 @@ function ConvertTo-OperationFieldMap {
     # На входе отправителя JSON даёт PSCustomObject, на входе писателя — таблицу.
     param($Value)
     if ($Value -is [Collections.IDictionary]) { return $Value }
-    if ($Value -is [pscustomobject]) {
+    # В PS 5.1 [pscustomobject] совпадает с [PSObject] и ловит строки ConvertTo-Json.
+    if ($Value -is [System.Management.Automation.PSCustomObject]) {
         $fields = @{}
         foreach ($property in $Value.PSObject.Properties) { $fields[$property.Name] = $property.Value }
         return $fields
