@@ -129,6 +129,12 @@
             @{ name = 'Модульные тесты'; status = 'WARN'; detail = 'в unit нет расширения YAXUNIT: тесты не прогнаны'; seconds = 12 },
             @{ name = 'Самопроверка после загрузки'; status = 'WARN'; detail = 'отключена в настройках'; seconds = 5 }
         )
+        for ($i = 2; $i -le 7; $i++) {
+            $id = '20260115-{0:D2}0000' -f $i
+            $null = & $writeVerdict $id 'unit' 'YELLOW' @(
+                @{ name = 'Самопроверка после загрузки'; status = 'WARN'; detail = 'новых ошибок: 0; записей 120, ошибок всего 0; 1 мин; журнал selfcheck-after.journal.txt. Прогон неполный: сеанс оборвался'; seconds = 35 }
+            )
+        }
         $utWarns = @(
             @{ id = '20260116-010000'; sec = 650; scStatus = 'WARN'; scDetail = 'новых ошибок: 0; снимков 10, изменились 1' },
             @{ id = '20260117-010000'; sec = 700; scStatus = 'WARN'; scDetail = 'новых ошибок: 0; снимков 10, изменились 1' },

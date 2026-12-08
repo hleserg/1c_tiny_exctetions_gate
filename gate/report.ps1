@@ -1066,6 +1066,7 @@ function Test-ReportStepDurationSample {
     if ($name -match '^Модульн(ые тесты|ый тест\b)') { return ((Get-ReportUnitTestCount $Step) -gt 0) }
     $detail = ([string](Get-JsonProperty $Step 'detail' '')).Trim()
     if ($detail -match '^(не\s|отключен|пропущ|проверка входа пропущена|нет\s)') { return $false }
+    if ($detail -match 'прогон неполный|состояние до загрузки не снято|конфигурация бд не обновилась') { return $false }
     return $true
 }
 # ** Хлебников С.Ю. 20261120 конец
