@@ -27,6 +27,7 @@ $script:StatDays = 120
 $script:StatPlatform = ''
 $script:StatSizes = @{}
 $script:StatPlans = @{}
+$script:StatPlanSizes = @{}
 $script:StatRows = $null
 $script:StatThisRun = New-Object System.Collections.Generic.List[object]
 
@@ -37,6 +38,11 @@ function Initialize-Stats {
     $script:StatRun = $Run
     $script:StatDays = [Math]::Max(7, $Days)
     $script:StatPlatform = $Platform
+    $script:StatSizes = @{}
+    $script:StatPlans = @{}
+    $script:StatPlanSizes = @{}
+    $script:StatRows = $null
+    $script:StatThisRun = New-Object System.Collections.Generic.List[object]
     try {
         if (-not (Test-Path -LiteralPath $Dir)) { New-Item -ItemType Directory -Path $Dir -Force | Out-Null }
         $script:StatFile = Join-Path $Dir 'durations.csv'
@@ -53,37 +59,56 @@ function Set-StatRun {
 function Get-StatKind {
     # Вид шага и расширение - по заголовку шага (заголовки одинаковые в гейте и обновлении рабочей).
     param([string]$Title)
+    $clean = ([string]$Title).Trim() -replace '\s*\(повтор\)$', ''
     $rules = @(
         @('^Сохранить текущее (.+)$', 'save'),
         @('^Резервная копия (.+)$', 'backup'),
         @('^Взять (.+?) из .+$', 'take'),
+        @('^Загрузить (.+?) из файлов$', 'load-files'),
         @('^Загрузить (.+?) в .+$', 'load'),
         @('^Загрузить (.+)$', 'load'),
+        @('^Тесты:\s*загрузить\s+(.+)$', 'load-tests'),
         @('^Обновить конфигурацию БД (.+)$', 'updatedb'),
         @('^Синтаксис-контроль \((.+)\)$', 'checkmodules'),
         @('^Проверка конфигурации \((.+)\)$', 'checkconfig'),
         @('^Проверка применимости', 'checkcanapply'),
+        @('^Канареечный вход и действия', 'canary-actions'),
         @('^Канареечный вход', 'canary'),
+        @('^Действия после обновления', 'actions'),
         @('^Самопроверка на чтение', 'selfcheck-read'),
         @('^Самопроверка', 'selfcheck'),
+        @('^Модульные тесты\s*\(выборка\)$', 'unittests-part'),
+        @('^Модульные тесты$', 'unittests'),
+        @('^Модульный тест\s+', 'unittest-one'),
         @('^Статья в базу знаний', 'kbarticle'),
+        @('^Вернуть прежнее (.+)$', 'rollback-load'),
+        @('^Удалить (.+)$', 'delete'),
         @('^Откат', 'rollback'),
+        @('^Собрать обработку (.+)$', 'buildtool'),
         @('^Собрать (.+) из файлов$', 'buildepf'),
+        @('^Записать обработки в справочник', 'regepf-batch'),
         @('^Записать в справочник (.+)$', 'regepf'),
         @('^Вернуть в справочник прежнюю (.+)$', 'regepf'),
         @('^Снять из справочника (.+)$', 'unregepf'),
         @('^Прочитать расширения (.+)$', 'comread'),
-        @('^Выгрузить (.+)$', 'dump')
+        @('^Выгрузить в файлы .+? из .+$', 'dumpepf-files'),
+        @('^Выгрузить типовую (.+?) в файлы', 'dump-typical'),
+        @('^Выгрузить (.+?) в файлы(?:\s+целиком)?$', 'dump-files'),
+        @('^Выгрузить обработки (.+)$', 'dump-epfs'),
+        @('^Выгрузить (.+)$', 'dump'),
+        @('^Снимок (.+)$', 'snapshot'),
+        @('^Версия конфигурации (.+)$', 'version'),
+        @('^Проверка перед обновлением$', 'precheck')
     )
     foreach ($rule in $rules) {
-        $found = [regex]::Match($Title, $rule[0])
+        $found = [regex]::Match($clean, $rule[0])
         if ($found.Success) {
             $ext = ''
             if ($found.Groups.Count -gt 1) { $ext = $found.Groups[1].Value.Trim() }
             return [pscustomobject]@{ Kind = $rule[1]; Ext = $ext }
         }
     }
-    return [pscustomobject]@{ Kind = 'other'; Ext = '' }
+    return [pscustomobject]@{ Kind = 'other'; Ext = $clean }
 }
 
 function Set-StatSize {
@@ -109,19 +134,30 @@ function Read-StatRows {
     try {
         $since = (Get-Date).AddDays(-$script:StatDays)
         $rows = New-Object System.Collections.Generic.List[object]
+        $order = 0
         foreach ($row in @(Import-Csv -LiteralPath $script:StatFile -Delimiter ';' -Encoding UTF8)) {
+            $order++
             $when = [datetime]::MinValue
             if (-not [datetime]::TryParseExact([string]$row.time, 'yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$when)) { continue }
             if ($when -lt $since) { continue }
+            $rowKind = [string]$row.kind
+            $rowExt = [string]$row.ext
+            $rowTitle = [string]$row.title
+            if ($rowKind -ne 'deploy-stage' -and -not [string]::IsNullOrEmpty($rowTitle)) {
+                $parsed = Get-StatKind $rowTitle
+                $rowKind = $parsed.Kind
+                $rowExt = $parsed.Ext
+            }
             $rows.Add([pscustomobject]@{
                     Time = $when; Source = [string]$row.source; Base = [string]$row.base; Run = [string]$row.run
-                    Kind = [string]$row.kind; Ext = [string]$row.ext; Title = [string]$row.title
+                    Kind = $rowKind; Ext = $rowExt; Title = $rowTitle
                     Plan = (ConvertTo-StatNumber $row.plan); Fact = (ConvertTo-StatNumber $row.fact)
                     Status = [string]$row.status; Size = (ConvertTo-StatNumber $row.size)
                     Hour = [int](ConvertTo-StatNumber $row.hour); Platform = [string]$row.platform
+                    Order = $order
                 })
         }
-        $script:StatRows = @($rows | Sort-Object Time)
+        $script:StatRows = @($rows | Sort-Object Time, Order)
     }
     catch { $script:StatRows = @() }
     return $script:StatRows
@@ -164,31 +200,33 @@ function Get-StatSamples {
 
 function Get-StatModel {
     # Модель «время от размера» по записям. Возвращает функцию (scriptblock) и её описание.
-    param([object[]]$Samples)
-    $sized = @($Samples | Where-Object { $_.Size -gt 0 })
-    if ($sized.Count -ge 4) {
-        $sizes = @($sized | ForEach-Object { [double]$_.Size })
-        $min = ($sizes | Measure-Object -Minimum).Minimum
-        $max = ($sizes | Measure-Object -Maximum).Maximum
-        if ($min -gt 0 -and $max / $min -ge 1.3) {
-            $n = $sized.Count
-            $meanX = ($sizes | Measure-Object -Average).Average
-            $meanY = (@($sized | ForEach-Object { [double]$_.Fact }) | Measure-Object -Average).Average
-            $sxy = 0.0; $sxx = 0.0
-            foreach ($row in $sized) { $sxy += ($row.Size - $meanX) * ($row.Fact - $meanY); $sxx += ($row.Size - $meanX) * ($row.Size - $meanX) }
-            if ($sxx -gt 0) {
-                $slope = $sxy / $sxx
-                $intercept = $meanY - $slope * $meanX
-                if ($slope -gt 0 -and $intercept -ge 0) {
-                    $a = $intercept; $b = $slope
-                    return [pscustomobject]@{ Text = ("{0:0} с + {1:0.###} с/КБ, по {2} записям" -f $a, $b, $n); Fn = { param($s) $a + $b * $s }.GetNewClosure() }
+    param([object[]]$Samples, [switch]$IgnoreSize, [string]$Unit = 'КБ')
+    if (-not $IgnoreSize) {
+        $sized = @($Samples | Where-Object { $_.Size -gt 0 })
+        if ($sized.Count -ge 4) {
+            $sizes = @($sized | ForEach-Object { [double]$_.Size })
+            $min = ($sizes | Measure-Object -Minimum).Minimum
+            $max = ($sizes | Measure-Object -Maximum).Maximum
+            if ($min -gt 0 -and $max / $min -ge 1.3) {
+                $n = $sized.Count
+                $meanX = ($sizes | Measure-Object -Average).Average
+                $meanY = (@($sized | ForEach-Object { [double]$_.Fact }) | Measure-Object -Average).Average
+                $sxy = 0.0; $sxx = 0.0
+                foreach ($row in $sized) { $sxy += ($row.Size - $meanX) * ($row.Fact - $meanY); $sxx += ($row.Size - $meanX) * ($row.Size - $meanX) }
+                if ($sxx -gt 0) {
+                    $slope = $sxy / $sxx
+                    $intercept = $meanY - $slope * $meanX
+                    if ($slope -gt 0 -and $intercept -ge 0) {
+                        $a = $intercept; $b = $slope
+                        return [pscustomobject]@{ Text = ("{0:0} с + {1:0.###} с/{2}, по {3} записям" -f $a, $b, $Unit, $n); Fn = { param($s) $a + $b * $s }.GetNewClosure() }
+                    }
                 }
             }
         }
-    }
-    if ($sized.Count -ge 2) {
-        $rate = Get-StatMedian @($sized | ForEach-Object { $_.Fact / $_.Size })
-        return [pscustomobject]@{ Text = ("{0:0.###} с/КБ, по {1} записям" -f $rate, $sized.Count); Fn = { param($s) if ($s -gt 0) { $rate * $s } else { 0 } }.GetNewClosure() }
+        if ($sized.Count -ge 2) {
+            $rate = Get-StatMedian @($sized | ForEach-Object { $_.Fact / $_.Size })
+            return [pscustomobject]@{ Text = ("{0:0.###} с/{1}, по {2} записям" -f $rate, $Unit, $sized.Count); Fn = { param($s) if ($s -gt 0) { $rate * $s } else { 0 } }.GetNewClosure() }
+        }
     }
     $median = Get-StatMedian @($Samples | ForEach-Object { [double]$_.Fact })
     return [pscustomobject]@{ Text = ("медиана {0:0} с, по {1} записям" -f $median, $Samples.Count); Fn = { param($s) $median }.GetNewClosure() }
@@ -199,30 +237,42 @@ function Get-StatForecast {
     param([string]$Kind, [string]$Ext, [double]$Size = 0, [int]$Hour = -1)
     $samples = @(Get-StatSamples -Kind $Kind -Ext $Ext)
     if ($samples.Count -eq 0) { return [pscustomobject]@{ Seconds = 0; Text = 'записей нет'; Size = $Size } }
-    if ($Size -le 0) {
-        $lastSized = @($samples | Where-Object { $_.Size -gt 0 } | Select-Object -Last 1)
-        if ($lastSized.Count -gt 0) { $Size = $lastSized[0].Size }
+    $sized = @($samples | Where-Object { $_.Size -gt 0 })
+    $recentWindow = @($samples | Select-Object -Last 5)
+    $recentSized = @($recentWindow | Where-Object { $_.Size -gt 0 })
+    $useSize = ($sized.Count -ge 2 -and $recentSized.Count -ge [int][Math]::Ceiling($recentWindow.Count / 2.0))
+    if ($useSize -and $Size -le 0) {
+        $Size = $recentSized[$recentSized.Count - 1].Size
     }
+    if (-not $useSize -or $Size -le 0) { $useSize = $false }
+    $unit = 'КБ'
+    if ($Kind -in @('selfcheck', 'selfcheck-read', 'unittests', 'unittests-part', 'regepf-batch')) { $unit = 'шт' }
     if ($Hour -lt 0) { $Hour = (Get-Date).Hour }
-    $model = Get-StatModel $samples
+    $model = Get-StatModel -Samples $samples -IgnoreSize:(-not $useSize) -Unit $unit
     $estimate = [double](& $model.Fn $Size)
     if ($estimate -le 0) { $estimate = Get-StatMedian @($samples | ForEach-Object { [double]$_.Fact }) }
     $text = $model.Text
 
-    # Отклонения записей от модели: из них поправка на время суток и калибровка.
+    # Отклонения записей от модели: из них поправка на время суток и калибровка без двойного учёта.
     $residuals = @()
     foreach ($row in $samples) {
+        if ($useSize -and $row.Size -le 0) { continue }
         $fitted = [double](& $model.Fn $row.Size)
         if ($fitted -le 0) { continue }
         $residuals += [pscustomobject]@{ Ratio = $row.Fact / $fitted; Day = (Test-StatDayHour $row.Hour) }
     }
     $isDay = Test-StatDayHour $Hour
-    $mine = @($residuals | Where-Object { $_.Day -eq $isDay })
-    $other = @($residuals | Where-Object { $_.Day -ne $isDay })
-    if ($mine.Count -ge 3 -and $other.Count -ge 3) {
+    $dayFactor = 1.0
+    $nightFactor = 1.0
+    $dayRows = @($residuals | Where-Object { $_.Day })
+    $nightRows = @($residuals | Where-Object { -not $_.Day })
+    if ($dayRows.Count -ge 3 -and $nightRows.Count -ge 3) {
         $all = Get-StatMedian @($residuals | ForEach-Object { $_.Ratio })
         if ($all -gt 0) {
-            $factor = [Math]::Min(1.6, [Math]::Max(0.6, (Get-StatMedian @($mine | ForEach-Object { $_.Ratio })) / $all))
+            $dayFactor = [Math]::Min(1.6, [Math]::Max(0.6, (Get-StatMedian @($dayRows | ForEach-Object { $_.Ratio })) / $all))
+            $nightFactor = [Math]::Min(1.6, [Math]::Max(0.6, (Get-StatMedian @($nightRows | ForEach-Object { $_.Ratio })) / $all))
+            $factor = $nightFactor
+            if ($isDay) { $factor = $dayFactor }
             $estimate = $estimate * $factor
             if ([Math]::Abs($factor - 1) -ge 0.05) {
                 $band = 'ночью'
@@ -231,9 +281,15 @@ function Get-StatForecast {
             }
         }
     }
-    if ($residuals.Count -ge 5) {
-        $recent = Get-StatMedian @($residuals | Select-Object -Last 5 | ForEach-Object { $_.Ratio })
-        $calibration = [Math]::Min(1.5, [Math]::Max(0.7, $recent))
+    $adjRatios = @()
+    foreach ($r in $residuals) {
+        $f = $nightFactor
+        if ($r.Day) { $f = $dayFactor }
+        if ($f -gt 0) { $adjRatios += ($r.Ratio / $f) }
+    }
+    if ($adjRatios.Count -ge 5) {
+        $recent = Get-StatMedian @($adjRatios | Select-Object -Last 5)
+        $calibration = [Math]::Min(10.0, [Math]::Max(0.1, $recent))
         $estimate = $estimate * $calibration
         if ([Math]::Abs($calibration - 1) -ge 0.05) { $text += ("; калибровка по последним x{0:0.00}" -f $calibration) }
     }
@@ -242,10 +298,14 @@ function Get-StatForecast {
 
 function Get-StatPlan {
     # План шага по заголовку, секунд; 0 - прогноза нет. Первый прогноз шага запоминается: он и пишется
-    # в журнал как план, даже если строку хода спросят ещё сто раз.
+    # в журнал как план, даже если строку хода спросят ещё сто раз; при появлении Size > 0 пересчитывается.
     param([string]$Title, [double]$Size = 0)
     if ([string]::IsNullOrEmpty($Title)) { return 0 }
-    if ($script:StatPlans.ContainsKey($Title)) { return [double]$script:StatPlans[$Title] }
+    if ($script:StatPlans.ContainsKey($Title)) {
+        $cachedSize = 0.0
+        if ($script:StatPlanSizes.ContainsKey($Title)) { $cachedSize = [double]$script:StatPlanSizes[$Title] }
+        if ($Size -le 0 -or $cachedSize -gt 0) { return [double]$script:StatPlans[$Title] }
+    }
     $plan = 0.0
     try {
         $kind = Get-StatKind $Title
@@ -254,6 +314,7 @@ function Get-StatPlan {
     }
     catch { $plan = 0.0 }
     $script:StatPlans[$Title] = $plan
+    $script:StatPlanSizes[$Title] = $Size
     return $plan
 }
 
@@ -278,7 +339,7 @@ function Add-StatFact {
             [System.IO.File]::WriteAllText($script:StatFile, $header + "`r`n", (New-Object System.Text.UTF8Encoding($true)))
         }
         [System.IO.File]::AppendAllText($script:StatFile, $line + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
-        if (-not $PipelineStage) { $script:StatThisRun.Add([pscustomobject]@{ Title = $Title; Plan = $plan; Fact = $Seconds; Status = $Status }) }
+        if (-not $PipelineStage -and $Status -ne 'PART') { $script:StatThisRun.Add([pscustomobject]@{ Title = $Title; Plan = $plan; Fact = $Seconds; Status = $Status }) }
         $script:StatRows = $null
     }
     catch { }

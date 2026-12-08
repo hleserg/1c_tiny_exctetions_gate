@@ -35,13 +35,25 @@ function Get-DeployPipelineEstimate {
     $key = 'deploy-stage/' + $Id
     if (-not $state.history.ContainsKey($key)) { $key = $HistoryTitle }
     if (-not $key -or -not $state.history.ContainsKey($key)) { return }
-    $values = @($state.history[$key] | Select-Object -Last 30 | Sort-Object)
+    $raw = @($state.history[$key] | Select-Object -Last 30)
+    $values = @($raw | Sort-Object)
     $median = Get-StatMedian $values
     $confidence = 'low'
-    if ($values.Count -ge 3) {
-        $deviation = Get-StatMedian @($values | ForEach-Object { [Math]::Abs($_ - $median) })
+    $devBase = $values
+    $shifted = $false
+    if ($raw.Count -gt 5) {
+        $recentRaw = @($raw | Select-Object -Last 5)
+        $recentMedian = Get-StatMedian $recentRaw
+        if ($median -gt 0 -and ([Math]::Abs($recentMedian - $median) / $median) -ge 0.25) {
+            $median = $recentMedian
+            $devBase = $recentRaw
+            $shifted = $true
+        }
+    }
+    if ($devBase.Count -ge 3) {
+        $deviation = Get-StatMedian @($devBase | ForEach-Object { [Math]::Abs($_ - $median) })
         if ($deviation -le $median * 0.35) { $confidence = 'medium' }
-        if ($values.Count -ge 8 -and $deviation -le $median * 0.15) { $confidence = 'high' }
+        if (-not $shifted -and $devBase.Count -ge 8 -and $deviation -le $median * 0.15) { $confidence = 'high' }
     }
     return @{seconds = [int][Math]::Ceiling($median); confidence = $confidence}
 }

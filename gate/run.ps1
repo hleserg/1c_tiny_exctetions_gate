@@ -376,10 +376,10 @@ $script:StepMedians = $null
 function Get-ExpectedStepSeconds {
     # Сколько шаг обычно идёт: медиана по последним 15 прогонам, где шаг с этим именем прошёл.
     # Нет таких прогонов - 0, тогда строка хода без полосы.
-    param([string]$Name)
+    param([string]$Name, [double]$Size = 0)
     if ([string]::IsNullOrEmpty($Name)) { return 0 }
     # Сначала прогноз по статистике (stats.ps1): размер, время суток, калибровка. Нет записей - медиана, как раньше.
-    $statPlan = Get-StatPlan $Name
+    $statPlan = Get-StatPlan -Title $Name -Size $Size
     if ($statPlan -gt 0) { return $statPlan }
     if ($null -eq $script:StepMedians) {
         $script:StepMedians = @{}
@@ -4414,7 +4414,7 @@ function Invoke-UtSession {
     # Сеанс YAxUnit: тонкий клиент с /C"RunUnitTests=<файл настроек>". Итог - файл кода возврата (exitcode.txt)
     # и отчёт jUnit. Начало работы движка - появился его лог. State: done, exited, nostart, timeout; junit - кода
     # возврата нет, а отчёт целый (движок упал после него): итог берётся по отчёту.
-    param([string]$OutDir, [string[]]$Tests = @(), [string]$Title)
+    param([string]$OutDir, [string[]]$Tests = @(), [string]$Title, [string]$StatTitle = '', [int]$TestCount = 0)
     New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
     $junit = Join-Path $OutDir 'junit.xml'
     $exitFile = Join-Path $OutDir 'exitcode.txt'
@@ -4439,7 +4439,9 @@ function Invoke-UtSession {
         '/DisableStartupDialogs', '/DisableStartupMessages', ('/C"RunUnitTests={0}"' -f $configFile))
     $argLine = $argList -join ' '
     Write-RunLog ("> 1cv8c.exe {0}" -f ([regex]::Replace([regex]::Replace($argLine, '/P"[^"]*"', '/P"***"'), '/UC"[^"]*"', '/UC"***"')))
-    $expected = Get-ExpectedStepSeconds $Title
+    $statKey = $Title
+    if ($StatTitle) { $statKey = $StatTitle }
+    $expected = Get-ExpectedStepSeconds -Name $statKey -Size $TestCount
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
     $consoleRead = $null
     if ($interactiveLog) {
@@ -4523,7 +4525,7 @@ function Invoke-UtSession {
     if (Test-Path -LiteralPath $exitFile) { $code = ([System.IO.File]::ReadAllText($exitFile, [System.Text.Encoding]::UTF8)).Trim().TrimStart([char]0xFEFF) }
     $statStatus = 'FAIL'
     if ($state -eq 'done' -or $state -eq 'junit') { $statStatus = 'OK' }
-    Add-StatFact -Title $Title -Seconds $watch.Elapsed.TotalSeconds -Status $statStatus
+    Add-StatFact -Title $statKey -Seconds $watch.Elapsed.TotalSeconds -Status $statStatus -Size $TestCount
     $exitCode = ''
     if ($process.HasExited) { $exitCode = $process.ExitCode }
     return [pscustomobject]@{ State = $state; Seconds = [int]$watch.Elapsed.TotalSeconds; Code = $code; Junit = $junit; Log = $logFile
@@ -4644,7 +4646,15 @@ function Invoke-UtStep {
         Add-StepResult -Name $StepName -Status 'OK' -Detail ("запускать нечего: все тесты выключены (@Выключен), выключено {0}" -f $disabled.Count) -UnitTests (New-UtTelemetry -Code all_disabled -Counts @{disabled=$disabled.Count})
         return
     }
-    $session = Invoke-UtSession -OutDir $outDir -Tests $whitelist -Title $StepName
+    $statTitle = $StepName
+    $statTestCount = 0
+    if ($Filter) { $statTestCount = 1 }
+    elseif ($isFiltered) {
+        $statTitle = 'Модульные тесты (выборка)'
+        $statTestCount = $whitelist.Count
+    }
+    else { $statTestCount = @($known | Where-Object { -not $_.Disabled -and $_.Registered }).Count }
+    $session = Invoke-UtSession -OutDir $outDir -Tests $whitelist -Title $StepName -StatTitle $statTitle -TestCount $statTestCount
     if ($session.State -eq 'exited' -and -not $script:StopRun) {
         $firstSec = $session.Seconds
         $firstExit = $session.ExitCode
@@ -4656,7 +4666,7 @@ function Invoke-UtStep {
         }
         Write-RunLog ("  YAxUnit: попытка 1 закрылась без итога (код {0}, {1} с; {2}) - повторяю один раз" -f $firstExit, $firstSec, $firstDiag)
         Wait-UiDelay -Seconds 2
-        $retry = Invoke-UtSession -OutDir $outDir -Tests $whitelist -Title ($StepName + ' (повтор)')
+        $retry = Invoke-UtSession -OutDir $outDir -Tests $whitelist -Title ($StepName + ' (повтор)') -StatTitle $statTitle -TestCount $statTestCount
         $firstLogRel = ''
         if (Test-Path -LiteralPath $try1Log -PathType Leaf) { $firstLogRel = 'unittests\yaxunit.try1.log' }
         $session = [pscustomobject]@{
@@ -7326,6 +7336,7 @@ function Complete-SelfCheckSession {
         }
         break
     }
+    if ($total -le 0 -and $Session.Total -gt 0) { $total = $Session.Total }
 
     $who = 'самопроверка'
     if ($Session.Lane -gt 0) { $who = 'самопроверка (исполнитель {0})' -f $Session.Lane }
@@ -7868,6 +7879,15 @@ function Invoke-SelfCheck {
 
     $lastSession = $sessions[$sessions.Count - 1]
     $watch.Stop()
+    if ($null -ne $laneRun -and -not $OnlyGroup) {
+        $overallStatus = 'FAIL'
+        if ($state -eq 'same') { $overallStatus = 'SKIP' }
+        elseif ($state -eq 'done' -and @($laneRun.Lanes | Where-Object { $_.Attempt -gt 1 }).Count -eq 0) { $overallStatus = 'OK' }
+        elseif ($state -eq 'done') { $overallStatus = 'PART' }
+        $scSize = $timings.Count
+        if ($scSize -le 0 -and $lastSession.Total -gt 0) { $scSize = $lastSession.Total }
+        Add-StatFact -Title $Title -Seconds $watch.Elapsed.TotalSeconds -Status $overallStatus -Size $scSize
+    }
     return [pscustomobject]@{
         State       = $state
         Records     = $records.ToArray()
@@ -8775,7 +8795,7 @@ function Invoke-ProcessingBatchSession {
     $doneFile = Join-Path $BatchDir 'done.txt'
     $startedFile = Join-Path $BatchDir 'started.txt'
     $timeoutSec = [int](Get-Setting $cfg 'ProcessingTimeoutSec' 600) * [Math]::Max(1, $Items.Count)
-    $expected = Get-ExpectedStepSeconds $Title
+    $expected = Get-ExpectedStepSeconds -Name $Title -Size $Items.Count
 
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
     $process = Start-RunPlatformProcess -Exe $v8c -ArgumentLine $argLine -Title $Title
@@ -8817,6 +8837,9 @@ function Invoke-ProcessingBatchSession {
     foreach ($entry in @($Items)) {
         $sessions.Add((Read-ProcessingResultFromDir -OutDir $entry.OutDir -FallbackState $fallback -Seconds $perItemSec -Started $startedVer -Windows $windows -ExitCode $exitCode))
     }
+    $batchStat = 'FAIL'
+    if ($state -eq 'done' -and (@($sessions | Where-Object { $_.Status -ne 'done' }).Count -eq 0)) { $batchStat = 'OK' }
+    Add-StatFact -Title $Title -Seconds $watch.Elapsed.TotalSeconds -Status $batchStat -Size $Items.Count
     return $sessions.ToArray()
 }
 # ** Хлебников С.Ю. 20261202 конец
@@ -9273,6 +9296,7 @@ if ($SelfCheckGroup) {
 # Размеры того, что грузится: от них зависит длительность загрузки и обновления (stats.ps1).
 foreach ($item in $kitItems) { Set-StatSize -Ext $item.Name -Path $item.Path }
 foreach ($proc in $kitProcessings) { Set-StatSize -Ext $proc.Name -Path $proc.Path }
+if ($unitTestsDir) { foreach ($unitName in $unitTestExtensions) { Set-StatSize -Ext $unitName -Path (Join-Path $unitTestsDir $unitName) } }
 Set-StatRun $runId
 
 # Комплект только из внешних обработок: конфигурация базы не меняется. Проверки конфигуратором, канарейка
@@ -9363,7 +9387,11 @@ if ($parallelCheckConfig -and -not $processingOnly -and -not $SkipChecks) {
         $planParallel += ("Проверка конфигурации ({0})" -f $planKey)
     }
 }
-foreach ($planName in $planSteps) { $script:RunPlanExpected[$planName] = [double](Get-ExpectedStepSeconds $planName) }
+foreach ($planName in $planSteps) {
+    $statPlanName = $planName
+    if ($processingOnly -and $planName -eq 'Модульные тесты') { $statPlanName = 'Модульные тесты (выборка)' }
+    $script:RunPlanExpected[$planName] = [double](Get-ExpectedStepSeconds $statPlanName)
+}
 Send-UiPlan -StepNames $planSteps.ToArray() -Parallel $planParallel
 
 # 0. Подготовка базы. Блокировка регламентных заданий ставится всегда и остаётся: у копии рабочей базы
