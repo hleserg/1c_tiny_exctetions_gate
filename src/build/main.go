@@ -701,6 +701,7 @@ func buildGate() []entry {
 	scripts = append(scripts, "test/deploy-optional-file.tests.ps1",
 		"test/deploy-new-processing-setup.tests.ps1",
 		"test/deploy-perf.tests.ps1",
+		"test/deploy-compare-processings-match.tests.ps1",
 		"test/telemetry-entry.tests.ps1", "test/telemetry-legacy.tests.ps1", "test/telemetry-other.tests.ps1",
 		"test/telemetry-sender.tests.ps1", "test/telemetry-ui.tests.ps1")
 	stamped := map[string]bool{"run.ps1": true, "deploy.ps1": true, "nightly.ps1": true, "report.ps1": true, "settings.ps1": true, "stats.ps1": true, "unittests-cli.ps1": true, "update.ps1": true, "publish.ps1": true, "operation-report.ps1": true, "github.ps1": true, "timeline.ps1": true, "selfcheck-compare.ps1": true, "test/tests.ps1": true, "test/fakecom.ps1": true}
