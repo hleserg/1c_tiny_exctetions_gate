@@ -2883,10 +2883,18 @@ function Format-ProcessingCompareText {
     return ($parts -join ', ')
 }
 
+function Test-ProcessingCardActive {
+    param($Item)
+    if ($null -eq $Item) { return $false }
+    if ([bool](Get-JsonValue $Item 'Deleted' $false)) { return $false }
+    $use = [string](Get-JsonValue $Item 'Use' '')
+    return ($use -ne 'Отключена')
+}
+
 function Compare-Processings {
     # Внешние обработки temp против рабочей: изменённые в temp и новые. Те, что есть только в рабочей,
     # не трогаются: скрипт обновления обработки из рабочей не удаляет.
-    # Skipped - опциональный список, куда складываются пропущенные карточки (для компактного вывода в кат).
+    # Skipped - опциональный список, куда складываются пропущенные карточки (для вывода пользователю и в отчёт).
     param($TempExport, $ProdExport, [array]$PinnedCards = @(), $Skipped = $null)
     $prodByRef = @{}
     foreach ($item in $ProdExport.Items) { $prodByRef[$item.Ref] = $item }
@@ -2916,10 +2924,54 @@ function Compare-Processings {
                 continue
             }
         }
-        if (@($TempExport.Items | Where-Object ObjName -eq $item.ObjName).Count -gt 1 -or
+        $itemActive = Test-ProcessingCardActive $item
+        $sameNameTemp = @($TempExport.Items | Where-Object ObjName -eq $item.ObjName)
+        $sameNameTempActive = @($sameNameTemp | Where-Object { Test-ProcessingCardActive $_ })
+        $sameNameProdActive = @($sameName | Where-Object { Test-ProcessingCardActive $_ })
+        if ($vendorProcessings -notcontains $item.ObjName -and -not $itemActive -and $sameNameTempActive.Count -gt 0) {
+            # Архивная отключённая карточка в temp при наличии действующей карточки с тем же именем объекта не мешает обновлению.
+            continue
+        }
+        $matchedByActive = $false
+        $matchedByName = $false
+        if ($vendorProcessings -notcontains $item.ObjName -and $itemActive -and $sameNameTempActive.Count -eq 1 -and $sameNameProdActive.Count -eq 1) {
+            if ($null -ne $prodItem -and $prodItem.ObjName -eq $item.ObjName -and (Test-ProcessingCardActive $prodItem)) {
+                $matchedByActive = $true
+            } elseif ($null -eq $prodItem) {
+                $candidateProd = $sameNameProdActive[0]
+                $claimedByOther = @($TempExport.Items | Where-Object { $_.Ref -eq $candidateProd.Ref -and $_.ObjName -ne $item.ObjName })
+                if ($claimedByOther.Count -eq 0) {
+                    $prodItem = $candidateProd
+                    $matchedByName = $true
+                    if ($prodItem.Hash -eq $item.Hash) { continue }
+                }
+            }
+        }
+        $needsSkip = (-not $matchedByActive -and -not $matchedByName) -and (
+            $sameNameTempActive.Count -gt 1 -or
+            ($sameNameTemp.Count -gt 1 -and -not $itemActive) -or
             (-not $confirmedDuplicates -and @($sameName | Where-Object Ref -ne $item.Ref).Count -gt 0) -or
-            ($prodItem -and $prodItem.ObjName -ne $item.ObjName)) {
-            $msg = "{0} [{1}]: расходятся ссылки или имена карточек; пропускаю до сверки" -f $item.ObjName, $item.Ref
+            ($prodItem -and $prodItem.ObjName -ne $item.ObjName)
+        )
+        if ($needsSkip) {
+            $tempVer = [string](Get-JsonValue $item 'Version' '')
+            $tempUse = [string](Get-JsonValue $item 'Use' '')
+            $tempDesc = if ($tempVer) { ("версия {0}" -f $tempVer) } else { 'без версии' }
+            if ($tempUse -and $tempUse -ne 'Используется') { $tempDesc += (", {0}" -f $tempUse) }
+            $prodParts = @($sameName | ForEach-Object {
+                $pv = [string](Get-JsonValue $_ 'Version' '')
+                $pu = [string](Get-JsonValue $_ 'Use' '')
+                $pd = @()
+                if ($pv) { $pd += ("версия {0}" -f $pv) }
+                if ($pu) { $pd += $pu }
+                if ($_.ObjName -ne $item.ObjName) { $pd += ("объект {0}" -f $_.ObjName) }
+                "[{0}] ({1})" -f $_.Ref, $(if ($pd.Count) { $pd -join ', ' } else { 'без сведений' })
+            })
+            if ($prodItem -and ($sameName | Where-Object Ref -eq $prodItem.Ref).Count -eq 0) {
+                $prodParts += ("[{0}] (объект {1}, версия {2})" -f $prodItem.Ref, $prodItem.ObjName, [string](Get-JsonValue $prodItem 'Version' ''))
+            }
+            $prodText = if ($prodParts.Count) { "; рабочая: " + ($prodParts -join '; ') } else { '' }
+            $msg = "{0} [{1}] ({2}){3}: расходятся ссылки или имена карточек; пропускаю до сверки" -f $item.ObjName, $item.Ref, $tempDesc, $prodText
             if ($null -ne $Skipped) {
                 $Skipped.Add($msg)
                 Write-RunLog ('  ' + $msg)
@@ -2937,8 +2989,10 @@ function Compare-Processings {
             continue
         }
         # ** Хлебников С.Ю. 20261124 конец
+        $targetRef = if ($null -ne $prodItem) { $prodItem.Ref } else { $item.Ref }
         $entry = [pscustomobject]@{
-            RefAtComparison = $item.Ref; ExpectedTargetHash = 'absent'; Preselect = ($null -eq $prodItem)
+            RefAtComparison = $targetRef; TempRef = $item.Ref; RefMatchedByName = [bool]$matchedByName
+            ExpectedTargetHash = 'absent'; Preselect = ($null -eq $prodItem)
             ObjName = $item.ObjName; Title = $item.Title; FileName = (Split-Path -Leaf $item.File); TempFile = $item.File
             TempHash = $item.Hash; TempVersion = $item.Version; ProdVersion = ''; ProdFile = ''; Status = 'new'; Text = 'новая'
             Schedules = @((Get-JsonValue $item 'Schedules' @()))
@@ -2950,6 +3004,7 @@ function Compare-Processings {
             $entry.ExpectedTargetHash = $prodItem.Hash.Replace('-', '').ToLowerInvariant()
             $entry.Preselect = [bool]($prodItem.FileUpdatedAt -and $item.FileUpdatedAt -and $item.FileUpdatedAt -gt $prodItem.FileUpdatedAt)
             $entry.Text = Format-ProcessingCompareText -ProdItem $prodItem -TempItem $item
+            if ($matchedByName) { $entry.Text += ', разные ссылки (temp → рабочая)' }
         }
         $list.Add($entry)
     }
@@ -9513,9 +9568,13 @@ else {
         }
         if ($skippedProcessings.Count -gt 0) {
             if ($null -ne $script:DeployReport) {
-                Add-GateOperationLine -Context $script:DeployReport -Text ("  Пропущено карточек до сверки: {0}" -f $skippedProcessings.Count)
+                Add-GateOperationLine -Context $script:DeployReport -Text ("  Пропущено карточек до сверки ({0}) — НЕ войдут в обновление:" -f $skippedProcessings.Count)
+                foreach ($sl in $skippedProcessings) {
+                    Add-GateOperationLine -Context $script:DeployReport -Text ('    ! ' + $sl)
+                }
             }
-            Write-UiFold -Title ("Пропущены карточки ({0})" -f $skippedProcessings.Count) -Summary 'ссылки/имена или свежее в рабочей' -Lines $skippedProcessings.ToArray() -Style 'warn' -ConsoleLimit 3
+            Write-UiFold -Title ("Пропущены карточки ({0})" -f $skippedProcessings.Count) -Summary 'ссылки/имена или свежее в рабочей' -Lines $skippedProcessings.ToArray() -Style 'warn' -ConsoleLimit 25
+            $advice.Add([pscustomobject]@{ Kind = 'dont'; Text = ("пропущено карточек внешних обработок ({0}) — они НЕ войдут в обновление до ручной сверки" -f $skippedProcessings.Count) })
         }
         if ($processingsPending.Count -gt 0 -and -not (Test-Path -LiteralPath $selfCheckEpf)) {
             $advice.Add([pscustomobject]@{ Kind = 'note'; Text = ("внешние обработки записывать нечем: нет {0} (SelfCheckEpf)" -f $selfCheckEpf) })

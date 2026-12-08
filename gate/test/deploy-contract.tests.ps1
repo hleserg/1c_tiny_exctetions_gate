@@ -1386,9 +1386,9 @@ function New-ActionsKit {
             $chgProd = New-PrintProcessing '1.0' 'prod-v1'
             $chgProd.ref = $chgTemp.ref
             $dup1Temp = @{ objName = 'ДубльА'; title = 'Дубль А'; version = '1'; kind = 'Обработка'; content = 't1'; ref = '21000000-0000-0000-0000-000000000010' }
-            $dup1Prod = @{ objName = 'ДубльА'; title = 'Дубль А'; version = '1'; kind = 'Обработка'; content = 'p1'; ref = '21000000-0000-0000-0000-000000000011' }
+            $dup1Prod = @{ objName = 'ДубльА'; title = 'Дубль А'; version = '1'; kind = 'Обработка'; content = 'p1'; ref = '21000000-0000-0000-0000-000000000011'; use = 'Отключена' }
             $dup2Temp = @{ objName = 'ДубльБ'; title = 'Дубль Б'; version = '1'; kind = 'Обработка'; content = 't2'; ref = '21000000-0000-0000-0000-000000000020' }
-            $dup2Prod = @{ objName = 'ДубльБ'; title = 'Дубль Б'; version = '1'; kind = 'Обработка'; content = 'p2'; ref = '21000000-0000-0000-0000-000000000021' }
+            $dup2Prod = @{ objName = 'ДубльБ'; title = 'Дубль Б'; version = '1'; kind = 'Обработка'; content = 'p2'; ref = '21000000-0000-0000-0000-000000000021'; use = 'Отключена' }
             $com = New-ComState -TempHash 'h2' -ProdHash 'h1' -TempProcessings @($chgTemp, $dup1Temp, $dup2Temp) -ProdProcessings @($chgProd, $dup1Prod, $dup2Prod)
 
             $r = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-StatusOnly' -Com $com
