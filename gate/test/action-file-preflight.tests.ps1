@@ -51,7 +51,15 @@
         [IO.File]::WriteAllText((Join-Path $runDir 'verdict.json'), ($verdict | ConvertTo-Json -Depth 8), $utf8)
         $two = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Com $com -Answers @($modeAnswer)
         $why = $two.Output -join ' '
-        Check ($two.ExitCode -ne 0 -and $two.Unexpected.Count -eq 0 -and $why -match 'разные ссылки' -and $why.Contains($previous.ref) -and $why.Contains($ref) -and $why -match 'Обновить из файла') 'при разных ссылках нет адресной инструкции для проверенной карточки'
+        Check ($two.ExitCode -ne 0 -and $two.Unexpected.Count -eq 0 -and $why -match 'разные ссылки' -and $why.Contains($previous.ref) -and $why.Contains($ref) -and $why -match 'Обновить только внешние обработки') 'при разных ссылках действующих карточек нет подсказки автосопоставления'
+
+        # Если карточка в рабочей Отключена, автосопоставления нет и остаётся ручная инструкция «Обновить из файла».
+        $previous.use = 'Отключена'
+        $comDisabled = New-ComState -ProdHash 'h2' -TempProcessings @($current,$archived) -ProdProcessings @($previous)
+        $twoDisabled = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Com $comDisabled -Answers @($modeAnswer)
+        $whyDisabled = $twoDisabled.Output -join ' '
+        Check ($twoDisabled.ExitCode -ne 0 -and $twoDisabled.Unexpected.Count -eq 0 -and $whyDisabled -match 'разные ссылки' -and $whyDisabled.Contains($previous.ref) -and $whyDisabled.Contains($ref) -and $whyDisabled -match 'Обновить из файла') 'при Отключена и разных ссылках нет ручной инструкции Обновить из файла'
+        $previous.use = 'Используется'
         $manual = New-PrintProcessing '17.1' $printNew
         $manual.ref = $previous.ref
         $com = New-ComState -ProdHash 'h2' -TempProcessings @($current,$archived) -ProdProcessings @($manual)

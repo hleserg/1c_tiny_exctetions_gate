@@ -1410,6 +1410,7 @@ function New-ActionsKit {
             Check ($folds.Count -eq 1) 'пропущенные карточки не свёрнуты в кат «Пропущены карточки (2)»'
             if ($folds.Count -eq 1) {
                 Check (@($folds[0].lines).Count -eq 2) ("в кате пропущенных карточек строк: {0}, ждали 2" -f @($folds[0].lines).Count)
+                Check ([bool]$folds[0].expanded) 'кат пропущенных карточек должен быть сразу раскрыт в TUI'
             }
             Check ($plainText -notmatch '21000000-0000-0000-0000-000000000010') 'UUID пропущенной карточки просочился в обычный вывод вне ката'
         }
