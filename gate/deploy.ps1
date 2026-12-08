@@ -2967,7 +2967,7 @@ function Compare-Processings {
                 if ($_.ObjName -ne $item.ObjName) { $pd += ("объект {0}" -f $_.ObjName) }
                 "[{0}] ({1})" -f $_.Ref, $(if ($pd.Count) { $pd -join ', ' } else { 'без сведений' })
             })
-            if ($prodItem -and ($sameName | Where-Object Ref -eq $prodItem.Ref).Count -eq 0) {
+            if ($prodItem -and @($sameName | Where-Object Ref -eq $prodItem.Ref).Count -eq 0) {
                 $prodParts += ("[{0}] (объект {1}, версия {2})" -f $prodItem.Ref, $prodItem.ObjName, [string](Get-JsonValue $prodItem 'Version' ''))
             }
             $prodText = if ($prodParts.Count) { "; рабочая: " + ($prodParts -join '; ') } else { '' }

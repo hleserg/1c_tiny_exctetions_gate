@@ -86,6 +86,15 @@
                 if ($skipped6[0] -notmatch 'ДубльАкт' -or $skipped6[0] -notmatch '6\.2') {
                     throw ("кейс 6: в строке пропуска не хватает имени или версии: '{0}'" -f $skipped6[0])
                 }
+
+                # 6б. Совпадает Ref, но в prod у этой ссылки другое имя объекта, а карточек с именем из temp нет (StrictMode 2.0).
+                $t6b = [pscustomobject]@{ ObjName='НовоеИмя'; Ref=$refA; FileUpdatedAt=''; CardUpdatedAt=''; Version='7.1'; Title='Новое имя'; File='НовоеИмя.epf'; Hash='AA-71'; Use='Используется'; Deleted=$false }
+                $p6b_other = [pscustomobject]@{ ObjName='СтароеИмя'; Ref=$refA; FileUpdatedAt=''; CardUpdatedAt=''; Version='7.0'; Title='Старое имя'; File='СтароеИмя.epf'; Hash='BB-70'; Use='Используется'; Deleted=$false }
+                $skipped6b = New-Object System.Collections.Generic.List[string]
+                $res6b = Compare-Processings @{ Items = @($t6b) } @{ Items = @($p6b_other) } -Skipped $skipped6b
+                if ($res6b.Count -ne 0 -or $skipped6b.Count -ne 1 -or $skipped6b[0] -notmatch 'СтароеИмя' -or $skipped6b[0] -notmatch '7\.1') {
+                    throw ("кейс 6б: совпадение Ref с другим именем объекта должно попадать в пропущенные (res={0}, skip={1})" -f $res6b.Count, $skipped6b.Count)
+                }
             }
 
             # 7. Сквозной deploy.ps1 -StatusOnly с пропущенной обработкой: видна и в консоли, и в отчёте операции, и в «ЧТО ДАЛЬШЕ».
