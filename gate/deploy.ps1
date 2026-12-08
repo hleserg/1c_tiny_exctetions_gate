@@ -2205,6 +2205,7 @@ function New-ExportProcessingsTask {
         $extError = ''
         $actionDone = @{}
         $actionDoneOk = $false
+        $eventLogSince = ''
         try {
             try { $connection = $connector.Connect($Line) }
             catch {
@@ -2394,10 +2395,11 @@ function New-ExportProcessingsTask {
                             if ($dayWindows.Count -eq 0) { $dayWindows.Add($EventLogDays) }
                             $count = 0
                             foreach ($days in $dayWindows) {
-                                $filter.Insert('ДатаНачала', [datetime]::Today.AddDays(-$days))
+                                $windowStart = [datetime]::Today.AddDays(-$days)
+                                $filter.Insert('ДатаНачала', $windowStart)
                                 $connection.UnloadEventLog($events, $filter, 'Дата,Событие,Данные,Комментарий', [Type]::Missing, 5001)
                                 $count = $events.Count()
-                                if ($count -le 5000) { break }
+                                if ($count -le 5000) { $eventLogSince = $windowStart.ToString('yyyy-MM-ddTHH:mm:ss'); break }
                             }
                             $journal = @{}
                             if ($count -le 5000) {
@@ -2550,13 +2552,10 @@ function New-ExportProcessingsTask {
             [GC]::Collect()
             [GC]::WaitForPendingFinalizers()
         }
-        if ($ReadExtensions -or $ActionRegister) {
-            return [pscustomobject]@{
-                Items = @($found.ToArray()); Extensions = $extItems; ExtensionsOk = $extOk; ExtensionsError = $extError
-                ActionDone = $actionDone; ActionDoneOk = $actionDoneOk
-            }
+        return [pscustomobject]@{
+            Items = @($found.ToArray()); Extensions = $extItems; ExtensionsOk = $extOk; ExtensionsError = $extError
+            ActionDone = $actionDone; ActionDoneOk = $actionDoneOk; EventLogSince = $eventLogSince
         }
-        return , @($found.ToArray())
     }
     $progressTitle = "Читаю внешние отчёты и обработки из $BaseName"
     if ($ForGit) { $progressTitle += ' для сверки с Git' }
@@ -2579,7 +2578,7 @@ function New-ExportProcessingsTask {
     )
     return [pscustomobject]@{
         BaseName = $BaseName; Password = $Password; ProgressTitle = $progressTitle
-        ExpectStructured = [bool]($WithExtensionStates -or $ReadActionRegister)
+        ExpectStructured = $true
         Task = @{ Script = $reader; Arguments = $taskArgs; Title = ("Выгрузить обработки {0}" -f $BaseName) }
     }
 }
@@ -2593,10 +2592,10 @@ function Complete-ExportProcessingsCall {
         Write-RunLog ("Обработки {0} через COM не выгружены: {1}" -f $Descriptor.BaseName, $message)
         return [pscustomobject]@{
             Ok = $false; Error = $message; Items = @(); Extensions = @{}; ExtensionsOk = $false
-            ExtensionsError = $message; ActionDone = @{}; ActionDoneOk = $false
+            ExtensionsError = $message; ActionDone = @{}; ActionDoneOk = $false; EventLogSince = ''
         }
     }
-    if ($Descriptor.ExpectStructured -and $null -ne $Call.Result -and $null -ne $Call.Result.PSObject.Properties['Items']) {
+    if ($null -ne $Call.Result -and $null -ne $Call.Result.PSObject.Properties['Items']) {
         $items = @($Call.Result.Items | Where-Object { $null -ne $_ })
         $extItems = if ($Call.Result.Extensions -is [hashtable]) { $Call.Result.Extensions } else { @{} }
         $extOk = [bool]$Call.Result.ExtensionsOk
@@ -2604,17 +2603,18 @@ function Complete-ExportProcessingsCall {
         if ($Descriptor.Password -and $extErr) { $extErr = $extErr.Replace($Descriptor.Password, '***') }
         $actDone = if ($Call.Result.ActionDone -is [hashtable]) { $Call.Result.ActionDone } else { @{} }
         $actDoneOk = [bool](Get-JsonValue $Call.Result 'ActionDoneOk' $false)
+        $evSince = [string](Get-JsonValue $Call.Result 'EventLogSince' '')
         if ($extOk) { Write-RunLog ("Расширения {0} через COM (вместе с обработками): {1}" -f $Descriptor.BaseName, (@($extItems.Keys | Sort-Object) -join ', ')) }
         elseif ($extErr) { Write-RunLog ("Расширения {0} через COM не прочитаны: {1}" -f $Descriptor.BaseName, $extErr) }
         return [pscustomobject]@{
             Ok = $true; Error = ''; Items = $items; Extensions = $extItems; ExtensionsOk = $extOk
-            ExtensionsError = $extErr; ActionDone = $actDone; ActionDoneOk = $actDoneOk
+            ExtensionsError = $extErr; ActionDone = $actDone; ActionDoneOk = $actDoneOk; EventLogSince = $evSince
         }
     }
     $items = @($Call.Result | Where-Object { $null -ne $_ })
     return [pscustomobject]@{
         Ok = $true; Error = ''; Items = $items; Extensions = @{}; ExtensionsOk = $false
-        ExtensionsError = ''; ActionDone = @{}; ActionDoneOk = $false
+        ExtensionsError = ''; ActionDone = @{}; ActionDoneOk = $false; EventLogSince = ''
     }
 }
 
@@ -2896,6 +2896,11 @@ function Compare-Processings {
     # не трогаются: скрипт обновления обработки из рабочей не удаляет.
     # Skipped - опциональный список, куда складываются пропущенные карточки (для вывода пользователю и в отчёт).
     param($TempExport, $ProdExport, [array]$PinnedCards = @(), $Skipped = $null)
+    $prodEventLogSince = if ($ProdExport -is [System.Collections.IDictionary]) {
+        if ($ProdExport.Contains('EventLogSince') -and $null -ne $ProdExport['EventLogSince']) { [string]$ProdExport['EventLogSince'] } else { '' }
+    } else {
+        [string](Get-JsonValue $ProdExport 'EventLogSince' '')
+    }
     $prodByRef = @{}
     foreach ($item in $ProdExport.Items) { $prodByRef[$item.Ref] = $item }
     $list = New-Object System.Collections.Generic.List[object]
@@ -3002,7 +3007,18 @@ function Compare-Processings {
             $entry.ProdFile = $prodItem.File
             $entry.Status = 'changed'
             $entry.ExpectedTargetHash = $prodItem.Hash.Replace('-', '').ToLowerInvariant()
-            $entry.Preselect = [bool]($prodItem.FileUpdatedAt -and $item.FileUpdatedAt -and $item.FileUpdatedAt -gt $prodItem.FileUpdatedAt)
+            $prodUpperBound = if ($prodItem.FileUpdatedAt) {
+                [string]$prodItem.FileUpdatedAt
+            } elseif ($prodEventLogSince) {
+                if ($prodItem.CardUpdatedAt -and [string]$prodItem.CardUpdatedAt -gt $prodEventLogSince) {
+                    [string]$prodItem.CardUpdatedAt
+                } else {
+                    $prodEventLogSince
+                }
+            } else {
+                ''
+            }
+            $entry.Preselect = [bool]($item.FileUpdatedAt -and $prodUpperBound -and $item.FileUpdatedAt -gt $prodUpperBound)
             $entry.Text = Format-ProcessingCompareText -ProdItem $prodItem -TempItem $item
             if ($matchedByName) { $entry.Text += ', разные ссылки (temp → рабочая)' }
         }
@@ -3038,12 +3054,16 @@ function Resolve-ActionProcessingCard {
         $byRef = @($cards | Where-Object Ref -eq $Ref)
         if ($byRef.Count -eq 1) { $card = $byRef[0] }
     }
+    if ($null -eq $card) {
+        $activeCards = @($cards | Where-Object { Test-ProcessingCardActive $_ })
+        if ($activeCards.Count -eq 1) { $card = $activeCards[0] }
+    }
     if ($card) {
         if ($card.Use -ne 'Используется') {
             $state = if ($card.Use) { $card.Use } else { 'не указана' }
             throw ("«{0}»: в {1} целевая карточка «{2}» [{3}], публикация «{4}». Сверь её назначение и статус публикации перед повтором." -f $Name,$script:ProdBase,$card.Title,$card.Ref,$state)
         }
-        $other = @($cards | Where-Object { $_.Ref -ne $card.Ref -and $_.Use -ne 'Отключена' })
+        $other = @($cards | Where-Object { $_.Ref -ne $card.Ref -and (Test-ProcessingCardActive $_) })
         if ($other.Count -eq 0) { return $card }
     }
     $listed = @($cards | ForEach-Object {
@@ -3096,7 +3116,7 @@ function Get-ActionProcessingProblems {
         }
         try { $card = Resolve-ActionProcessingCard -Items $ProdExport.Items -Name $name -Ref $ref }
         catch { $_.Exception.Message; continue }
-        $selectedFile = @($Planned | Where-Object { $_.ObjName -eq $name -and (-not $ref -or $_.RefAtComparison -eq $ref) })
+        $selectedFile = @($Planned | Where-Object { $_.ObjName -eq $name -and (-not $ref -or $_.RefAtComparison -eq $ref -or [string](Get-JsonValue $_ 'TempRef' '') -eq $ref) })
         if ($selectedFile.Count -eq 1 -and $selectedFile[0].TempHash -eq $expected.hash) { continue }
         $retained = $retainedVendorProcessings[$name]
         if ($null -ne $card) {
@@ -3106,7 +3126,7 @@ function Get-ActionProcessingProblems {
         } else {
             $actual = "в $script:ProdBase нет карточки с файлом"
         }
-        $candidate = @($Candidates | Where-Object { $_.ObjName -eq $name -and $_.TempHash -eq $expected.hash -and (-not $ref -or $_.RefAtComparison -eq $ref) })
+        $candidate = @($Candidates | Where-Object { $_.ObjName -eq $name -and $_.TempHash -eq $expected.hash -and (-not $ref -or $_.RefAtComparison -eq $ref -or [string](Get-JsonValue $_ 'TempRef' '') -eq $ref) })
         if (-not $AfterWrite -and $candidate.Count -eq 1) {
             if ($null -ne $AddToSelection -and $selectedFile.Count -eq 0) {
                 if (-not $AddToSelection.Contains($candidate[0])) { $AddToSelection.Add($candidate[0]) }
@@ -3122,7 +3142,11 @@ function Get-ActionProcessingProblems {
         }
         $why = ''
         if ($null -ne $card -and $ref -and $card.Ref -ne $ref) {
-            $why = " У карточек разные ссылки: $script:ProdBase [$($card.Ref)], $script:TempBase [$ref]. Гейт не выбирает получателя по одному названию."
+            if (-not $AfterWrite -and $candidate.Count -eq 1) {
+                $why = " У карточек разные ссылки: $script:ProdBase [$($card.Ref)], $script:TempBase [$ref] (сопоставлены единственные действующие карточки)."
+            } else {
+                $why = " У карточек разные ссылки: $script:ProdBase [$($card.Ref)], $script:TempBase [$ref]. Гейт не выбирает получателя по одному названию."
+            }
         } elseif ($null -ne $TempExport -and @($TempExport.Items | Where-Object ObjName -eq $name).Count -gt 1) {
             $why = " В $script:TempBase несколько карточек с этим именем. Ссылка проверенной карточки [$ref]."
         }
@@ -5208,6 +5232,7 @@ function Get-TempSnapshot {
         $extItems = @{}
         $actionDone = @{}
         $actionDoneOk = $false
+        $eventLogSince = ''
         if ($names.Count -gt 0) {
             Write-Line ("Выгружено расширений из {0}: {1} из {2}" -f $script:TempBase, $exported, $names.Count)
         }
@@ -9573,7 +9598,7 @@ else {
                     Add-GateOperationLine -Context $script:DeployReport -Text ('    ! ' + $sl)
                 }
             }
-            Write-UiFold -Title ("Пропущены карточки ({0})" -f $skippedProcessings.Count) -Summary 'ссылки/имена или свежее в рабочей' -Lines $skippedProcessings.ToArray() -Style 'warn' -ConsoleLimit 25
+            Write-UiFold -Title ("Пропущены карточки ({0})" -f $skippedProcessings.Count) -Summary 'ссылки/имена или свежее в рабочей' -Lines $skippedProcessings.ToArray() -Style 'warn' -Expanded -ConsoleLimit 25
             $advice.Add([pscustomobject]@{ Kind = 'dont'; Text = ("пропущено карточек внешних обработок ({0}) — они НЕ войдут в обновление до ручной сверки" -f $skippedProcessings.Count) })
         }
         if ($processingsPending.Count -gt 0 -and -not (Test-Path -LiteralPath $selfCheckEpf)) {

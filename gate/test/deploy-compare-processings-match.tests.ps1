@@ -95,9 +95,72 @@
                 if ($res6b.Count -ne 0 -or $skipped6b.Count -ne 1 -or $skipped6b[0] -notmatch 'СтароеИмя' -or $skipped6b[0] -notmatch '7\.1') {
                     throw ("кейс 6б: совпадение Ref с другим именем объекта должно попадать в пропущенные (res={0}, skip={1})" -f $res6b.Count, $skipped6b.Count)
                 }
+
+                # 8а. Resolve-ActionProcessingCard при tempRef ($refA) в prod (1 активная $refB + 1 архивная Отключена) выбирает активную $refB.
+                $script:TempBase = 'erp_temp_test'
+                $script:ProdBase = 'erp_base'
+                $p8a_act = [pscustomobject]@{ ObjName='Обработка1'; Ref=$refB; FileUpdatedAt=''; CardUpdatedAt=''; Version='1.9.6'; Title='Обработка 1'; File='Обработка1.epf'; Hash='BB-22'; Use='Используется'; Deleted=$false }
+                $p8a_arch = [pscustomobject]@{ ObjName='Обработка1'; Ref=$refArchProd; FileUpdatedAt=''; CardUpdatedAt=''; Version='1.0'; Title='Архив'; File='Обработка1.epf'; Hash='CC-10'; Use='Отключена'; Deleted=$false }
+                $resolved8a = Resolve-ActionProcessingCard -Items @($p8a_act, $p8a_arch) -Name 'Обработка1' -Ref $refA
+                if ($null -eq $resolved8a -or $resolved8a.Ref -ne $refB) {
+                    throw ("кейс 8а: Resolve-ActionProcessingCard должен вернуть активную {0}, получили {1}" -f $refB, $(if ($resolved8a) { $resolved8a.Ref } else { 'null' }))
+                }
+
+                # Контроль: при 2 активных карточках по-прежнему бросает ошибку, а при точном попадании Ref в Отключена — отказывает.
+                $p8a_act2 = [pscustomobject]@{ ObjName='Обработка1'; Ref=$refExtraActive; FileUpdatedAt=''; CardUpdatedAt=''; Version='1.9.7'; Title='Обработка 1 дубль'; File='Обработка1.epf'; Hash='BB-23'; Use='Используется'; Deleted=$false }
+                $threwTwo = $false
+                try { $null = Resolve-ActionProcessingCard -Items @($p8a_act, $p8a_act2) -Name 'Обработка1' -Ref $refA } catch { $threwTwo = $true }
+                if (-not $threwTwo) { throw 'кейс 8а контроль: при 2 активных карточках Resolve-ActionProcessingCard обязан падать' }
+
+                $threwDisabled = $false
+                try { $null = Resolve-ActionProcessingCard -Items @($p8a_act, $p8a_arch) -Name 'Обработка1' -Ref $refArchProd } catch { $threwDisabled = $true }
+                if (-not $threwDisabled) { throw 'кейс 8а контроль: при явном Ref на Отключена Resolve-ActionProcessingCard обязан падать' }
+
+                # 8б. Get-ActionProcessingProblems: kitProcessings с tempRef ($refA) находит запись с RefAtComparison=$refB и TempRef=$refA.
+                $lastRun = [pscustomobject]@{ Name = '20261207-120000'; FullName = (Join-Path $env:TEMP 'gate-test-missing-run') }
+                $verdict8b = [pscustomobject]@{
+                    checkedState = [pscustomobject]@{
+                        processingCards = [pscustomobject]@{
+                            $refA = [pscustomobject]@{ name = 'Обработка1'; version = '1.10.0'; hash = 'AA-11' }
+                        }
+                    }
+                    kitProcessings = @([pscustomobject]@{ objectName = 'Обработка1'; targetRef = $refA; newVersion = '1.10.0' })
+                }
+                $prodExp8b = @{ Items = @($p8a_act, $p8a_arch) }
+                $tempExp8b = @{ Items = @($t1) }
+                $probsPlanned = @(Get-ActionProcessingProblems -Verdict $verdict8b -ProdExport $prodExp8b -Planned @($res1[0]) -Candidates @($res1[0]) -TempExport $tempExp8b)
+                if ($probsPlanned.Count -ne 0) {
+                    throw ("кейс 8б: в Planned с TempRef не должно быть ошибок, получено: {0}" -f ($probsPlanned -join '; '))
+                }
+                $autoAdd = New-Object System.Collections.Generic.List[object]
+                $probsAuto = @(Get-ActionProcessingProblems -Verdict $verdict8b -ProdExport $prodExp8b -Planned @() -Candidates @($res1[0]) -TempExport $tempExp8b -AddToSelection $autoAdd)
+                if ($probsAuto.Count -ne 0 -or $autoAdd.Count -ne 1 -or $autoAdd[0].RefAtComparison -ne $refB) {
+                    throw ("кейс 8б: AddToSelection должен добавить {0} без ошибок (probs={1}, add={2})" -f $refB, $probsAuto.Count, $autoAdd.Count)
+                }
+
+                # 9а-9д. Preselect через EventLogSince рабочей базы при пустом FileUpdatedAt в prod.
+                $t9 = [pscustomobject]@{ ObjName='Обработка9'; Ref=$refA; FileUpdatedAt='2026-12-07T22:00:00'; CardUpdatedAt='2026-12-07T22:00:00'; Version='1.10.0'; Title='Обработка 9'; File='Обработка9.epf'; Hash='AA-90'; Use='Используется'; Deleted=$false }
+                $p9a = [pscustomobject]@{ ObjName='Обработка9'; Ref=$refB; FileUpdatedAt=''; CardUpdatedAt=''; Version='1.9.6'; Title='Обработка 9'; File='Обработка9.epf'; Hash='BB-90'; Use='Используется'; Deleted=$false }
+                $r9a = Compare-Processings @{ Items = @($t9) } @{ Items = @($p9a); EventLogSince = '2026-12-03T00:00:00' }
+                if ($r9a.Count -ne 1 -or -not $r9a[0].Preselect) { throw 'кейс 9а: при temp.FileUpdatedAt > EventLogSince и чистом ЖР рабочей Preselect должен быть true' }
+
+                $p9b = [pscustomobject]@{ ObjName='Обработка9'; Ref=$refB; FileUpdatedAt=''; CardUpdatedAt='2026-12-08T01:00:00'; Version='1.9.6'; Title='Обработка 9'; File='Обработка9.epf'; Hash='BB-90'; Use='Используется'; Deleted=$false }
+                $r9b = Compare-Processings @{ Items = @($t9) } @{ Items = @($p9b); EventLogSince = '2026-12-03T00:00:00' }
+                if ($r9b.Count -ne 1 -or $r9b[0].Preselect) { throw 'кейс 9б: при CardUpdatedAt в prod новее temp Preselect должен быть false' }
+
+                $t9c = [pscustomobject]@{ ObjName='Обработка9'; Ref=$refA; FileUpdatedAt='2026-12-02T10:00:00'; CardUpdatedAt='2026-12-02T10:00:00'; Version='1.10.0'; Title='Обработка 9'; File='Обработка9.epf'; Hash='AA-90'; Use='Используется'; Deleted=$false }
+                $r9c = Compare-Processings @{ Items = @($t9c) } @{ Items = @($p9a); EventLogSince = '2026-12-03T00:00:00' }
+                if ($r9c.Count -ne 1 -or $r9c[0].Preselect) { throw 'кейс 9в: при temp.FileUpdatedAt старее EventLogSince Preselect должен быть false' }
+
+                $r9d = Compare-Processings @{ Items = @($t9) } @{ Items = @($p9a); EventLogSince = '' }
+                if ($r9d.Count -ne 1 -or $r9d[0].Preselect) { throw 'кейс 9г: без EventLogSince и FileUpdatedAt рабочей Preselect должен быть false' }
+
+                $t9e = [pscustomobject]@{ ObjName='Обработка9'; Ref=$refA; FileUpdatedAt=''; CardUpdatedAt='2026-12-07T22:00:00'; Version='1.10.0'; Title='Обработка 9'; File='Обработка9.epf'; Hash='AA-90'; Use='Используется'; Deleted=$false }
+                $r9e = Compare-Processings @{ Items = @($t9e) } @{ Items = @($p9a); EventLogSince = '2026-12-03T00:00:00' }
+                if ($r9e.Count -ne 1 -or $r9e[0].Preselect) { throw 'кейс 9д: без подтверждённого FileUpdatedAt в temp Preselect должен быть false' }
             }
 
-            # 7. Сквозной deploy.ps1 -StatusOnly с пропущенной обработкой: видна и в консоли, и в отчёте операции, и в «ЧТО ДАЛЬШЕ».
+            # 7. Сквозной deploy.ps1 -StatusOnly с пропущенной обработкой: видна и в консоли, и в отчёте операции, и в «ЧТО ДАЛЬШЕ», и кат в TUI сразу раскрыт.
             $sb = New-ReportingDeploySandbox ($Name + '-status')
             $tOff = New-PrintProcessing '2.0' $printNew
             $tOff.objName = 'ПропущеннаяФорма'
@@ -117,7 +180,34 @@
             $outText = $r.Output -join "`n"
             Check ($outText -match 'ПропущеннаяФорма' -and $outText -match '2\.0' -and $outText -match '1\.5') 'в консоли -StatusOnly нет имени или версий пропущенной обработки'
             Check ($outText -match 'НЕ войдут в обновление') 'в разделе ЧТО ДАЛЬШЕ нет предупреждения о пропущенных обработках'
+            $uiEvents = @($r.Output | Where-Object { $_.StartsWith('@@ui:') } | ForEach-Object { try { $_.Substring(5) | ConvertFrom-Json } catch { $null } } | Where-Object { $null -ne $_ })
+            $folds = @($uiEvents | Where-Object { $_.kind -eq 'fold' -and ([string]$_.text) -match 'Пропущены карточки \(1\)' })
+            Check ($folds.Count -eq 1 -and [bool]$folds[0].expanded) 'кат пропущенных карточек должен приходить в @@ui уже раскрытым (expanded=true)'
             Check-OperationDispatch $sb 'status' 'completed' @('ПропущеннаяФорма', '2\.0', '1\.5', 'НЕ войдут в обновление')
+
+            # 10. Сквозной deploy.ps1: EventLogSince через fake COM делает Preselect=$true, когда в prod за окно ЖР не было правок, а в temp файл заменён.
+            $sbPre = New-Sandbox ($Name + '-preselect') -Config $deployConfig
+            $t10 = New-PrintProcessing '1.10.0' $printNew
+            $t10.objName = 'АвтоВыборОбработка'
+            $t10.title = 'Автовыбор обработка'
+            $t10.ref = '60000000-0000-0000-0000-000000000001'
+            $p10 = New-PrintProcessing '1.9.6' $printOld
+            $p10.objName = 'АвтоВыборОбработка'
+            $p10.title = 'Автовыбор обработка'
+            $p10.ref = '60000000-0000-0000-0000-000000000002'
+            $com10 = New-ComState -TempProcessings @($t10) -ProdProcessings @($p10)
+            $hasher10 = [Security.Cryptography.SHA256]::Create()
+            $t10Hash = [BitConverter]::ToString($hasher10.ComputeHash([Text.Encoding]::UTF8.GetBytes($printNew))).Replace('-', '').ToLowerInvariant()
+            $hasher10.Dispose()
+            $com10.bases.erp_temp_test.processingEvents = @(@{ ref = $t10.ref; at = ([datetime]::Now.ToString('yyyy-MM-ddTHH:mm:ss')); event = 'Gate.ProcessingFileChanged'; comment = $t10Hash })
+            $r10 = Invoke-Script -Sandbox $sbPre -Script 'deploy.ps1' -Com $com10 -Answers @(
+                @{ Kind = 'one'; Header = 'Обновление erp_base'; Item = '^Обновить все расширения' },
+                @{ Kind = 'many'; Header = 'Какие внешние обработки записать'; Indexes = @() },
+                @{ Kind = 'text'; Header = 'Нет действующего'; Cancel = $true }
+            )
+            $ui10 = @($r10.Output | Where-Object { $_.StartsWith('@@ui:') } | ForEach-Object { try { $_.Substring(5) | ConvertFrom-Json } catch { $null } } | Where-Object { $null -ne $_ })
+            $many10 = @($ui10 | Where-Object { $_.kind -eq 'many' -and ([string]$_.header) -match 'Какие внешние обработки записать' })
+            Check ($many10.Count -eq 1 -and (@($many10[0].preselected) -contains 0)) 'при чистом ЖР рабочей за окно EventLogSince и свежем файле в temp галочка по умолчанию должна стоять'
         }
     }
 )
