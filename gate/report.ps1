@@ -1044,20 +1044,45 @@ function Get-ReportStepTimeKey {
     if ([string](Get-JsonProperty $Step 'detail' '') -like 'не запускалась*') { return ($name + ' (из эталона)') }
     return $name
 }
+
+function Get-ReportUnitTestCount {
+    param($Step)
+    $detail = [string](Get-JsonProperty $Step 'detail' '')
+    if ($detail -match 'Прошло\s+\d+\s+из\s+(\d+)') { return [int]$Matches[1] }
+    if ($detail -match 'Проверено тестов:\s*(\d+)') { return [int]$Matches[1] }
+    return 0
+}
+
+function Test-ReportStepDurationSample {
+    param($Step)
+    # Шаг, взятый готовым из прежнего прогона, - не новый замер длительности.
+    if ([string](Get-JsonProperty $Step 'from' '')) { return $false }
+    $seconds = [int](Get-JsonProperty $Step 'seconds' 0)
+    if ($seconds -le 0) { return $false }
+    $status = [string](Get-JsonProperty $Step 'status' '')
+    if ($status -eq 'OK') { return $true }
+    if ($status -ne 'WARN') { return $false }
+    $name = [string](Get-JsonProperty $Step 'name' '')
+    if ($name -match '^Модульн(ые тесты|ый тест\b)') { return ((Get-ReportUnitTestCount $Step) -gt 0) }
+    $detail = ([string](Get-JsonProperty $Step 'detail' '')).Trim()
+    if ($detail -match '^(не\s|отключен|пропущ|проверка входа пропущена|нет\s)') { return $false }
+    if ($detail -match 'прогон неполный|состояние до загрузки не снято|конфигурация бд не обновилась') { return $false }
+    return $true
+}
 # ** Хлебников С.Ю. 20261120 конец
 $history = @{}
 foreach ($dir in $script:EarlierRuns) {
     $verdictPath = Join-Path $dir.FullName 'verdict.json'
     if (-not (Test-Path -LiteralPath $verdictPath)) { continue }
     try { $earlier = Get-Content -LiteralPath $verdictPath -Raw -Encoding UTF8 | ConvertFrom-Json } catch { continue }
+    $earlierBase = [string](Get-JsonProperty $earlier 'baseKey' '')
+    if ($baseKey -and $earlierBase -and $earlierBase -ne $baseKey) { continue }
     foreach ($step in @(Get-JsonProperty $earlier 'steps' @())) {
-        # Шаг, взятый готовым из прежнего прогона, - не новый замер длительности.
-        if ([string](Get-JsonProperty $step 'from' '')) { continue }
+        if (-not (Test-ReportStepDurationSample $step)) { continue }
         $seconds = [int](Get-JsonProperty $step 'seconds' 0)
-        if ([string](Get-JsonProperty $step 'status' '') -ne 'OK' -or $seconds -le 0) { continue }
         $name = Get-ReportStepTimeKey $step # ** Хлебников С.Ю. 20261120
-        if (-not $history.ContainsKey($name)) { $history[$name] = New-Object System.Collections.Generic.List[int] }
-        $history[$name].Add($seconds)
+        if (-not $history.ContainsKey($name)) { $history[$name] = New-Object 'System.Collections.Generic.List[object]' }
+        $history[$name].Add([pscustomobject]@{ Seconds = $seconds; TestCount = (Get-ReportUnitTestCount $step) })
     }
 }
 $slow = New-Object System.Collections.Generic.List[string]
@@ -1066,8 +1091,18 @@ foreach ($step in $steps) {
     $seconds = [int](Get-JsonProperty $step 'seconds' 0)
     if ([string](Get-JsonProperty $step 'from' '')) { continue }
     if (-not $history.ContainsKey($name) -or $seconds -le 120) { continue }
-    $values = @($history[$name] | Sort-Object)
-    if ($values.Count -lt 2) { continue }
+    $samples = @($history[$name].ToArray())
+    if ($name -match '^Модульн(ые тесты|ый тест\b)') {
+        $currentCount = Get-ReportUnitTestCount $step
+        if ($currentCount -gt 0) {
+            $samples = @($samples | Where-Object {
+                $_.TestCount -gt 0 -and [Math]::Max($_.TestCount, $currentCount) -le (2 * [Math]::Min($_.TestCount, $currentCount))
+            })
+        }
+    }
+    if ($samples.Count -gt 10) { $samples = @($samples | Select-Object -Last 10) }
+    if ($samples.Count -lt 2) { continue }
+    $values = @($samples | ForEach-Object { $_.Seconds } | Sort-Object)
     $middle = [int][Math]::Floor($values.Count / 2)
     $median = $values[$middle]
     if ($values.Count % 2 -eq 0) { $median = [int](($values[$middle - 1] + $values[$middle]) / 2) }

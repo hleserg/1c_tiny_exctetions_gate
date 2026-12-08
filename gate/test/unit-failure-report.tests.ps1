@@ -89,4 +89,93 @@
         Check ($text.Contains('Последние строки журнала:') -and $text.Contains('ТестПередВылетом')) 'в report.txt не попал хвост вложенного unittests\yaxunit.log'
     }
 }
+@{
+    Name = 'report-slow-step-history'
+    Text = 'разбор сравнивает длительность с последними 10 завершёнными прогонами той же базы и сопоставимого числа тестов'
+    Run = {
+        param($Name)
+        $sb = New-Sandbox $Name
+        $runsRoot = Join-Path $sb 'runs'
+        $writeVerdict = {
+            param([string]$RunId, [string]$BaseKey, [string]$Verdict, [array]$Steps)
+            $runDir = (New-Item -ItemType Directory -Path (Join-Path $runsRoot $RunId) -Force).FullName
+            $payload = @{ runId = $RunId; baseKey = $BaseKey; verdict = $Verdict; steps = $Steps }
+            [IO.File]::WriteAllText((Join-Path $runDir 'verdict.json'), ($payload | ConvertTo-Json -Depth 5), $utf8Bom)
+            return $runDir
+        }
+
+        for ($i = 1; $i -le 6; $i++) {
+            $id = '202601{0:D2}-010000' -f $i
+            $null = & $writeVerdict $id 'unit' 'GREEN' @(
+                @{ name = 'Модульные тесты'; status = 'OK'; detail = 'Прошло 20 из 20. Время 55 с.'; seconds = 55 },
+                @{ name = 'Самопроверка после загрузки'; status = 'OK'; detail = 'новых ошибок: 0'; seconds = 100 }
+            )
+        }
+        for ($i = 7; $i -le 12; $i++) {
+            $id = '202601{0:D2}-010000' -f $i
+            $null = & $writeVerdict $id 'unit' 'GREEN' @(
+                @{ name = 'Модульные тесты'; status = 'OK'; detail = 'Прошло 20 из 20. Время 55 с.'; seconds = 55 },
+                @{ name = 'Самопроверка после загрузки'; status = 'OK'; detail = 'новых ошибок: 0'; seconds = 400 }
+            )
+        }
+        for ($i = 13; $i -le 14; $i++) {
+            $id = '202601{0:D2}-010000' -f $i
+            $null = & $writeVerdict $id 'other' 'GREEN' @(
+                @{ name = 'Модульные тесты'; status = 'OK'; detail = 'Прошло 350 из 350. Время 40 с.'; seconds = 40 },
+                @{ name = 'Самопроверка после загрузки'; status = 'OK'; detail = 'новых ошибок: 0'; seconds = 30 }
+            )
+        }
+        $null = & $writeVerdict '20260115-010000' 'unit' 'YELLOW' @(
+            @{ name = 'Модульные тесты'; status = 'WARN'; detail = 'в unit нет расширения YAXUNIT: тесты не прогнаны'; seconds = 12 },
+            @{ name = 'Самопроверка после загрузки'; status = 'WARN'; detail = 'отключена в настройках'; seconds = 5 }
+        )
+        for ($i = 2; $i -le 7; $i++) {
+            $id = '20260115-{0:D2}0000' -f $i
+            $null = & $writeVerdict $id 'unit' 'YELLOW' @(
+                @{ name = 'Самопроверка после загрузки'; status = 'WARN'; detail = 'новых ошибок: 0; записей 120, ошибок всего 0; 1 мин; журнал selfcheck-after.journal.txt. Прогон неполный: сеанс оборвался'; seconds = 35 }
+            )
+        }
+        $utWarns = @(
+            @{ id = '20260116-010000'; sec = 650; scStatus = 'WARN'; scDetail = 'новых ошибок: 0; снимков 10, изменились 1' },
+            @{ id = '20260117-010000'; sec = 700; scStatus = 'WARN'; scDetail = 'новых ошибок: 0; снимков 10, изменились 1' },
+            @{ id = '20260118-010000'; sec = 750; scStatus = 'WARN'; scDetail = 'новых ошибок: 0; снимков 10, изменились 1' }
+        )
+        foreach ($w in $utWarns) {
+            $null = & $writeVerdict $w.id 'unit' 'YELLOW' @(
+                @{ name = 'Модульные тесты'; status = 'WARN'; detail = ('Прошло 340 из 340. Тестов из эталона, которых больше нет в каталоге: 10. Время {0} с.' -f $w.sec); seconds = $w.sec },
+                @{ name = 'Самопроверка после загрузки'; status = $w.scStatus; detail = $w.scDetail; seconds = 400 }
+            )
+        }
+        $null = & $writeVerdict '20260119-010000' 'unit' 'GREEN' @(
+            @{ name = 'Самопроверка после загрузки'; status = 'OK'; detail = 'новых ошибок: 0'; seconds = 400 }
+        )
+
+        $dir = & $writeVerdict '20260120-120000' 'unit' 'YELLOW' @(
+            @{ name = 'Модульные тесты'; status = 'WARN'; detail = 'Прошло 369 из 369. Тестов из эталона, которых больше нет в каталоге: 10. Время 830 с.'; seconds = 830 },
+            @{ name = 'Самопроверка после загрузки'; status = 'OK'; detail = 'новых ошибок: 0'; seconds = 500 }
+        )
+        $reportScript = Join-Path $sb 'report.ps1'
+        $reportFile = Join-Path $dir 'report.txt'
+        & $reportScript -RunDir $dir -Quiet
+        $text = [IO.File]::ReadAllText($reportFile, $utf8)
+        Check (-not $text.Contains('Дольше обычного') -and -not $text.Contains('Шаги шли заметно дольше обычного')) 'ложное срабатывание «Дольше обычного» на сопоставимом полном наборе тестов'
+
+        $null = & $writeVerdict '20260120-120000' 'unit' 'YELLOW' @(
+            @{ name = 'Модульные тесты'; status = 'WARN'; detail = 'Прошло 369 из 369. Тестов из эталона, которых больше нет в каталоге: 10. Время 1500 с.'; seconds = 1500 },
+            @{ name = 'Самопроверка после загрузки'; status = 'OK'; detail = 'новых ошибок: 0'; seconds = 500 }
+        )
+        & $reportScript -RunDir $dir -Quiet
+        $text = [IO.File]::ReadAllText($reportFile, $utf8)
+        Check ($text.Contains('Дольше обычного: Модульные тесты') -and $text.Contains('Модульные тесты: 1500 с, обычно 700 с (по 3 прогонам)')) 'реальное замедление модульных тестов не определилось по 3 полным прогонам'
+        Check (-not $text.Contains('Самопроверка после загрузки:')) 'шаг без замедления попал в список медленных'
+
+        $null = & $writeVerdict '20260120-120000' 'unit' 'YELLOW' @(
+            @{ name = 'Модульные тесты'; status = 'WARN'; detail = 'Прошло 369 из 369. Тестов из эталона, которых больше нет в каталоге: 10. Время 830 с.'; seconds = 830 },
+            @{ name = 'Самопроверка после загрузки'; status = 'OK'; detail = 'новых ошибок: 0'; seconds = 900 }
+        )
+        & $reportScript -RunDir $dir -Quiet
+        $text = [IO.File]::ReadAllText($reportFile, $utf8)
+        Check ($text.Contains('Дольше обычного: Самопроверка после загрузки') -and $text.Contains('Самопроверка после загрузки: 900 с, обычно 400 с (по 10 прогонам)')) 'для обычных шагов не сработало скользящее окно из последних 10 прогонов'
+    }
+}
 )
