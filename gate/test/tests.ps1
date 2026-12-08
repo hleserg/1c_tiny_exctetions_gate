@@ -9311,6 +9311,7 @@ $tests = @($tests) + @(. (Join-Path $here 'operation-report.tests.ps1'))
 $tests = @($tests) + @(. (Join-Path $here 'unit-failure-report.tests.ps1'))
 $tests = @($tests) + @(. (Join-Path $here 'run-error-guidance.tests.ps1'))
 $tests = @($tests) + @(. (Join-Path $here 'operator-support.tests.ps1'))
+$tests = @($tests) + @(. (Join-Path $here 'stats.tests.ps1'))
 foreach ($suite in 'telemetry-legacy','telemetry-sender','telemetry-ui','telemetry-entry','telemetry-other') {
     $tests = @($tests) + @(. (Join-Path $here ($suite + '.tests.ps1')))
 }
