@@ -110,3 +110,39 @@ try {
         Check (($ends.answer -join ',') -ceq 'answered,interrupted') 'причины окончания ожидания в консоли неверны'
     }
 }
+
+@{
+    Name = 'telemetry-ui-stage-and-diagnostic'
+    Text = 'Get-UiTelemetryStage различает новые шаги, а Write-UiTelemetryResult передаёт diagnostic без утечки $Problem'
+    Run = {
+        param($Name)
+        $sb = New-Sandbox $Name
+        $dir = [IO.Directory]::CreateDirectory((Join-Path $sb 'events'))
+        $GateOperation = [pscustomobject]@{Dir=$dir.FullName;Name='run';Next=0;LastTitle='';FinalStatus='';TelemetryExtensionNames=@('Модуль_А')}
+        . (Join-Path $sb 'operations.ps1')
+        . (Join-Path $sb 'ui.ps1')
+        $expected = @{
+            'Обмены: до и после' = 'Обмены: до и после'
+            'Время ключевых операций' = 'Время ключевых операций'
+            'Зависимости действий' = 'Зависимости действий'
+            'История загрузок' = 'История загрузок'
+            'Проверки конфигуратором' = 'Проверки конфигуратором'
+            'Остальные проверки конфигуратором' = 'Остальные проверки конфигуратором'
+            'Сборка обработок гейта' = 'Сборка обработок гейта'
+            'Проверить копию Модуль_А' = 'Проверка резервной копии'
+            'Тесты: выгрузить Тесты' = 'Выгрузка тестов'
+        }
+        foreach ($inputTitle in $expected.Keys) {
+            $actual = Get-UiTelemetryStage $inputTitle
+            Check ($actual -ceq $expected[$inputTitle]) ("для '$inputTitle' ждали '$($expected[$inputTitle])', получили '$actual'")
+        }
+        $diag = @{ kind='exchange'; code='broken'; counts=@{ broken=1 }; items=@('Бухгалтерия|Документ.Пример|11111111-2222-3333-4444-555555555555') }
+        Write-UiTelemetryResult -Title 'Обмены: до и после' -Status 'FAIL' -Seconds 3 -Diagnostic $diag
+        Write-UiOperationResult -Title 'Время ключевых операций' -Status 'WARN' -Seconds 2 -Problem 'PRIVATE-problem-text'
+        $rows = @(Get-ChildItem -LiteralPath $dir.FullName -Filter '*.json' | Sort-Object Name | ForEach-Object { [IO.File]::ReadAllText($_.FullName) })
+        Check (($rows -join '') -notmatch 'PRIVATE-problem-text') 'текст $Problem утек в телеметрию'
+        $events = @($rows | ForEach-Object { $_ | ConvertFrom-Json })
+        $failEv = @($events | Where-Object event -eq 'fail')
+        Check ($failEv.Count -eq 1 -and $failEv[0].title -ceq 'Обмены: до и после' -and $failEv[0].diagnostic.code -ceq 'broken') 'Write-UiTelemetryResult потерял заголовок или diagnostic'
+    }
+}

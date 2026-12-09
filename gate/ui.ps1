@@ -86,6 +86,15 @@ function Send-UiEvent {
 function Get-UiTelemetryStage {
     param([string]$Title)
     switch -Regex ($Title) {
+        '^Обмены: до и после' { return 'Обмены: до и после' }
+        '^Время ключевых операций' { return 'Время ключевых операций' }
+        '^Зависимости действий' { return 'Зависимости действий' }
+        '^История загрузок' { return 'История загрузок' }
+        '^Остальные проверки конфигуратором' { return 'Остальные проверки конфигуратором' }
+        '^Проверки конфигуратором' { return 'Проверки конфигуратором' }
+        '^Сборка обработок гейта' { return 'Сборка обработок гейта' }
+        '^Проверить копию ' { return 'Проверка резервной копии' }
+        '^Тесты: выгрузить' { return 'Выгрузка тестов' }
         '^Подготовка (рабочей )?базы' { return 'Подготовка базы' }
         '^Проверка базы перед продолжением' { return 'Проверка базы перед продолжением' }
         '^Сохранить текущее|^Резервная копия' { return 'Резервная копия' }
@@ -183,7 +192,7 @@ function Get-UiTelemetryStep {
 }
 
 function Write-UiTelemetryResult {
-    param([string]$Title, [string]$Status, [double]$Seconds, [hashtable]$UnitTests)
+    param([string]$Title, [string]$Status, [double]$Seconds, [hashtable]$UnitTests, $Diagnostic = $null)
     if (-not $script:UiOperation -or $Status -notin @('OK','WARN','FAIL','SKIP')) { return }
     $fields = Get-UiTelemetryStep $Title
     $fields.elapsedSeconds = [int][Math]::Floor($Seconds)
@@ -191,6 +200,7 @@ function Write-UiTelemetryResult {
     $fields.seconds = $fields.elapsedSeconds
     $fields.status = $Status.ToUpperInvariant()
     if ($UnitTests) { $fields.unitTests = $UnitTests }
+    if ($null -ne $Diagnostic) { $fields.diagnostic = $Diagnostic }
     Write-OperationEvent $script:UiOperation 'step' $fields
     if ($Status -in @('WARN','FAIL')) { Write-OperationEvent $script:UiOperation $Status.ToLowerInvariant() $fields }
 }
