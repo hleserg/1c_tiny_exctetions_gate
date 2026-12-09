@@ -2738,12 +2738,16 @@ else {
 
 # Главная защита: этот скрипт загружает расширения и обновляет конфигурацию базы данных.
 $baseNameToCheck = $baseKey
-if ($baseNameToCheck -notmatch $TestBasePattern) {
-    throw "База «$baseNameToCheck» не похожа на тестовую. Проверь Server и Base (или File) в $configPath и выбери тестовую копию. Подключение остановлено до запуска 1С."
-}
 $forbidden = @(Get-Setting $cfg 'ForbiddenBases' @() | Where-Object { $_ })
 foreach ($name in $forbidden) {
-    if ($baseNameToCheck -ieq $name) { throw "База «$baseNameToCheck» в списке запрещённых (ForbiddenBases). Выбери разрешённую тестовую копию в $configPath. Подключение остановлено до запуска 1С." }
+    if ($baseNameToCheck -ieq ([string]$name).Trim()) { throw "База «$baseNameToCheck» в списке запрещённых (ForbiddenBases). Выбери разрешённую тестовую копию в $configPath. Подключение остановлено до запуска 1С." }
+}
+$prodBaseCheck = ([string](Get-Setting $cfg 'ProdBase' '')).Trim()
+if ($prodBaseCheck -and ($baseNameToCheck -ieq $prodBaseCheck)) {
+    throw "База «$baseNameToCheck» указана как рабочая (ProdBase) и не может использоваться как тестовая. Подключение остановлено до запуска 1С."
+}
+if (-not (Test-GateAllowedTestBaseName -BaseName $baseNameToCheck -Config $cfg -Pattern $TestBasePattern)) {
+    throw "База «$baseNameToCheck» не похожа на тестовую и не указана в AllowedTestBases. Проверь Server и Base (или File) в $configPath и выбери тестовую копию. Подключение остановлено до запуска 1С."
 }
 
 $binDir = [string](Get-Setting $cfg 'V8Bin' '')
@@ -8068,10 +8072,12 @@ function Connect-TestBaseAgent {
     # запрещённые и нетестовые базы отсечены при запуске, но здесь гейт трогает сеансы и свойства базы.
     # Возвращает Connector, Agent, кластеры, в которые пустило, и тексты ошибок.
     $targetBase = $script:Base
-    if ($targetBase -notmatch $TestBasePattern) { throw "Агент сервера: база «$targetBase» не похожа на тестовую." }
     foreach ($name in @(Get-Setting $cfg 'ForbiddenBases' @() | Where-Object { $_ })) {
-        if ($targetBase -ieq $name) { throw "Агент сервера: база «$targetBase» в списке запрещённых." }
+        if ($targetBase -ieq ([string]$name).Trim()) { throw "Агент сервера: база «$targetBase» в списке запрещённых." }
     }
+    $prodBaseCheck = ([string](Get-Setting $cfg 'ProdBase' '')).Trim()
+    if ($prodBaseCheck -and ($targetBase -ieq $prodBaseCheck)) { throw "Агент сервера: база «$targetBase» указана как рабочая (ProdBase)." }
+    if (-not (Test-GateAllowedTestBaseName -BaseName $targetBase -Config $cfg -Pattern $TestBasePattern)) { throw "Агент сервера: база «$targetBase» не похожа на тестовую и не указана в AllowedTestBases." }
     $link = [pscustomobject]@{
         Connector       = $null
         Agent           = $null

@@ -1252,13 +1252,19 @@ if (-not $script:ProdBase) {
     }
 }
 
-# Защита от перепутанных баз. Тестовая должна быть похожа на тестовую, рабочая - нет; рабочая обязана стоять
-# в ForbiddenBases: тогда гейт её не тронет.
-if ($script:TempBase -notmatch $TestBasePattern) { throw "Тестовая база «$($script:TempBase)» не похожа на тестовую." }
+# Защита от перепутанных баз. Тестовая должна быть похожа на тестовую (или явно в AllowedTestBases), рабочая - нет;
+# рабочая обязана стоять в ForbiddenBases и не может входить в AllowedTestBases: тогда гейт её не тронет.
 if ($script:ProdBase -ieq $script:TempBase) { throw 'ProdBase и Base - одна и та же база.' }
-if ($script:ProdBase -match $TestBasePattern) { throw "Рабочая база «$($script:ProdBase)» похожа по имени на тестовую: проверь ProdBase." }
 $forbidden = @(Get-Setting $cfg 'ForbiddenBases' @() | Where-Object { $_ })
-if (@($forbidden | Where-Object { [string]$_ -ieq $script:ProdBase }).Count -eq 0) {
+foreach ($name in $forbidden) {
+    if ($script:TempBase -ieq ([string]$name).Trim()) { throw "Тестовая база «$($script:TempBase)» в списке запрещённых (ForbiddenBases)." }
+}
+if (-not (Test-GateAllowedTestBaseName -BaseName $script:TempBase -Config $cfg -Pattern $TestBasePattern)) { throw "Тестовая база «$($script:TempBase)» не похожа на тестовую и не указана в AllowedTestBases." }
+if ($script:ProdBase -match $TestBasePattern) { throw "Рабочая база «$($script:ProdBase)» похожа по имени на тестовую: проверь ProdBase." }
+foreach ($allowed in @(Get-Setting $cfg 'AllowedTestBases' @() | Where-Object { $_ })) {
+    if ($script:ProdBase -ieq ([string]$allowed).Trim()) { throw "Рабочая база «$($script:ProdBase)» указана в AllowedTestBases: проверь настройки." }
+}
+if (@($forbidden | Where-Object { ([string]$_).Trim() -ieq $script:ProdBase }).Count -eq 0) {
     throw "Рабочей базы «$($script:ProdBase)» нет в ForbiddenBases: допиши её туда, иначе её мог бы тронуть гейт."
 }
 # ** Хлебников С.Ю. 20261120 Базы - в шапку ci.exe (событие context): после того как рабочая точно определена.
