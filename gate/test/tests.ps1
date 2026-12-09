@@ -9693,11 +9693,13 @@ exit 0
             $wanted = @('Get-GitTextSha256', 'Get-GitFolderPrint', 'Get-GitDumpComparisonKind', 'Get-GitDumpComparisonText', 'Test-GitDumpComparisonMatch', 'Test-GitProcessingIbcmdMatch')
             $defs = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $wanted -contains $n.Name }, $true) | ForEach-Object { $_.Extent.Text })
             Check ($defs.Count -eq $wanted.Count) ("в deploy.ps1 не найдены все функции ({0} из {1})" -f $defs.Count, $wanted.Count)
-            $mod = New-Module -ArgumentList ($defs -join "`n"), (Join-Path $ciRoot 'github.ps1') -ScriptBlock {
-                param($code, $ghScript)
+            $mod = New-Module -ArgumentList ($defs -join "`n"), (Join-Path $ciRoot 'github.ps1'), (Join-Path $ciRoot 'meta-ib.ps1') -ScriptBlock {
+                param($code, $ghScript, $metaIbScript)
                 . $ghScript
+                . $metaIbScript
                 Invoke-Expression $code
                 function Write-RunLog { param([string]$Message) }
+                function Write-Line { param([string]$Text, [string]$Color = '') }
                 function Test-UiStop { }
                 Export-ModuleMember -Function *
             }
@@ -9739,21 +9741,31 @@ exit 0
                     param($Setup, $CommitFiles, $Local, $LocalShas, $Utf8Bom)
                     $script:Root = (Split-Path -Parent $Setup.Work)
                     $script:V8 = 'C:\fake\1cv8.exe'
+                    $script:IbcmdExe = 'custom\ibcmd.exe'
+                    $script:SeenExplicitPath = ''
+                    $script:SeenImportTitle = ''
+                    $script:SeenExportTitle = ''
                     $script:IbcmdCalls = 0
                     $script:IbcmdFail = $false
                     function Get-GhBlob { param($Gh, [string]$Sha) return $Gh.Blobs[$Sha] }
-                    function Get-GateIbcmdPath { param($V8Exe, $ExplicitPath, $RootDir) return 'C:\fake\ibcmd.exe' }
+                    function Get-GateIbcmdPath {
+                        param($V8Exe, $ExplicitPath, $RootDir)
+                        $script:SeenExplicitPath = [string]$ExplicitPath
+                        return 'C:\fake\ibcmd.exe'
+                    }
                     function Get-GateMetaIbState { }
                     function Test-EpfXmlNeedsConfigMetadata { param([string]$Path) return $false }
                     function Invoke-IbcmdImportEpf {
-                        param($RootDir, $V8Exe, $XmlPath, $OutFile, $LogPath, [switch]$UseEmptyIb)
+                        param($RootDir, $V8Exe, $XmlPath, $OutFile, $LogPath, [int]$TimeoutSec = 180, [switch]$UseEmptyIb, [string]$IbcmdExe = '', [string]$Title = '')
                         $script:IbcmdCalls++
+                        $script:SeenImportTitle = [string]$Title
                         if ($script:IbcmdFail) { return [pscustomobject]@{ Ok = $false; Reason = 'ibcmd-failed' } }
                         [IO.File]::WriteAllBytes($OutFile, [byte[]]@(1, 2, 3))
                         return [pscustomobject]@{ Ok = $true; OutFile = $OutFile }
                     }
                     function Invoke-IbcmdExportEpf {
-                        param($RootDir, $V8Exe, $File, $OutDir, $LogPath, [switch]$UseEmptyIb)
+                        param($RootDir, $V8Exe, $File, $OutDir, $LogPath, [int]$TimeoutSec = 180, [switch]$UseEmptyIb, [string]$IbcmdExe = '', [string]$Title = '')
+                        $script:SeenExportTitle = [string]$Title
                         New-Item -ItemType Directory -Path (Join-Path $OutDir 'Ext') -Force | Out-Null
                         [IO.File]::WriteAllText((Join-Path $OutDir 'Печать.xml'), '<MetaDataObject><ExternalDataProcessor><Properties><Name>Печать</Name><Canonical>1</Canonical></Properties></ExternalDataProcessor></MetaDataObject>', $Utf8Bom)
                         [IO.File]::WriteAllText((Join-Path $OutDir 'Ext\ObjectModule.bsl'), 'Процедура А() КонецПроцедуры', $Utf8Bom)
@@ -9769,12 +9781,34 @@ exit 0
                     $Setup.Gh.Blobs['blob_other'] = $utf8.GetBytes('Процедура Другая() КонецПроцедуры')
                     $CommitFiles['processings/Печать/Печать/Ext/ObjectModule.bsl'] = 'blob_other'
                     $failSafe = Test-GitProcessingIbcmdMatch -Setup $Setup -Folder 'processings/Печать' -CommitFiles $CommitFiles -Local $Local -LocalShas $LocalShas
-                    return [pscustomobject]@{ Ok1 = $ok1; Ok2 = $ok2; Calls = $callsBeforeFail; Diff = $diff; FailSafe = $failSafe }
+
+                    # Проверяем, что реальный Invoke-GateIbcmd при передаче -Title использует Wait-UiProcess и Write-UiProgress.
+                    $script:UiProgressTitle = ''
+                    $script:UiWaitTitle = ''
+                    $script:UiCompleted = $false
+                    function Write-UiProgress { param([string]$Title, [double]$Elapsed = 0, [double]$Expected = 0) $script:UiProgressTitle = $Title }
+                    function Complete-UiProgress { $script:UiCompleted = $true }
+                    function Register-UiProcess { param($Process) }
+                    function Wait-UiProcess {
+                        param($Process, $Watch, [int]$TimeoutSec, [string]$Title, [double]$Expected = 0)
+                        $script:UiWaitTitle = $Title
+                        return $Process.WaitForExit($TimeoutSec * 1000)
+                    }
+                    $cmdExe = Join-Path $env:SystemRoot 'System32\cmd.exe'
+                    $ibRun = Invoke-GateIbcmd -IbcmdExe $cmdExe -Arguments @('/c', 'exit', '0') -TimeoutSec 15 -Title 'Проверка прогресса ibcmd'
+                    return [pscustomobject]@{
+                        Ok1 = $ok1; Ok2 = $ok2; Calls = $callsBeforeFail; Diff = $diff; FailSafe = $failSafe
+                        ExplicitPath = $script:SeenExplicitPath; ImportTitle = $script:SeenImportTitle; ExportTitle = $script:SeenExportTitle
+                        UiProgressTitle = $script:UiProgressTitle; UiWaitTitle = $script:UiWaitTitle; UiCompleted = $script:UiCompleted; IbExit = $ibRun.ExitCode
+                    }
                 } $setup $commitFiles $local $localShas $utf8Bom
                 Check ($res.Ok1 -and $res.Ok2) 'каноническая сверка ibcmd не подтвердила совпадающую обработку'
                 Check ($res.Calls -eq 1) ("кэш канонической выгрузки не сработал: вызовов {0}, ждали 1" -f $res.Calls)
                 Check (-not $res.Diff) 'при реальном изменении модуля каноническая сверка вернула true'
                 Check (-not $res.FailSafe) 'при сбое ibcmd каноническая сверка не вернула false безопасно'
+                Check ($res.ExplicitPath -ceq 'custom\ibcmd.exe') ("в Get-GateIbcmdPath передан неверный путь IbcmdExe: '{0}'" -f $res.ExplicitPath)
+                Check ($res.ImportTitle -match 'Печать' -and $res.ExportTitle -match 'Печать') 'при канонической сверке в ibcmd не передано название операции с именем обработки'
+                Check ($res.IbExit -eq 0 -and $res.UiProgressTitle -ceq 'Проверка прогресса ibcmd' -and $res.UiWaitTitle -ceq 'Проверка прогресса ibcmd' -and $res.UiCompleted) 'Invoke-GateIbcmd не использовал Wait-UiProcess/Write-UiProgress при заданном Title'
             }
             finally { Remove-Module $mod -Force -ErrorAction SilentlyContinue }
         }

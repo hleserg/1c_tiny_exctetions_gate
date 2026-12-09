@@ -7312,9 +7312,14 @@ function Test-GitProcessingIbcmdMatch {
     if (-not (Get-Command Get-GateIbcmdPath -ErrorAction SilentlyContinue) -or
         -not (Get-Command Invoke-IbcmdImportEpf -ErrorAction SilentlyContinue) -or
         -not (Get-Command Invoke-IbcmdExportEpf -ErrorAction SilentlyContinue)) { return $false }
+    $useIbcmdVar = Get-Variable -Name UseIbcmdMetaIb -Scope Script -ErrorAction SilentlyContinue
+    if ($null -ne $useIbcmdVar -and -not [bool]$useIbcmdVar.Value) { return $false }
     $v8Path = if (Get-Variable -Name V8 -Scope Script -ErrorAction SilentlyContinue) { [string]$script:V8 } else { '' }
     $rootPath = if (Get-Variable -Name Root -Scope Script -ErrorAction SilentlyContinue) { [string]$script:Root } else { '' }
-    $ibcmdCfg = if ((Get-Variable -Name cfg -Scope Script -ErrorAction SilentlyContinue) -and $null -ne $cfg) { [string](Get-Setting $cfg 'IbcmdPath' '') } else { '' }
+    $ibcmdVar = Get-Variable -Name IbcmdExe -Scope Script -ErrorAction SilentlyContinue
+    $ibcmdCfg = if ($null -ne $ibcmdVar -and -not [string]::IsNullOrWhiteSpace([string]$ibcmdVar.Value)) { [string]$ibcmdVar.Value }
+                elseif ((Get-Variable -Name cfg -Scope Script -ErrorAction SilentlyContinue) -and $null -ne $cfg) { [string](Get-Setting $cfg 'IbcmdExe' '1c-ibcmd\bin\ibcmd.exe') }
+                else { '' }
     $ibcmdExe = Get-GateIbcmdPath -V8Exe $v8Path -ExplicitPath $ibcmdCfg -RootDir $rootPath
     if (-not $ibcmdExe) { return $false }
 
@@ -7381,12 +7386,17 @@ function Test-GitProcessingIbcmdMatch {
             if (Get-Command Test-EpfXmlNeedsConfigMetadata -ErrorAction SilentlyContinue) {
                 $needsMeta = [bool](Test-EpfXmlNeedsConfigMetadata -Path $srcDir)
             }
-            $impRes = Invoke-IbcmdImportEpf -RootDir $rootPath -V8Exe $v8Path -XmlPath $rootXml -OutFile $epfPath -LogPath (Join-Path $tmpDir 'import.log') -UseEmptyIb:(-not $needsMeta) -IbcmdExe $ibcmdExe
+            $timeoutVar = Get-Variable -Name timeoutLoadSec -Scope Script -ErrorAction SilentlyContinue
+            $ibTimeout = if ($null -ne $timeoutVar -and [int]$timeoutVar.Value -gt 0) { [int]$timeoutVar.Value } else { 180 }
+            if (Get-Command Write-Line -ErrorAction SilentlyContinue) {
+                Write-Line ("  каноническая сверка обработки {0} (ibcmd)..." -f $folderName) 'DarkGray'
+            }
+            $impRes = Invoke-IbcmdImportEpf -RootDir $rootPath -V8Exe $v8Path -XmlPath $rootXml -OutFile $epfPath -LogPath (Join-Path $tmpDir 'import.log') -TimeoutSec $ibTimeout -UseEmptyIb:(-not $needsMeta) -IbcmdExe $ibcmdExe -Title ("Собрать {0} (каноническая сверка ibcmd)" -f $folderName)
             if ($null -eq $impRes -or -not $impRes.Ok) {
                 Write-RunLog ("git: канонизация {0} через ibcmd (import) не удалась: {1}" -f $folderName, $(if ($impRes) { $impRes.Reason } else { 'null' }))
                 return $false
             }
-            $expRes = Invoke-IbcmdExportEpf -RootDir $rootPath -V8Exe $v8Path -File $epfPath -OutDir $outDir -LogPath (Join-Path $tmpDir 'export.log') -UseEmptyIb:(-not $needsMeta) -IbcmdExe $ibcmdExe
+            $expRes = Invoke-IbcmdExportEpf -RootDir $rootPath -V8Exe $v8Path -File $epfPath -OutDir $outDir -LogPath (Join-Path $tmpDir 'export.log') -TimeoutSec $ibTimeout -UseEmptyIb:(-not $needsMeta) -IbcmdExe $ibcmdExe -Title ("Выгрузить в файлы {0} (каноническая сверка ibcmd)" -f $folderName)
             if ($null -eq $expRes -or -not $expRes.Ok) {
                 Write-RunLog ("git: канонизация {0} через ibcmd (export) не удалась: {1}" -f $folderName, $(if ($expRes) { $expRes.Reason } else { 'null' }))
                 return $false
