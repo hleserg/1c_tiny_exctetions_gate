@@ -9289,6 +9289,477 @@ if ($env:CI_FAKE_HTTP) {
             $foundRoot = Get-GateIbcmdPath -V8Exe $v8NoIb -RootDir $portableRoot
             Check ($foundRoot -and (Test-Path -LiteralPath $foundRoot -PathType Leaf) -and $foundRoot.EndsWith('\portable-ci\1c-ibcmd\bin\ibcmd.exe', [StringComparison]::OrdinalIgnoreCase)) ("автопоиск 1c-ibcmd\bin\ibcmd.exe в RootDir не сработал: {0}" -f $foundRoot)
         }
+    },
+    @{
+        Name = 'git-dump-comparison-bsl-bom-and-help'
+        Text = 'UTF-8 BOM и CRLF в .bsl, а также форматирование тегов/BOM/CRLF в Ext/Help/*.html не создают ложный PR, а отличия содержимого ловятся'
+        Run = {
+            param($Name)
+            $sb = New-GitSandbox $Name
+            $gh = Get-FakeGh $sb
+            $com = New-ComState -TempProcessings @((New-PrintProcessing '1' $printOld))
+            $dumps = New-GitDumps
+            $boot = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{dumps=$dumps} -Com $com -Answers $gitBootstrapAnswers
+            Check-DeployCommon $boot -LocksExpected $false
+            $base = (Read-GitStateFile $sb).pendingCommit
+
+            $extMod = 'CommonModules/Помощник/Ext/Module.bsl'
+            $extHelp = 'DataProcessors/Панель/Ext/Help/ru.html'
+            $epfHelp = 'processings/Печать/Печать/Ext/Help/ru.html'
+            $bslSrc = "Процедура Привет()`n`tВозврат 1;`nКонецПроцедуры`n"
+            $htmlSrc = "<!DOCTYPE html><html><head></head><body>`r`n<h2>Заголовок</h2>`r`n<ul>`r`n  <li>Пункт 1</li>`r`n  <li>Пункт 2</li>`r`n</ul>`r`n</body></html>`r`n"
+            $head = New-GhCommit -Gh $gh -Parent $base -Changes @(
+                [pscustomobject]@{Path=('extensions/Адаптация/' + $extMod); Bytes=$utf8.GetBytes($bslSrc)},
+                [pscustomobject]@{Path=('extensions/Адаптация/' + $extHelp); Bytes=$utf8.GetBytes($htmlSrc)},
+                [pscustomobject]@{Path=$epfHelp; Bytes=$utf8.GetBytes($htmlSrc)}) -Message 'Модуль без BOM и справка ru.html'
+            Set-GhBranch -Gh $gh -Branch 'main' -Sha $head
+            $stateFile = Join-Path $sb 'git/ext/state.json'
+            $state = Read-GitStateFile $sb
+            $state.commit = $head
+            [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $state), $utf8Bom)
+            [IO.File]::WriteAllText((Join-Path $sb 'run.ps1'), $gitRunStub, $utf8Bom)
+
+            # Конфигуратор 1С при выгрузке добавляет BOM и CRLF (fake1c сам пишет BOM и заменяет LF->CRLF) и склеивает теги в ru.html.
+            $dumps['Адаптация'][$extMod] = $bslSrc
+            $htmlDump = $htmlSrc.Replace("`r`n", "`n").Replace("<ul>`n  <li>", '<ul><li>').Replace("</ul>`n<h2>", '</ul><h2>')
+            $dumps['Адаптация'][$extHelp] = $htmlDump
+            $work = Join-Path $sb 'git/ext/work'
+            $cacheHelp = Join-Path $work $epfHelp
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($cacheHelp))
+            [IO.File]::WriteAllText($cacheHelp, $htmlDump, $utf8Bom)
+
+            $same = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
+            Check ($same.ExitCode -eq 0 -and ($same.Output -match 'загружать нечего')) 'BOM в .bsl или переформатированный ru.html вызвали ложный PR или перезагрузку'
+            $exp = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{dumps=$dumps} -Com $com
+            Check ($exp.ExitCode -eq 0 -and ($exp.Output -match 'выгружать нечего')) 'ручная выгрузка посчитала BOM в .bsl или ru.html правкой'
+
+            # Контроль: реальная правка .bsl и текста внутри ru.html обязаны попасть в PR.
+            $dumps['Адаптация'][$extMod] = $bslSrc.Replace('Возврат 1;', 'Возврат 2;')
+            $realBsl = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
+            Check ($realBsl.ExitCode -eq 0 -and (Read-GitStateFile $sb).pendingCommit -and ($realBsl.Output -match 'Помощник/Ext/Module\.bsl')) 'правка текста .bsl с BOM была пропущена'
+
+            $dumps['Адаптация'][$extMod] = $bslSrc
+            $state = Read-GitStateFile $sb; $state.pendingBranch = ''; $state.pendingCommit = ''; $state.pendingUrl = ''; $state.pendingNumber = 0
+            [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $state -Depth 6), $utf8Bom)
+            $dumps['Адаптация'][$extHelp] = $htmlDump.Replace('Пункт 2', 'Пункт 3')
+            $realHtml = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
+            Check ($realHtml.ExitCode -eq 0 -and (Read-GitStateFile $sb).pendingCommit -and ($realHtml.Output -match 'ru\.html')) 'правка текста внутри ru.html была пропущена'
+        }
+    },
+    @{
+        Name = 'git-dump-comparison-schema-and-form-noise'
+        Text = 'СКД (QuickAccess у SettingsParameterValue, порядок totalField/calculatedField и filter/dataParameters) и пустые ExtendedTooltip в Form.xml не создают ложный PR, а значимые правки ловятся'
+        Run = {
+            param($Name)
+            $sb = New-GitSandbox $Name
+            $gh = Get-FakeGh $sb
+            $com = New-ComState -TempProcessings @((New-PrintProcessing '1' $printOld))
+            $dumps = New-GitDumps
+            $boot = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{dumps=$dumps} -Com $com -Answers $gitBootstrapAnswers
+            Check-DeployCommon $boot -LocksExpected $false
+            $base = (Read-GitStateFile $sb).pendingCommit
+
+            $epfForm = 'processings/Печать/Печать/Forms/Форма/Ext/Form.xml'
+            $epfTemplate = 'processings/Печать/Печать/Templates/Схема/Ext/Template.xml'
+            $formSrc = @'
+<?xml version="1.0" encoding="UTF-8"?>
+<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core">
+	<ChildItems>
+		<CommandBar name="ПанельКампании" id="83">
+			<ChildItems>
+				<Button name="КнопкаСтарт" id="84"/>
+			</ChildItems>
+		</CommandBar>
+	</ChildItems>
+</Form>
+'@
+            $formDump = @'
+<?xml version="1.0" encoding="UTF-8"?>
+<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core">
+	<ChildItems>
+		<CommandBar name="ПанельКампании" id="83">
+			<ExtendedTooltip name="ПанельКампанииРасширеннаяПодсказка" id="154"/>
+			<ChildItems>
+				<Button name="КнопкаСтарт" id="84"/>
+			</ChildItems>
+		</CommandBar>
+	</ChildItems>
+</Form>
+'@
+            $schemaSrc = @'
+<?xml version="1.0" encoding="UTF-8"?>
+<DataCompositionSchema xmlns="http://v8.1c.ru/8.1/data-composition-system/schema" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:dcsset="http://v8.1c.ru/8.1/data-composition-system/settings" xmlns:dcscor="http://v8.1c.ru/8.1/data-composition-system/core" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+	<totalField>
+		<dataPath>Итог1</dataPath>
+		<expression>Сумма(Количество)</expression>
+	</totalField>
+	<calculatedField>
+		<dataPath>Итог1</dataPath>
+		<expression>Количество</expression>
+	</calculatedField>
+	<settingsVariant>
+		<dcsset:settings>
+			<dcsset:dataParameters>
+				<dcscor:item xsi:type="dcsset:SettingsParameterValue">
+					<dcscor:parameter>Период</dcscor:parameter>
+					<dcscor:value xsi:type="xs:decimal">7</dcscor:value>
+					<dcsset:viewMode>QuickAccess</dcsset:viewMode>
+					<dcsset:userSettingID>a33e847b-5286-49f0-9eff-9b9a13ccbbcf</dcsset:userSettingID>
+				</dcscor:item>
+			</dcsset:dataParameters>
+			<dcsset:filter>
+				<dcsset:item xsi:type="dcsset:FilterItemComparison">
+					<dcsset:left xsi:type="dcscor:Field">Активен</dcsset:left>
+					<dcsset:comparisonType>Equal</dcsset:comparisonType>
+					<dcsset:right xsi:type="xs:boolean">true</dcsset:right>
+					<dcsset:viewMode>QuickAccess</dcsset:viewMode>
+					<dcsset:userSettingID>05df73bb-d787-46ba-a13e-46f6584bad2a</dcsset:userSettingID>
+				</dcsset:item>
+			</dcsset:filter>
+		</dcsset:settings>
+	</settingsVariant>
+</DataCompositionSchema>
+'@
+            $schemaDump = @'
+<?xml version="1.0" encoding="UTF-8"?>
+<DataCompositionSchema xmlns="http://v8.1c.ru/8.1/data-composition-system/schema" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:dcsset="http://v8.1c.ru/8.1/data-composition-system/settings" xmlns:dcscor="http://v8.1c.ru/8.1/data-composition-system/core" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+	<calculatedField>
+		<dataPath>Итог1</dataPath>
+		<expression>Количество</expression>
+	</calculatedField>
+	<totalField>
+		<dataPath>Итог1</dataPath>
+		<expression>Сумма(Количество)</expression>
+	</totalField>
+	<settingsVariant>
+		<dcsset:settings>
+			<dcsset:filter>
+				<dcsset:item xsi:type="dcsset:FilterItemComparison">
+					<dcsset:left xsi:type="dcscor:Field">Активен</dcsset:left>
+					<dcsset:comparisonType>Equal</dcsset:comparisonType>
+					<dcsset:right xsi:type="xs:boolean">true</dcsset:right>
+					<dcsset:userSettingID>05df73bb-d787-46ba-a13e-46f6584bad2a</dcsset:userSettingID>
+				</dcsset:item>
+			</dcsset:filter>
+			<dcsset:dataParameters>
+				<dcscor:item xsi:type="dcsset:SettingsParameterValue">
+					<dcscor:parameter>Период</dcscor:parameter>
+					<dcscor:value xsi:type="xs:decimal">7</dcscor:value>
+					<dcsset:userSettingID>a33e847b-5286-49f0-9eff-9b9a13ccbbcf</dcsset:userSettingID>
+				</dcscor:item>
+			</dcsset:dataParameters>
+		</dcsset:settings>
+	</settingsVariant>
+</DataCompositionSchema>
+'@
+            $head = New-GhCommit -Gh $gh -Parent $base -Changes @(
+                [pscustomobject]@{Path=$epfForm; Bytes=$utf8.GetBytes($formSrc)},
+                [pscustomobject]@{Path=$epfTemplate; Bytes=$utf8.GetBytes($schemaSrc)}) -Message 'Форма и СКД исходник'
+            Set-GhBranch -Gh $gh -Branch 'main' -Sha $head
+            $stateFile = Join-Path $sb 'git/ext/state.json'
+            $state = Read-GitStateFile $sb
+            $state.commit = $head
+            [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $state), $utf8Bom)
+            [IO.File]::WriteAllText((Join-Path $sb 'run.ps1'), $gitRunStub, $utf8Bom)
+            $work = Join-Path $sb 'git/ext/work'
+            $cacheForm = Join-Path $work $epfForm
+            $cacheSchema = Join-Path $work $epfTemplate
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($cacheForm))
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($cacheSchema))
+            [IO.File]::WriteAllText($cacheForm, $formDump, $utf8Bom)
+            [IO.File]::WriteAllText($cacheSchema, $schemaDump, $utf8Bom)
+
+            $same = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
+            Check ($same.ExitCode -eq 0 -and ($same.Output -match 'загружать нечего')) 'шум СКД/ExtendedTooltip вызвал ложный PR или перезагрузку'
+
+            # Контроль: непустой ExtendedTooltip (с <Title>) и правка параметра СКД обязаны попасть в PR.
+            [IO.File]::WriteAllText($cacheForm, $formDump.Replace('<ExtendedTooltip name="ПанельКампанииРасширеннаяПодсказка" id="154"/>', '<ExtendedTooltip name="ПанельКампанииРасширеннаяПодсказка" id="154"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Подсказка</v8:content></v8:item></Title></ExtendedTooltip>'), $utf8Bom)
+            $realTooltip = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
+            Check ($realTooltip.ExitCode -eq 0 -and (Read-GitStateFile $sb).pendingCommit -and ($realTooltip.Output -match 'Form\.xml')) 'непустой ExtendedTooltip был пропущен'
+
+            [IO.File]::WriteAllText($cacheForm, $formDump, $utf8Bom)
+            $state = Read-GitStateFile $sb; $state.pendingBranch = ''; $state.pendingCommit = ''; $state.pendingUrl = ''; $state.pendingNumber = 0
+            [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $state -Depth 6), $utf8Bom)
+            [IO.File]::WriteAllText($cacheSchema, $schemaDump.Replace('<dcscor:value xsi:type="xs:decimal">7</dcscor:value>', '<dcscor:value xsi:type="xs:decimal">14</dcscor:value>'), $utf8Bom)
+            $realParam = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
+            Check ($realParam.ExitCode -eq 0 -and (Read-GitStateFile $sb).pendingCommit -and ($realParam.Output -match 'Template\.xml')) 'правка значения параметра СКД была пропущена'
+        }
+    },
+    @{
+        Name = 'git-sync-loaded-from-runs-and-stop'
+        Text = 'Гейт восстанавливает квитанции loadedExtensions/loadedProcessings из verdict.json незакрытого прогона (вкл. fileHash из registeredCard) и сохраняет квитанции до остановки по Test-UiStop, но игнорирует откаченные прогоны и ловит ручную правку'
+        Run = {
+            param($Name)
+            $sb = New-GitSandbox $Name
+            $gh = Get-FakeGh $sb
+            $procV1 = New-PrintProcessing '1' $printOld
+            $procV2 = New-PrintProcessing '2' $printNew
+            $com = New-ComState -TempHash 'HashExtV1==' -TempProcessings @($procV1)
+            $dumps = New-GitDumps
+            $extMod = 'CommonModules/АГБ_Общий/Ext/Module.bsl'
+            $boot = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{dumps=$dumps} -Com $com -Answers $gitBootstrapAnswers
+            Check-DeployCommon $boot -LocksExpected $false
+            $base = (Read-GitStateFile $sb).pendingCommit
+
+            $epfModule = 'processings/Печать/Печать/Ext/ObjectModule.bsl'
+            $epfHelp = 'processings/Печать/Печать/Ext/Help/ru.html'
+            $v2Commit = New-GhCommit -Gh $gh -Parent $base -Changes @(
+                [pscustomobject]@{Path=('extensions/Адаптация/' + $extMod); Bytes=$utf8.GetBytes(([string][char]0xFEFF) + 'Процедура V2() КонецПроцедуры')},
+                [pscustomobject]@{Path=$epfModule; Bytes=$utf8.GetBytes($printNew)},
+                [pscustomobject]@{Path=$epfHelp; Bytes=$utf8.GetBytes("<html><body><p>Справка</p></body></html>")}) -Message 'v2 в main'
+            Set-GhBranch -Gh $gh -Branch 'main' -Sha $v2Commit
+
+            $sha256 = [System.Security.Cryptography.SHA256]::Create()
+            $v2Hash = -join @($sha256.ComputeHash($utf8.GetBytes($procV2.content)) | ForEach-Object { $_.ToString('x2') })
+            $sha256.Dispose()
+            $manifestArr = ConvertFrom-Json ([Text.Encoding]::UTF8.GetString((Get-GhBlob -Gh $gh -Sha (Get-GhFiles -Gh $gh -Commit $base)['processings/manifest.json'])).TrimStart([char]0xFEFF))
+            $procRef = [string]$manifestArr[0].ref
+
+            # Сценарий 1: прогон в runs/ оборвался на вопросе оператору (kitDecision='', loadedSha256='', есть registeredCard и checkedState.extensions.hash).
+            $runId = '20261209-044444'
+            $runDir = Join-Path $sb ('runs\' + $runId)
+            New-Item -ItemType Directory -Path $runDir -Force | Out-Null
+            $regCard = @{ objectName = 'Печать'; title = 'Печать актов'; kind = 'Печатная форма'; use = 'Используется'; safeMode = $false; deleted = $false; version = '2'; targets = @(); fileHash = ('sha256:' + $v2Hash); folder = 'Печать'; ref = $procRef } | ConvertTo-Json -Compress
+            $verdictObj = @{
+                runId = $runId; baseKey = 'erp_temp_test'; verdict = 'YELLOW'; kitSource = ('git owner/ext@' + $v2Commit); kitDecision = ''
+                kitItems = @(@{ name = 'Адаптация'; loaded = $true; touched = $true })
+                kitProcessings = @(@{ name = 'Печать'; folder = 'Печать'; ref = $procRef; newVersion = '2'; loaded = $true; touched = $true; loadedSha256 = ''; registeredCard = $regCard })
+                checkedState = @{ ok = $true; extensions = @{ 'Адаптация' = @{ version = '2'; hash = 'HashExtV2==' } } }
+            }
+            [IO.File]::WriteAllText((Join-Path $runDir 'verdict.json'), (ConvertTo-Json -InputObject $verdictObj -Depth 8), $utf8Bom)
+
+            # В temp стоят именно эти загруженные объекты, но при выгрузке у них другой XML/неизвестные отличия, а state.json застрял на base.
+            $comV2 = New-ComState -TempHash 'HashExtV2==' -TempProcessings @($procV2)
+            $dumpsV2 = New-GitDumps -Adapt 'Процедура V2_НеизвестныйШум() КонецПроцедуры'
+            $work = Join-Path $sb 'git/ext/work'
+            $cacheMod = Join-Path $work $epfModule
+            $cacheHelp = Join-Path $work $epfHelp
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($cacheHelp))
+            [IO.File]::WriteAllText($cacheMod, $printNew + "`n// шум", $utf8)
+            [IO.File]::WriteAllText($cacheHelp, '<html><body><p>Шум</p></body></html>', $utf8Bom)
+            $sha256b = [System.Security.Cryptography.SHA256]::Create()
+            $v2BitHash = [System.BitConverter]::ToString($sha256b.ComputeHash($utf8.GetBytes($procV2.content)))
+            $sha256b.Dispose()
+            [IO.File]::WriteAllText((Join-Path $work 'processings.cache.json'), (ConvertTo-Json @{ 'Печать' = ($v2BitHash + '|' + (Join-Path (Join-Path $sb 'bin') '1cv8.exe')) }), $utf8Bom)
+
+            $st = Read-GitStateFile $sb
+            $st.commit = $base; $st.pendingBranch = ''; $st.pendingCommit = ''; $st.pendingUrl = ''; $st.pendingNumber = 0
+            [IO.File]::WriteAllText((Join-Path $sb 'git/ext/state.json'), (ConvertTo-Json $st -Depth 6), $utf8Bom)
+
+            [IO.File]::WriteAllText((Join-Path $sb 'run.ps1'), $gitRunStub, $utf8Bom)
+            $imp = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumpsV2} -Com $comV2
+            Check-DeployCommon $imp -LocksExpected $false
+            $stAfter = Read-GitStateFile $sb
+            Check ($imp.ExitCode -eq 0 -and ($imp.Output -match 'загружать нечего') -and -not $stAfter.pendingCommit -and $stAfter.commit -eq $v2Commit) 'квитанции из runs/*/verdict.json не восстановились и возник ложный PR'
+
+            # Контроль: при изменении HashSum в базе ручная правка обязана попасть в PR даже при наличии квитанции в runs/.
+            $comManual = New-ComState -TempHash 'HashExtManual==' -TempProcessings @($procV2)
+            $dumpsManual = New-GitDumps -Adapt 'Процедура РучнаяПравка() КонецПроцедуры'
+            $drift = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumpsManual} -Com $comManual
+            Check ($drift.ExitCode -eq 0 -and (Read-GitStateFile $sb).pendingCommit -and ($drift.Output -match 'АГБ_Общий')) 'при смене HashSum квитанция скрыла реальную правку'
+
+            # Сценарий 2: откаченный прогон (rollback_*.log) не должен восстанавливать квитанции.
+            $sbRb = New-GitSandbox ($Name + '-rb')
+            $ghRb = Get-FakeGh $sbRb
+            $bootRb = Invoke-Script -Sandbox $sbRb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{dumps=$dumps} -Com $com -Answers $gitBootstrapAnswers
+            Check-DeployCommon $bootRb -LocksExpected $false
+            $baseRb = (Read-GitStateFile $sbRb).pendingCommit
+            $v2Rb = New-GhCommit -Gh $ghRb -Parent $baseRb -Changes @([pscustomobject]@{Path=('extensions/Адаптация/' + $extMod); Bytes=$utf8.GetBytes(([string][char]0xFEFF) + 'Процедура V2() КонецПроцедуры')}) -Message 'v2'
+            Set-GhBranch -Gh $ghRb -Branch 'main' -Sha $v2Rb
+            $rbDir = Join-Path $sbRb 'runs\20261209-050000'
+            New-Item -ItemType Directory -Path $rbDir -Force | Out-Null
+            [IO.File]::WriteAllText((Join-Path $rbDir 'rollback_1.log'), 'rollback', $utf8Bom)
+            $verdictRb = @{ runId = '20261209-050000'; baseKey = 'erp_temp_test'; verdict = 'RED'; kitSource = ('git owner/ext@' + $v2Rb); kitDecision = ''; kitItems = @(@{ name = 'Адаптация'; loaded = $true; touched = $true }); kitProcessings = @(); checkedState = @{ ok = $true; extensions = @{ 'Адаптация' = @{ hash = 'HashExtV2==' } } } }
+            [IO.File]::WriteAllText((Join-Path $rbDir 'verdict.json'), (ConvertTo-Json -InputObject $verdictRb -Depth 8), $utf8Bom)
+            $stRb = Read-GitStateFile $sbRb; $stRb.commit = $baseRb; $stRb.pendingBranch = ''; $stRb.pendingCommit = ''; $stRb.pendingUrl = ''; $stRb.pendingNumber = 0
+            [IO.File]::WriteAllText((Join-Path $sbRb 'git/ext/state.json'), (ConvertTo-Json $stRb -Depth 6), $utf8Bom)
+            $driftRb = Invoke-Script -Sandbox $sbRb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumpsV2} -Com $comV2
+            Check ($driftRb.ExitCode -eq 0 -and (Read-GitStateFile $sbRb).pendingCommit) 'откаченный прогон с rollback_1.log ошибочно восстановил квитанцию'
+
+            # Сценарий 3: если оператор нажал «Стоп» пока дочерний run.ps1 уже завершил загрузку без отката, квитанции успевают сохраниться до Test-UiStop.
+            $sbStop = New-GitSandbox ($Name + '-stop')
+            $ghStop = Get-FakeGh $sbStop
+            $bootStop = Invoke-Script -Sandbox $sbStop -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{dumps=$dumps} -Com $com -Answers $gitBootstrapAnswers
+            Check-DeployCommon $bootStop -LocksExpected $false
+            $baseStop = (Read-GitStateFile $sbStop).pendingCommit
+            $v2Stop = New-GhCommit -Gh $ghStop -Parent $baseStop -Changes @([pscustomobject]@{Path=('extensions/Адаптация/' + $extMod); Bytes=$utf8.GetBytes(([string][char]0xFEFF) + 'Процедура V2() КонецПроцедуры')}) -Message 'v2-stop'
+            Set-GhBranch -Gh $ghStop -Branch 'main' -Sha $v2Stop
+            $stStopInit = Read-GitStateFile $sbStop
+            $stStopInit.commit = $baseStop; $stStopInit.pendingBranch = ''; $stStopInit.pendingCommit = ''; $stStopInit.pendingUrl = ''; $stStopInit.pendingNumber = 0
+            [IO.File]::WriteAllText((Join-Path $sbStop 'git/ext/state.json'), (ConvertTo-Json $stStopInit -Depth 6), $utf8Bom)
+            $stopRunStub = @'
+param([string]$Kit = '', [string]$GitCardWatchFile = '', [string]$KitSource = '', [string]$KitBranch = '', [string]$ActionsDir = '', [string]$Config = '', [string]$UiChannel = '', [string]$OnNotGreen = '', [string]$OnSessions = '')
+$dir = Join-Path $PSScriptRoot ('runs\' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+New-Item -ItemType Directory -Path $dir -Force | Out-Null
+$items = @(@{ name = 'Адаптация'; loadTried = $true; touched = $true; loaded = $true })
+$checked = @{ ok = $true; extensions = @{ 'Адаптация' = @{ version = '2'; hash = 'HashExtV2==' } }; processings = @{} }
+$verdict = @{ baseKey = 'erp_temp_test'; verdict = 'GREEN'; runId = (Split-Path -Leaf $dir); kitDecision = ''; kitItems = $items; kitProcessings = @(); checkedState = $checked }
+[IO.File]::WriteAllText((Join-Path $dir 'verdict.json'), (ConvertTo-Json -InputObject $verdict -Depth 6), (New-Object System.Text.UTF8Encoding($true)))
+if ($UiChannel) {
+    $stopFile = Join-Path $UiChannel 'stop'
+    if (-not (Test-Path -LiteralPath $stopFile)) { [IO.File]::WriteAllText($stopFile, 'stop', (New-Object System.Text.UTF8Encoding($false))) }
+}
+exit 0
+'@
+            [IO.File]::WriteAllText((Join-Path $sbStop 'run.ps1'), $stopRunStub, $utf8Bom)
+            $stopRes = Invoke-Script -Sandbox $sbStop -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
+            Check ($stopRes.ExitCode -ne 0 -and ($stopRes.Output -match 'Загружаю в erp_temp_test')) 'остановка по stop должна прервать deploy.ps1 после запуска прогона'
+            $stStop = Read-GitStateFile $sbStop
+            $recStop = if ($stStop.PSObject.Properties['loadedExtensions'] -and $stStop.loadedExtensions.PSObject.Properties['Адаптация']) { $stStop.loadedExtensions.'Адаптация' } else { $null }
+            Check ($null -ne $recStop -and ([string]$recStop.hash) -ceq 'HashExtV2==' -and ([string]$stStop.commit) -ceq $v2Stop) 'при остановке оператора после завершения дочернего run.ps1 квитанция loadedExtensions не сохранилась до Test-UiStop'
+        }
+    },
+    @{
+        Name = 'git-published-extension-history'
+        Text = 'Сверка всей папки расширения с промежуточным коммитом (Test-GitPublishedExtension) снимает ложный дрифт, когда main ушёл вперёд, а реальные правки поверх промежуточного коммита ловит'
+        Run = {
+            param($Name)
+            $sb = New-GitSandbox $Name
+            $gh = Get-FakeGh $sb
+            $com = New-ComState -TempProcessings @((New-PrintProcessing '1' $printOld))
+            $dumps = New-GitDumps
+            $cfgXmlRel = 'Configuration.xml'
+            $mod1Rel = 'CommonModules/Модуль1/Ext/Module.bsl'
+            $mod2Rel = 'CommonModules/Модуль2/Ext/Module.bsl'
+            $cfgV1 = '<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><Configuration><Properties><Name>Адаптация</Name><Version>1</Version></Properties></Configuration></MetaDataObject>'
+            $cfgV2 = $cfgV1.Replace('<Version>1</Version>', '<Version>2</Version>')
+            $cfgV3 = $cfgV1.Replace('<Version>1</Version>', '<Version>3</Version>')
+            $dumps['Адаптация'][$cfgXmlRel] = $cfgV1
+            $dumps['Адаптация'][$mod1Rel] = 'Процедура М1_V1() КонецПроцедуры'
+            $dumps['Адаптация'][$mod2Rel] = 'Процедура М2_V1() КонецПроцедуры'
+
+            $boot = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{dumps=$dumps} -Com $com -Answers $gitBootstrapAnswers
+            Check-DeployCommon $boot -LocksExpected $false
+            $base = (Read-GitStateFile $sb).pendingCommit
+
+            $middle = New-GhCommit -Gh $gh -Parent $base -Changes @(
+                [pscustomobject]@{Path=('extensions/Адаптация/' + $cfgXmlRel); Bytes=$utf8.GetBytes(([string][char]0xFEFF) + $cfgV2)},
+                [pscustomobject]@{Path=('extensions/Адаптация/' + $mod1Rel); Bytes=$utf8.GetBytes('Процедура М1_V2() КонецПроцедуры')},
+                [pscustomobject]@{Path=('extensions/Адаптация/' + $mod2Rel); Bytes=$utf8.GetBytes('Процедура М2_V2() КонецПроцедуры')}) -Message 'Расширение v2'
+            $head = New-GhCommit -Gh $gh -Parent $middle -Changes @(
+                [pscustomobject]@{Path=('extensions/Адаптация/' + $cfgXmlRel); Bytes=$utf8.GetBytes(([string][char]0xFEFF) + $cfgV3)},
+                [pscustomobject]@{Path=('extensions/Адаптация/' + $mod2Rel); Bytes=$utf8.GetBytes('Процедура М2_V3() КонецПроцедуры')}) -Message 'Расширение v3'
+            Set-GhBranch -Gh $gh -Branch 'main' -Sha $head
+
+            # В temp стоит расширение из промежуточного коммита middle (v2), а state.json остался на base.
+            $dumps['Адаптация'][$cfgXmlRel] = $cfgV2
+            $dumps['Адаптация'][$mod1Rel] = 'Процедура М1_V2() КонецПроцедуры'
+            $dumps['Адаптация'][$mod2Rel] = 'Процедура М2_V2() КонецПроцедуры'
+            [IO.File]::WriteAllText((Join-Path $sb 'run.ps1'), $gitRunStub, $utf8Bom)
+            $stateFile = Join-Path $sb 'git/ext/state.json'
+            $state = Read-GitStateFile $sb; $state.commit = $base
+            [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $state), $utf8Bom)
+
+            $upd = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport' -Fake @{dumps=$dumps} -Com $com -Answers @(
+                @{Kind='confirm'; Header='Загрузить в erp_temp_test из main'; Yes=$true})
+            Check-DeployCommon $upd -LocksExpected $false
+            $stAfter = Read-GitStateFile $sb
+            Check ($upd.ExitCode -eq 0 -and -not $stAfter.pendingCommit -and $stAfter.commit -eq $head) 'промежуточная версия расширения из истории вызвала ложный PR вместо обновления до v3'
+
+            # Контроль: ручная правка поверх промежуточного коммита обязана попасть в PR.
+            $dumps['Адаптация'][$mod1Rel] = 'Процедура М1_РучнаяПравка() КонецПроцедуры'
+            $state = Read-GitStateFile $sb; $state.commit = $base
+            [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $state), $utf8Bom)
+            $realEdit = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
+            Check ($realEdit.ExitCode -eq 0 -and (Read-GitStateFile $sb).pendingCommit -and ($realEdit.Output -match 'Модуль1')) 'реальная правка модуля поверх промежуточного коммита была пропущена'
+        }
+    },
+    @{
+        Name = 'git-processing-ibcmd-canonical-match'
+        Text = 'Test-GitProcessingIbcmdMatch через ibcmd снимает ложный дрифт обработки, кэширует каноническую выгрузку, ловит реальные правки и безопасно деградирует при ошибке ibcmd'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name
+            $tokens = $null; $errs = $null
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $ciRoot 'deploy.ps1'), [ref]$tokens, [ref]$errs)
+            $wanted = @('Get-GitTextSha256', 'Get-GitFolderPrint', 'Get-GitDumpComparisonKind', 'Get-GitDumpComparisonText', 'Test-GitDumpComparisonMatch', 'Test-GitProcessingIbcmdMatch')
+            $defs = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $wanted -contains $n.Name }, $true) | ForEach-Object { $_.Extent.Text })
+            Check ($defs.Count -eq $wanted.Count) ("в deploy.ps1 не найдены все функции ({0} из {1})" -f $defs.Count, $wanted.Count)
+            $mod = New-Module -ArgumentList ($defs -join "`n"), (Join-Path $ciRoot 'github.ps1') -ScriptBlock {
+                param($code, $ghScript)
+                . $ghScript
+                Invoke-Expression $code
+                function Write-RunLog { param([string]$Message) }
+                function Test-UiStop { }
+                Export-ModuleMember -Function *
+            }
+            try {
+                $workDir = Join-Path $sb 'git-work'
+                $localDir = Join-Path $sb 'local-proc'
+                New-Item -ItemType Directory -Path (Join-Path $localDir 'Ext') -Force | Out-Null
+                $localXmlPath = Join-Path $localDir 'Печать.xml'
+                $localModPath = Join-Path $localDir 'Ext\ObjectModule.bsl'
+                [IO.File]::WriteAllText($localXmlPath, '<MetaDataObject><ExternalDataProcessor><Properties><Name>Печать</Name><Canonical>1</Canonical></Properties></ExternalDataProcessor></MetaDataObject>', $utf8Bom)
+                [IO.File]::WriteAllText($localModPath, 'Процедура А() КонецПроцедуры', $utf8Bom)
+
+                $shaObj = [System.Security.Cryptography.SHA1]::Create()
+                $local = @{
+                    'processings/Печать/Печать.xml' = $localXmlPath
+                    'processings/Печать/Печать/Ext/ObjectModule.bsl' = $localModPath
+                }
+                $localShas = @{}
+                foreach ($k in $local.Keys) {
+                    $b = [IO.File]::ReadAllBytes($local[$k])
+                    $hdr = [Text.Encoding]::ASCII.GetBytes("blob $($b.Length)`0")
+                    $buf = New-Object byte[] ($hdr.Length + $b.Length)
+                    [Buffer]::BlockCopy($hdr, 0, $buf, 0, $hdr.Length)
+                    [Buffer]::BlockCopy($b, 0, $buf, $hdr.Length, $b.Length)
+                    $localShas[$k] = -join @($shaObj.ComputeHash($buf) | ForEach-Object { $_.ToString('x2') })
+                }
+                $shaObj.Dispose()
+
+                $remoteBlobs = @{
+                    'blob_src_xml' = $utf8.GetBytes('<MetaDataObject><ExternalDataProcessor><Properties><Name>Печать</Name></Properties></ExternalDataProcessor></MetaDataObject>')
+                    'blob_src_mod' = $utf8.GetBytes('Процедура А() КонецПроцедуры')
+                }
+                $commitFiles = @{
+                    'processings/Печать/Печать.xml' = 'blob_src_xml'
+                    'processings/Печать/Печать/Ext/ObjectModule.bsl' = 'blob_src_mod'
+                }
+                $setup = [pscustomobject]@{ Gh = [pscustomobject]@{ FakeDir = ''; Blobs = $remoteBlobs }; Work = $workDir }
+                $res = & $mod {
+                    param($Setup, $CommitFiles, $Local, $LocalShas, $Utf8Bom)
+                    $script:Root = (Split-Path -Parent $Setup.Work)
+                    $script:V8 = 'C:\fake\1cv8.exe'
+                    $script:IbcmdCalls = 0
+                    $script:IbcmdFail = $false
+                    function Get-GhBlob { param($Gh, [string]$Sha) return $Gh.Blobs[$Sha] }
+                    function Get-GateIbcmdPath { param($V8Exe, $ExplicitPath, $RootDir) return 'C:\fake\ibcmd.exe' }
+                    function Get-GateMetaIbState { }
+                    function Test-EpfXmlNeedsConfigMetadata { param([string]$Path) return $false }
+                    function Invoke-IbcmdImportEpf {
+                        param($RootDir, $V8Exe, $XmlPath, $OutFile, $LogPath, [switch]$UseEmptyIb)
+                        $script:IbcmdCalls++
+                        if ($script:IbcmdFail) { return [pscustomobject]@{ Ok = $false; Reason = 'ibcmd-failed' } }
+                        [IO.File]::WriteAllBytes($OutFile, [byte[]]@(1, 2, 3))
+                        return [pscustomobject]@{ Ok = $true; OutFile = $OutFile }
+                    }
+                    function Invoke-IbcmdExportEpf {
+                        param($RootDir, $V8Exe, $File, $OutDir, $LogPath, [switch]$UseEmptyIb)
+                        New-Item -ItemType Directory -Path (Join-Path $OutDir 'Ext') -Force | Out-Null
+                        [IO.File]::WriteAllText((Join-Path $OutDir 'Печать.xml'), '<MetaDataObject><ExternalDataProcessor><Properties><Name>Печать</Name><Canonical>1</Canonical></Properties></ExternalDataProcessor></MetaDataObject>', $Utf8Bom)
+                        [IO.File]::WriteAllText((Join-Path $OutDir 'Ext\ObjectModule.bsl'), 'Процедура А() КонецПроцедуры', $Utf8Bom)
+                        return [pscustomobject]@{ Ok = $true; Dir = $OutDir }
+                    }
+                    $ok1 = Test-GitProcessingIbcmdMatch -Setup $Setup -Folder 'processings/Печать' -CommitFiles $CommitFiles -Local $Local -LocalShas $LocalShas
+                    $ok2 = Test-GitProcessingIbcmdMatch -Setup $Setup -Folder 'processings/Печать' -CommitFiles $CommitFiles -Local $Local -LocalShas $LocalShas
+                    [IO.File]::WriteAllText($Local['processings/Печать/Печать/Ext/ObjectModule.bsl'], 'Процедура Правка() КонецПроцедуры', $Utf8Bom)
+                    $LocalShas['processings/Печать/Печать/Ext/ObjectModule.bsl'] = '0000000000000000000000000000000000000000'
+                    $diff = Test-GitProcessingIbcmdMatch -Setup $Setup -Folder 'processings/Печать' -CommitFiles $CommitFiles -Local $Local -LocalShas $LocalShas
+                    $callsBeforeFail = $script:IbcmdCalls
+                    $script:IbcmdFail = $true
+                    $Setup.Gh.Blobs['blob_other'] = $utf8.GetBytes('Процедура Другая() КонецПроцедуры')
+                    $CommitFiles['processings/Печать/Печать/Ext/ObjectModule.bsl'] = 'blob_other'
+                    $failSafe = Test-GitProcessingIbcmdMatch -Setup $Setup -Folder 'processings/Печать' -CommitFiles $CommitFiles -Local $Local -LocalShas $LocalShas
+                    return [pscustomobject]@{ Ok1 = $ok1; Ok2 = $ok2; Calls = $callsBeforeFail; Diff = $diff; FailSafe = $failSafe }
+                } $setup $commitFiles $local $localShas $utf8Bom
+                Check ($res.Ok1 -and $res.Ok2) 'каноническая сверка ibcmd не подтвердила совпадающую обработку'
+                Check ($res.Calls -eq 1) ("кэш канонической выгрузки не сработал: вызовов {0}, ждали 1" -f $res.Calls)
+                Check (-not $res.Diff) 'при реальном изменении модуля каноническая сверка вернула true'
+                Check (-not $res.FailSafe) 'при сбое ibcmd каноническая сверка не вернула false безопасно'
+            }
+            finally { Remove-Module $mod -Force -ErrorAction SilentlyContinue }
+        }
     }
 )
 
