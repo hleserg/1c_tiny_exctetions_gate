@@ -89,6 +89,28 @@ function Get-ToolSourceHash {
     return [System.BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes(($lines -join "`n")))).Replace('-', '')
 }
 
+function Test-GateAllowedTestBaseName {
+    # Проверяет, что имя базы допустимо для операций с тестовой базой:
+    # не входит в ForbiddenBases и ProdBase, и либо совпадает с $Pattern, либо указано в AllowedTestBases.
+    param(
+        [string]$BaseName,
+        [hashtable]$Config,
+        [string]$Pattern = 'temp|test|copy|tmp|dev|sandbox|stand|тест|копи|стенд|песочниц'
+    )
+    if ([string]::IsNullOrWhiteSpace($BaseName)) { return $false }
+    $normalized = $BaseName.Trim()
+    foreach ($item in @(Get-Setting $Config 'ForbiddenBases' @() | Where-Object { $_ })) {
+        if ($normalized -ieq ([string]$item).Trim()) { return $false }
+    }
+    $prod = ([string](Get-Setting $Config 'ProdBase' '')).Trim()
+    if ($prod -and ($normalized -ieq $prod)) { return $false }
+    if ($normalized -match $Pattern) { return $true }
+    foreach ($allowed in @(Get-Setting $Config 'AllowedTestBases' @() | Where-Object { $_ })) {
+        if ($normalized -ieq ([string]$allowed).Trim()) { return $true }
+    }
+    return $false
+}
+
 function Get-SessionAppName {
     param([string]$App)
     switch ($App) {

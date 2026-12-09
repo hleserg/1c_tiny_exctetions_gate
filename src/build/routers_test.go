@@ -29,6 +29,10 @@ func TestOptionalHookDeclarationRoutesToPackage(t *testing.T) {
 			t.Errorf("сгенерирован вызов отсутствующего метода:\n%s", got)
 		}
 	}
+	allowed := "Функция ДополнительныеТестовыеБазыПакетаПример()\n\tВозврат Новый Массив;\nКонецФункции"
+	if got := route(allowed); !strings.Contains(got, "Возврат ДополнительныеТестовыеБазыПакетаПример();") {
+		t.Fatalf("в маршруте нет вызова ДополнительныеТестовыеБазыПакета:\n%s", got)
+	}
 }
 
 func TestDefinedNamesIndexesIndentedAsyncHandler(t *testing.T) {

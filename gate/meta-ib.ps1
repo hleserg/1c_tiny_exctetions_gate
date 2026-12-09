@@ -656,12 +656,26 @@ function Test-GateMetaIbConfigRunnable {
     $server = if ($Config.ContainsKey('Server')) { [string]$Config['Server'] } else { '' }
     $base = if ($Config.ContainsKey('Base')) { [string]$Config['Base'] } else { '' }
     if (-not $server -or -not $base) { return $false }
-    if ($base -notmatch '(?i)temp|test|copy|tmp|dev|sandbox|stand|тест|копи|стенд|песочниц') { return $false }
+    if (Get-Command Test-GateAllowedTestBaseName -CommandType Function -ErrorAction SilentlyContinue) {
+        if (-not $Config.ContainsKey('ForbiddenBases')) {
+            $cfgWithDefault = @{} + $Config
+            $cfgWithDefault['ForbiddenBases'] = @('erp_base')
+            return (Test-GateAllowedTestBaseName -BaseName $base -Config $cfgWithDefault)
+        }
+        return (Test-GateAllowedTestBaseName -BaseName $base -Config $Config)
+    }
     $forbidden = if ($Config.ContainsKey('ForbiddenBases')) { @($Config['ForbiddenBases']) } else { @('erp_base') }
     foreach ($item in $forbidden) {
         if ($item -and [string]$item -ieq $base) { return $false }
     }
-    return $true
+    $prod = if ($Config.ContainsKey('ProdBase')) { [string]$Config['ProdBase'] } else { '' }
+    if ($prod -and $prod.Trim() -ieq $base) { return $false }
+    if ($base -match '(?i)temp|test|copy|tmp|dev|sandbox|stand|тест|копи|стенд|песочниц') { return $true }
+    $allowed = if ($Config.ContainsKey('AllowedTestBases')) { @($Config['AllowedTestBases']) } else { @() }
+    foreach ($item in $allowed) {
+        if ($item -and ([string]$item).Trim() -ieq $base) { return $true }
+    }
+    return $false
 }
 
 function Sync-GateMetaIbFromConfig {
