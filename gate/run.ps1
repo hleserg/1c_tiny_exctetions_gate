@@ -5977,13 +5977,15 @@ function Get-GateActions {
             if ($found.Success -and -not $head.ContainsKey($found.Groups[1].Value)) { $head[$found.Groups[1].Value] = $found.Groups[2].Value }
         }
         foreach ($tag in @('Действие', 'Зачем', 'Автор', 'Задача')) { if (-not $head.ContainsKey($tag)) { $problems.Add(('в шапке нет @' + $tag)) } }
-        # Файл - тело одной процедуры: объявления методов и директивы в нём не к месту, транзакцию открывает обработка.
+        # Файл - тело одной процедуры: объявления методов и директивы в нём не к месту. По умолчанию каждое действие
+        # идёт в своей транзакции; опциональная директива «// @БезТранзакции» допускает внутренние пакетные транзакции.
+        $noTransaction = [regex]::IsMatch($text, '(?m)^\s*//\s*@БезТранзакции\s*$')
         if ($text -match '(?im)^\s*(Процедура|Функция|КонецПроцедуры|КонецФункции|Procedure|Function|EndProcedure|EndFunction)(\s|\(|;|$)') {
             $problems.Add('в файле объявлен метод: файл - тело одной процедуры, без «Процедура ... КонецПроцедуры»')
         }
         if ($text -match '(?m)^\s*&') { $problems.Add('в файле директива компиляции (&...)') }
-        if ($text -match '(?i)(НачатьТранзакцию|ЗафиксироватьТранзакцию|ОтменитьТранзакцию|BeginTransaction|CommitTransaction|RollbackTransaction)\s*\(') {
-            $problems.Add('в файле управление транзакцией: каждое действие и так идёт в своей транзакции')
+        if (-not $noTransaction -and $text -match '(?i)(НачатьТранзакцию|ЗафиксироватьТранзакцию|ОтменитьТранзакцию|BeginTransaction|CommitTransaction|RollbackTransaction)\s*\(') {
+            $problems.Add('в файле управление транзакцией: каждое действие и так идёт в своей транзакции (или добавь // @БезТранзакции)')
         }
         # ** Хлебников С.Ю. 20261203 Действие закрепляет хеш своих условий для целевой базы при сборке EPF.
         $pins = @([regex]::Matches($text, '(?m)^\s*//\s*@УсловияВыпуска\b([^\r\n]*)'))
@@ -5995,6 +5997,7 @@ function Get-GateActions {
         # ** Хлебников С.Ю. 20261203 конец
         $list.Add([pscustomobject]@{
                 TargetHash = $targetHash
+                NoTransaction = $noTransaction
                 Id = $id; File = $file.FullName; Title = [string]$head['Действие']; Why = [string]$head['Зачем']
                 Author = [string]$head['Автор']; Task = [string]$head['Задача']; Body = $text; Problems = $problems.ToArray()
             })
@@ -6029,6 +6032,24 @@ function New-GateActionsSource {
     $code.Add("`tСписок = Новый Массив;")
     foreach ($action in $List) { $code.Add(("`tСписок.Добавить(""{0}"");" -f $action.Id)) }
     $code.Add("`tВозврат Список;")
+    $code.Add('')
+    $code.Add('КонецФункции')
+    $code.Add('')
+    $code.Add('Функция ДействиеБезТранзакции(Номер)')
+    $code.Add('')
+    $noTxNums = New-Object System.Collections.Generic.List[int]
+    $idx = 0
+    foreach ($action in $List) {
+        $idx++
+        if ($action.PSObject.Properties['NoTransaction'] -and [bool]$action.NoTransaction) { $noTxNums.Add($idx) }
+    }
+    if ($noTxNums.Count -gt 0) {
+        $cond = (@($noTxNums | ForEach-Object { "Номер = $_" }) -join ' Или ')
+        $code.Add(("`tВозврат ({0});" -f $cond))
+    }
+    else {
+        $code.Add("`tВозврат Ложь;")
+    }
     $code.Add('')
     $code.Add('КонецФункции')
     $code.Add('')
