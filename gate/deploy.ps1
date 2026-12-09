@@ -6018,22 +6018,7 @@ function Sync-GitLoadedFromRuns {
             $extPrefix = 'extensions/' + $name + '/'
             $sourcePrint = Get-GitFolderPrint $treeFiles $extPrefix
             if (-not $sourcePrint) { continue }
-            $extDumpSha = ''
-            if ($null -ne $Snapshot.PSObject.Properties['Files'] -and $null -ne $Snapshot.Files) {
-                $localExtShas = @{}
-                $shaObj = [System.Security.Cryptography.SHA1]::Create()
-                try {
-                    foreach ($lp in $Snapshot.Files.Keys) {
-                        if (([string]$lp).StartsWith($extPrefix, [StringComparison]::Ordinal)) {
-                            $localExtShas[[string]$lp] = Get-GitBlobSha ([IO.File]::ReadAllBytes($Snapshot.Files[$lp])) -Sha $shaObj
-                        }
-                    }
-                }
-                finally { $shaObj.Dispose() }
-                if ($localExtShas.Count -gt 0) { $extDumpSha = Get-GitTextSha256 (Get-GitFolderPrint $localExtShas $extPrefix) }
-            }
             $extRec = @{ commit = $runCommit; sourcePrint = $sourcePrint; hash = $extHash; updatedUtc = [DateTime]::UtcNow.ToString('o') }
-            if ($extDumpSha) { $extRec['dumpSha256'] = $extDumpSha }
             $State['loadedExtensions'][$name] = $extRec
             if ($clearedIsDict) { [void]$cleared.Remove('ext:' + $name) }
             $changed = $true
@@ -6326,7 +6311,14 @@ function Get-GitDumpComparisonText {
     }
     if ($Kind -eq 'help') {
         $htmlText = [Text.Encoding]::UTF8.GetString($Bytes).TrimStart([char]0xFEFF).Replace("`r`n", "`n")
-        return ([regex]::Replace($htmlText, '>\s+<', '><')).Trim()
+        $blockTags = '(?:!doctype|/?(?:html|head|meta|link|title|style|script|body|ul|ol|li|dl|dt|dd|h[1-6]|p|div|table|thead|tbody|tfoot|tr|th|td|colgroup|col|hr|blockquote|section|article|header|footer))'
+        $parts = [regex]::Split($htmlText, '(?is)(<pre\b[^>]*>.*?</pre>|<textarea\b[^>]*>.*?</textarea>)')
+        for ($i = 0; $i -lt $parts.Count; $i++) {
+            if ($parts[$i] -match '(?is)^<(?:pre|textarea)\b') { continue }
+            $seg = [regex]::Replace($parts[$i], ('(?i)(<' + $blockTags + '\b[^>]*>)\s+(?=<)'), '$1')
+            $parts[$i] = [regex]::Replace($seg, ('(?i)(>)\s+(?=<' + $blockTags + '\b[^>]*>)'), '$1')
+        }
+        return ($parts -join '').Trim()
     }
     $xml = New-Object System.Xml.XmlDocument
     $xml.PreserveWhitespace = $true
@@ -7504,7 +7496,7 @@ function Get-GitSnapshotComparison {
             $recHash = [string]$rec['hash']
             $recDumpSha = ([string]$rec['dumpSha256']).ToLowerInvariant()
             $recPrint = [string]$rec['sourcePrint']
-            if (-not $recHash -or -not $Snapshot.Extensions.ContainsKey($extName)) { continue }
+            if (-not $recHash -or $recDumpSha -notmatch '^[0-9a-f]{64}$' -or -not $Snapshot.Extensions.ContainsKey($extName)) { continue }
             $curExt = $Snapshot.Extensions[$extName]
             $curHash = if ($null -ne $curExt -and $null -ne $curExt.PSObject.Properties['Hash']) { [string]$curExt.Hash } else { '' }
             if (-not $curHash -or $curHash -cne $recHash) { continue }
@@ -7515,13 +7507,7 @@ function Get-GitSnapshotComparison {
             $lPrint = if ($localPrints.ContainsKey($prefix)) { [string]$localPrints[$prefix] } else { '' }
             if (-not $lPrint) { continue }
             $curDumpSha = Get-GitTextSha256 $lPrint
-            if ($recDumpSha -match '^[0-9a-f]{64}$') {
-                if ($curDumpSha -cne $recDumpSha) { continue }
-            }
-            else {
-                $rec['dumpSha256'] = $curDumpSha
-                $recDumpSha = $curDumpSha
-            }
+            if ($curDumpSha -cne $recDumpSha) { continue }
             $verifiedKnownPrefixes.Add($prefix)
             $headPrint = if ($headPrints.ContainsKey($prefix)) { [string]$headPrints[$prefix] } else { '' }
             if ($recPrint -and $recPrint -ceq $headPrint) { $verifiedHeadPrefixes.Add($prefix) }

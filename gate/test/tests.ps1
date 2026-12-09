@@ -9307,7 +9307,7 @@ if ($env:CI_FAKE_HTTP) {
             $extHelp = 'DataProcessors/Панель/Ext/Help/ru.html'
             $epfHelp = 'processings/Печать/Печать/Ext/Help/ru.html'
             $bslSrc = "Процедура Привет()`n`tВозврат 1;`nКонецПроцедуры`n"
-            $htmlSrc = "<!DOCTYPE html><html><head></head><body>`r`n<h2>Заголовок</h2>`r`n<ul>`r`n  <li>Пункт 1</li>`r`n  <li>Пункт 2</li>`r`n</ul>`r`n</body></html>`r`n"
+            $htmlSrc = "<!DOCTYPE html><html><head></head><body>`r`n<h2>Заголовок</h2>`r`n<p><b>Первое</b> <b>второе</b></p>`r`n<pre><b>a</b>`r`n<b>b</b></pre>`r`n<ul>`r`n  <li>Пункт 1</li>`r`n  <li>Пункт 2</li>`r`n</ul>`r`n</body></html>`r`n"
             $head = New-GhCommit -Gh $gh -Parent $base -Changes @(
                 [pscustomobject]@{Path=('extensions/Адаптация/' + $extMod); Bytes=$utf8.GetBytes($bslSrc)},
                 [pscustomobject]@{Path=('extensions/Адаптация/' + $extHelp); Bytes=$utf8.GetBytes($htmlSrc)},
@@ -9319,9 +9319,9 @@ if ($env:CI_FAKE_HTTP) {
             [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $state), $utf8Bom)
             [IO.File]::WriteAllText((Join-Path $sb 'run.ps1'), $gitRunStub, $utf8Bom)
 
-            # Конфигуратор 1С при выгрузке добавляет BOM и CRLF (fake1c сам пишет BOM и заменяет LF->CRLF) и склеивает теги в ru.html.
+            # Конфигуратор 1С при выгрузке добавляет BOM и CRLF (fake1c сам пишет BOM и заменяет LF->CRLF) и склеивает блочные теги в ru.html.
             $dumps['Адаптация'][$extMod] = $bslSrc
-            $htmlDump = $htmlSrc.Replace("`r`n", "`n").Replace("<ul>`n  <li>", '<ul><li>').Replace("</ul>`n<h2>", '</ul><h2>')
+            $htmlDump = $htmlSrc.Replace("`r`n", "`n").Replace("<ul>`n  <li>", '<ul><li>').Replace("</ul>`n</body>", '</ul></body>').Replace("</h2>`n<p>", '</h2><p>')
             $dumps['Адаптация'][$extHelp] = $htmlDump
             $work = Join-Path $sb 'git/ext/work'
             $cacheHelp = Join-Path $work $epfHelp
@@ -9333,7 +9333,7 @@ if ($env:CI_FAKE_HTTP) {
             $exp = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{dumps=$dumps} -Com $com
             Check ($exp.ExitCode -eq 0 -and ($exp.Output -match 'выгружать нечего')) 'ручная выгрузка посчитала BOM в .bsl или ru.html правкой'
 
-            # Контроль: реальная правка .bsl и текста внутри ru.html обязаны попасть в PR.
+            # Контроль: реальная правка .bsl, текста ru.html, пробела между строчными тегами и перевода строки внутри <pre> обязаны попасть в PR.
             $dumps['Адаптация'][$extMod] = $bslSrc.Replace('Возврат 1;', 'Возврат 2;')
             $realBsl = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
             Check ($realBsl.ExitCode -eq 0 -and (Read-GitStateFile $sb).pendingCommit -and ($realBsl.Output -match 'Помощник/Ext/Module\.bsl')) 'правка текста .bsl с BOM была пропущена'
@@ -9344,6 +9344,18 @@ if ($env:CI_FAKE_HTTP) {
             $dumps['Адаптация'][$extHelp] = $htmlDump.Replace('Пункт 2', 'Пункт 3')
             $realHtml = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
             Check ($realHtml.ExitCode -eq 0 -and (Read-GitStateFile $sb).pendingCommit -and ($realHtml.Output -match 'ru\.html')) 'правка текста внутри ru.html была пропущена'
+
+            $state = Read-GitStateFile $sb; $state.pendingBranch = ''; $state.pendingCommit = ''; $state.pendingUrl = ''; $state.pendingNumber = 0
+            [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $state -Depth 6), $utf8Bom)
+            $dumps['Адаптация'][$extHelp] = $htmlDump.Replace('<b>Первое</b> <b>второе</b>', '<b>Первое</b><b>второе</b>')
+            $inlineSpace = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
+            Check ($inlineSpace.ExitCode -eq 0 -and (Read-GitStateFile $sb).pendingCommit -and ($inlineSpace.Output -match 'ru\.html')) 'удаление пробела между строчными HTML-тегами было пропущено'
+
+            $state = Read-GitStateFile $sb; $state.pendingBranch = ''; $state.pendingCommit = ''; $state.pendingUrl = ''; $state.pendingNumber = 0
+            [IO.File]::WriteAllText($stateFile, (ConvertTo-Json $state -Depth 6), $utf8Bom)
+            $dumps['Адаптация'][$extHelp] = $htmlDump.Replace("<pre><b>a</b>`n<b>b</b></pre>", '<pre><b>a</b><b>b</b></pre>')
+            $preNewline = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumps} -Com $com
+            Check ($preNewline.ExitCode -eq 0 -and (Read-GitStateFile $sb).pendingCommit -and ($preNewline.Output -match 'ru\.html')) 'удаление перевода строки внутри <pre> было пропущено'
         }
     },
     @{
@@ -9528,9 +9540,9 @@ if ($env:CI_FAKE_HTTP) {
             }
             [IO.File]::WriteAllText((Join-Path $runDir 'verdict.json'), (ConvertTo-Json -InputObject $verdictObj -Depth 8), $utf8Bom)
 
-            # В temp стоят именно эти загруженные объекты, но при выгрузке у них другой XML/неизвестные отличия, а state.json застрял на base.
+            # В temp стоят именно эти загруженные объекты: для расширения с нормализуемым отличием (без поддельного dumpSha256), для обработки с неизвестным шумом (по sha256 из registeredCard), а state.json застрял на base.
             $comV2 = New-ComState -TempHash 'HashExtV2==' -TempProcessings @($procV2)
-            $dumpsV2 = New-GitDumps -Adapt 'Процедура V2_НеизвестныйШум() КонецПроцедуры'
+            $dumpsV2 = New-GitDumps -Adapt 'Процедура V2() КонецПроцедуры'
             $work = Join-Path $sb 'git/ext/work'
             $cacheMod = Join-Path $work $epfModule
             $cacheHelp = Join-Path $work $epfHelp
@@ -9552,7 +9564,13 @@ if ($env:CI_FAKE_HTTP) {
             $stAfter = Read-GitStateFile $sb
             Check ($imp.ExitCode -eq 0 -and ($imp.Output -match 'загружать нечего') -and -not $stAfter.pendingCommit -and $stAfter.commit -eq $v2Commit) 'квитанции из runs/*/verdict.json не восстановились и возник ложный PR'
 
-            # Контроль: при изменении HashSum в базе ручная правка обязана попасть в PR даже при наличии квитанции в runs/.
+            # Контроль: правка по Ctrl+S без F7 (HashSum прежний HashExtV2==, но dumpSha256 не подставлялся) и при смене HashSum обязаны попасть в PR.
+            $dumpsCtrlS = New-GitDumps -Adapt 'Процедура ПравкаCtrlS() КонецПроцедуры'
+            $driftCtrlS = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumpsCtrlS} -Com $comV2
+            Check ($driftCtrlS.ExitCode -eq 0 -and (Read-GitStateFile $sb).pendingCommit -and ($driftCtrlS.Output -match 'АГБ_Общий')) 'восстановленная квитанция скрыла правку Ctrl+S без F7 при прежнем HashSum'
+
+            $stBeforeManual = Read-GitStateFile $sb; $stBeforeManual.pendingBranch = ''; $stBeforeManual.pendingCommit = ''; $stBeforeManual.pendingUrl = ''; $stBeforeManual.pendingNumber = 0
+            [IO.File]::WriteAllText((Join-Path $sb 'git/ext/state.json'), (ConvertTo-Json $stBeforeManual -Depth 6), $utf8Bom)
             $comManual = New-ComState -TempHash 'HashExtManual==' -TempProcessings @($procV2)
             $dumpsManual = New-GitDumps -Adapt 'Процедура РучнаяПравка() КонецПроцедуры'
             $drift = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{dumps=$dumpsManual} -Com $comManual
