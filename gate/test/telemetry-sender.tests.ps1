@@ -578,3 +578,153 @@
         Check (-not ($md -match 'Шаг\s*/')) ("в status.md не должно быть «Шаг /N:», получили:`n" + $md)
     }
 }
+
+@{
+    Name = 'telemetry-step-diagnostics-contract'
+    Text = 'Диагностика шагов (diagnostic), список замечаний (stepIssues) и сжатие повторов running в tail'
+    Run = {
+        param($Name)
+        $sb = New-GitSandbox $Name -Extra @{ RunProgressToGit=$true; RunFilesRepo='owner/ext'; PublishOperations=$false }
+        $profile = Join-Path $sb 'config.psd1'
+        $settings = Import-PowerShellDataFile $profile
+        $gh = Get-FakeGh $sb
+        . (Join-Path $sb 'publish.ps1') -Config (Join-Path $sb 'unused')
+        . (Join-Path $sb 'operations.ps1')
+        $op = Start-GateOperation $settings $profile 'run' -LocalOnly
+        $spool = Get-OperationRoot $settings
+        $route = Get-OperationRoute $settings
+        $secrets = Get-PublishSecrets $settings ''
+        $run = '20261209-020224'
+        $snapKey = 'движения|Документ.Пример|11111111-2222-3333-4444-555555555555'
+        $diag1 = @{
+            kind = 'selfcheck'
+            code = 'snapshot_changed'
+            counts = @{ records = 847; snapshotsTotal = 44; snapshotsChanged = 1 }
+            items = @($snapKey, 'C:\secret\file.txt', '\\srv\share', 'user@example.test', 'Pwd=123', 'свободный текст с пробелами', 'tok-git')
+        }
+        Write-OperationEvent $op 'step' @{ title='Самопроверка после загрузки'; step=17; total=20; status='WARN'; seconds=903; run=$run; diagnostic=$diag1 }
+        Write-OperationEvent $op 'warn' @{ title='Самопроверка после загрузки'; step=17; total=20; status='WARN'; seconds=903; run=$run; diagnostic=$diag1 }
+
+        $diag2 = @{
+            kind = 'coverage'
+            code = 'new_uncovered'
+            counts = @{ total = 10; covered = 7; uncovered = 3; newUncovered = 1 }
+            items = @('модуль|Модуль_А|ОбщийМодуль.Пример')
+        }
+        Write-OperationEvent $op 'step' @{ title='Карта покрытия'; step=19; total=20; status='WARN'; seconds=4; run=$run; diagnostic=$diag2 }
+        Write-OperationEvent $op 'warn' @{ title='Карта покрытия'; step=19; total=20; status='WARN'; seconds=4; run=$run; diagnostic=$diag2 }
+
+        # Повреждённая диагностика и запись без schemaVersion должны безопасно отбрасываться.
+        Write-OperationEvent $op 'step' @{ title='Проверка'; step=1; total=20; status='OK'; diagnostic=@{ kind='unknown_kind'; code='bad_code'; items=@('bad item') } }
+        foreach ($n in 1..25) {
+            Write-OperationEvent $op 'step' @{ title='Модульные тесты'; step=18; total=20; status='running'; done=$n; unitsTotal=25; run=$run }
+        }
+
+        $batch = Read-OperationQueue $spool $route $secrets $false
+        Send-OperationBatch $gh 'gate-runs' $batch
+        $tree = Get-GhFiles $gh (Get-GhHead $gh 'gate-runs').Sha
+        $prefix = 'operations/' + (Split-Path -Leaf $op.Dir) + '/'
+        $statusRaw = $utf8.GetString((Get-GhBlob $gh $tree[$prefix + 'status.json']))
+        Check (-not $statusRaw.Contains('OrderedDictionary')) 'вложенные словари diagnostic сериализовались как OrderedDictionary'
+        $state = $statusRaw | ConvertFrom-Json
+        Check ($state.PSObject.Properties['stepIssues'] -and @($state.stepIssues).Count -eq 2) ("ждали ровно 2 записи в stepIssues без дублей, получили: " + (@($state.stepIssues).Count))
+        if (@($state.stepIssues).Count -eq 2) {
+            $first = $state.stepIssues[0]
+            Check ($first.diagnostic.kind -eq 'selfcheck' -and $first.diagnostic.code -eq 'snapshot_changed' -and
+                $first.diagnostic.counts.snapshotsChanged -eq 1 -and
+                @($first.diagnostic.items).Count -eq 1 -and $first.diagnostic.items[0] -ceq $snapKey) 'первое замечание потеряло диагностику или пропустило небезопасный элемент'
+        }
+        $runningTail = @($state.tail | Where-Object { $_ -match 'step\s+running\s+Модульные тесты' })
+        Check ($runningTail.Count -eq 1 -and $runningTail[0] -match '\(25/25\)') ("running-тики не сжались в tail: " + ($state.tail -join ' || '))
+        Check ((@($state.tail | Where-Object { $_ -match 'Самопроверка после загрузки' })).Count -gt 0) 'строка WARN вытеснена из tail'
+
+        foreach ($path in @($tree.Keys)) {
+            $content = $utf8.GetString((Get-GhBlob $gh $tree[$path]))
+            Check ($content -notmatch 'secret|srv|example\.test|Pwd=123|свободный текст|tok-git') ("чувствительные данные попали в Git ($path)")
+        }
+        foreach ($file in @(Get-ChildItem $op.Dir -Filter '*.json*')) {
+            $raw = [IO.File]::ReadAllText($file.FullName)
+            Check ($raw -notmatch 'secret|srv|example\.test|Pwd=123|свободный текст|tok-git') ("чувствительные данные попали на диск ($($file.Name))")
+        }
+
+        $md = $utf8.GetString((Get-GhBlob $gh $tree[$prefix + 'status.md']))
+        $live = $utf8.GetString((Get-GhBlob $gh $tree[('live/' + $run + '.txt')]))
+        foreach ($doc in @($md, $live)) {
+            Check ($doc.Contains('Замечания и ошибки шагов (2):')) ("нет секции замечаний в отчёте:`n" + $doc)
+            Check ($doc.Contains('изменились снимки') -and $doc.Contains('новые пробелы покрытия') -and
+                $doc.Contains($snapKey) -and $doc.Contains('модуль|Модуль_А|ОбщийМодуль.Пример')) ("нет расшифровки или технических ключей в отчёте:`n" + $doc)
+        }
+
+        # После сброса checkpoint восстановление из отправленных событий и перечитывание snapshot сохраняет stepIssues.
+        $recovered = Get-OperationSnapshot (Get-Item $op.Dir) $secrets
+        Check ($recovered.ContainsKey('stepIssues') -and @($recovered.stepIssues).Count -eq 2) 'stepIssues не сохранился при чтении status.checkpoint'
+    }
+}
+
+@{
+    Name = 'telemetry-selfcheck-warn-entrypoint'
+    Text = 'Реальный вход run.ps1 передаёт diagnostic для самопроверки (снимки и предупреждения) и точные имена шагов обменов/метрик'
+    Run = {
+        param($Name)
+        $sb = New-GitSandbox $Name -Extra @{
+            Server=''; File=(Join-Path $workRoot ($Name + '\erp_temp_test'))
+            PublishOperations=$true; RunProgressToGit=$true; RunFilesRepo='owner/ext'
+        }
+        $snapKey = 'движения|Документ.Пример|11111111-2222-3333-4444-555555555555'
+        $metricKey = 'отчет|ТестОтчет'
+        $tasks1 = @(
+            @{ key='Окружение'; title='Окружение'; step='Окружение'; lines=@('[ОК] Под полными правами') },
+            @{ key='Обмены'; title='Обмены'; step='Обмены'; lines=@('[ОК] Выгрузка работает')
+                snapshots=@{ $snapKey='Регистр | Сумма=100'; ('время|' + $metricKey)='120' } }
+        )
+        $tasks2 = @(
+            @{ key='Окружение'; title='Окружение'; step='Окружение'; lines=@('[ОК] Под полными правами') },
+            @{ key='Обмены'; title='Обмены'; step='Обмены'; lines=@('[ВНИМАНИЕ] ТестМодуль :: СекретноеОписание ФИО')
+                snapshots=@{ $snapKey='Регистр | Сумма=200'; ('время|' + $metricKey)='120' } }
+        )
+        $r1 = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep' -Fake @{ selfcheck=@(@{ tasks=$tasks1; fingerprint='v1' }) }
+        Check-Common $r1; Check-Verdict $r1 'GREEN' 0
+
+        Reset-FakeState $sb
+        $r2 = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep' -Fake @{ selfcheck=@(@{ tasks=$tasks2; fingerprint='v2' }) }
+        Check-Common $r2; Check-Verdict $r2 'YELLOW' 2
+        Check-Step $r2 'Самопроверка' 'WARN'
+
+        $runDirs = @(Get-ChildItem -LiteralPath (Join-Path $sb 'deploy\operations') -Directory | Where-Object {
+            $_.Name -match '^\d{8}-\d{6}-[0-9a-f]{32}$' -and
+            @(Get-ChildItem -LiteralPath $_.FullName -Filter '00000-start.json*' | Where-Object {
+                ([IO.File]::ReadAllText($_.FullName) | ConvertFrom-Json).operation -eq 'run'
+            }).Count -gt 0
+        } | Sort-Object Name)
+        Check ($runDirs.Count -ge 2) ("ждали минимум 2 операции run, получили: " + $runDirs.Count)
+        $opDir = $runDirs[-1]
+        $events = @(Get-ChildItem -LiteralPath $opDir.FullName -File -Filter '*-*.json*' | Where-Object Name -match '^\d{5,}-[a-z]+\.json(?:\.sent)?$' | Sort-Object Name | ForEach-Object {
+            [IO.File]::ReadAllText($_.FullName) | ConvertFrom-Json
+        })
+        $warnSelf = @($events | Where-Object { $_.event -eq 'warn' -and $_.title -eq 'Самопроверка' })
+        Check ($warnSelf.Count -eq 1) ("ждали 1 warn по самопроверке, получили: " + $warnSelf.Count)
+        if ($warnSelf.Count -eq 1) {
+            $d = $warnSelf[0].diagnostic
+            Check ($null -ne $d -and $d.kind -eq 'selfcheck' -and $d.code -eq 'multiple' -and
+                $d.counts.snapshotsChanged -eq 1 -and $d.counts.newWarnings -eq 1 -and
+                ($d.items -contains $snapKey) -and ($d.items -contains 'ВНИМАНИЕ:Обмены')) ("неверная диагностика самопроверки: " + ($warnSelf[0] | ConvertTo-Json -Depth 6))
+        }
+        $metricsSteps = @($events | Where-Object { $_.PSObject.Properties['title'] -and $_.title -eq 'Время ключевых операций' })
+        Check ($metricsSteps.Count -gt 0) 'шаг «Время ключевых операций» не получил точное название в телеметрии'
+        . (Join-Path $sb 'publish.ps1') -Config (Join-Path $sb 'unused')
+        . (Join-Path $sb 'operations.ps1')
+        $settings = Import-PowerShellDataFile (Join-Path $sb 'config.psd1')
+        $gh = Get-FakeGh $sb
+        $batch = Read-OperationQueue (Get-OperationRoot $settings) (Get-OperationRoute $settings) (Get-PublishSecrets $settings '') $true
+        if ($batch.Changes.Count) { Send-OperationBatch $gh 'gate-runs' $batch }
+        $tree = Get-GhFiles $gh (Get-GhHead $gh 'gate-runs').Sha
+        $prefix = 'operations/' + $opDir.Name + '/'
+        Check ($tree.ContainsKey($prefix + 'status.md')) 'в Git нет status.md прогона'
+        if ($tree.ContainsKey($prefix + 'status.md')) {
+            $md = $utf8.GetString((Get-GhBlob $gh $tree[$prefix + 'status.md']))
+            Check ($md.Contains('Замечания и ошибки шагов (1):') -and $md.Contains($snapKey) -and $md.Contains('ВНИМАНИЕ:Обмены')) ("в status.md прогона нет секции замечаний:`n" + $md)
+        }
+        $allText = ($events | ConvertTo-Json -Depth 6)
+        Check ($allText -notmatch 'СекретноеОписание|ФИО') 'в телеметрию утекло описание из самопроверки'
+    }
+}

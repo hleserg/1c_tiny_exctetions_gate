@@ -602,6 +602,36 @@ function Get-LogTail {
     return ($tail -join ' | ')
 }
 
+function New-StepTelemetryDiagnostic {
+    param([string]$Kind, [string]$Code, [hashtable]$Counts = $null, [string[]]$Items = @())
+    $diag = [ordered]@{ kind = $Kind; code = $Code }
+    if ($null -ne $Counts -and $Counts.Count -gt 0) { $diag.counts = $Counts }
+    $cleanItems = @($Items | Where-Object { $_ } | Select-Object -Unique -First 20)
+    if ($cleanItems.Count -gt 0) { $diag.items = $cleanItems }
+    return $diag
+}
+
+function Get-SelfCheckRecordTelemetryKey {
+    param([string]$Line)
+    if (-not $Line -or $Line -cnotmatch '^\[(ОШИБКА|ВНИМАНИЕ|ПРОПУСК)\]\s+(.+)$') { return $null }
+    $lvl = $Matches[1]
+    $rest = $Matches[2].Trim()
+    $sep = $rest.IndexOf(' :: ')
+    if ($sep -gt 0) { $rawKey = $rest.Substring(0, $sep).Trim() }
+    else { $rawKey = ($rest -split '\s+', 2)[0].Trim() }
+    $rawKey = $rawKey.TrimEnd(':', ',', ';', '.')
+    if (-not $rawKey -or $rawKey -cnotmatch '^[\p{L}\p{Nd}_.-]+(?:[\|/:][\p{L}\p{Nd}_.-]+){0,6}$') { return $null }
+    return ('{0}:{1}' -f $lvl, $rawKey)
+}
+
+function Get-CheckRecordTelemetryKey {
+    param([string]$Line)
+    if (-not $Line) { return $null }
+    $trimmed = $Line.TrimStart(' ', "`t", '{')
+    if ($trimmed -cmatch '^([\p{L}_][\p{L}\p{Nd}_]*(?:\.[\p{L}_][\p{L}\p{Nd}_]*)+)') { return $Matches[1] }
+    return $null
+}
+
 function Add-StepResult {
     param(
         [string]$Name,
@@ -611,7 +641,8 @@ function Add-StepResult {
         [int]$Seconds = 0,
         # Шаг взят готовым из прежнего прогона (продолжение с упавшего шага): имя прогона, где он выполнялся.
         [string]$From = '',
-        [hashtable]$UnitTests
+        [hashtable]$UnitTests,
+        [hashtable]$Diagnostic = $null
     )
     Test-UiStop
     # phase - этап прогона, к которому относится шаг: по этапам продолжение берёт шаги готовыми.
@@ -626,7 +657,7 @@ function Add-StepResult {
         from    = $From
     }
     $script:Steps.Add($step)
-    Write-UiTelemetryResult -Title $Name -Status $Status -Seconds $Seconds -UnitTests $UnitTests
+    Write-UiTelemetryResult -Title $Name -Status $Status -Seconds $Seconds -UnitTests $UnitTests -Diagnostic $Diagnostic
     if ($script:StepsLogPath) {
         try { [System.IO.File]::AppendAllText($script:StepsLogPath, ((ConvertTo-Json -InputObject $step -Compress -Depth 3) + "`r`n"), $Utf8Bom) } catch { }
     }
@@ -1198,6 +1229,9 @@ function Compare-ExchangeResults {
     $fixed = New-Object System.Collections.Generic.List[string]
     $newFailed = New-Object System.Collections.Generic.List[string]
     $gone = New-Object System.Collections.Generic.List[string]
+    $brokenKeys = New-Object System.Collections.Generic.List[string]
+    $stillKeys = New-Object System.Collections.Generic.List[string]
+    $newFailedKeys = New-Object System.Collections.Generic.List[string]
     $okAfter = 0
     foreach ($key in @($After.Keys)) {
         $now = $After[$key]
@@ -1207,11 +1241,11 @@ function Compare-ExchangeResults {
         $label = Format-ExchangeKey $key
         if ($now.State -ne 'ok') { $label += (': ' + $now.Text) }
         if ($null -eq $was) {
-            if ($now.State -ne 'ok') { $newFailed.Add($label) }
+            if ($now.State -ne 'ok') { $newFailed.Add($label); $newFailedKeys.Add([string]$key) }
             continue
         }
-        if ($was.State -eq 'ok' -and $now.State -ne 'ok') { $broken.Add($label) }
-        elseif ($was.State -ne 'ok' -and $now.State -ne 'ok') { $still.Add($label) }
+        if ($was.State -eq 'ok' -and $now.State -ne 'ok') { $broken.Add($label); $brokenKeys.Add([string]$key) }
+        elseif ($was.State -ne 'ok' -and $now.State -ne 'ok') { $still.Add($label); $stillKeys.Add([string]$key) }
         elseif ($was.State -ne 'ok' -and $now.State -eq 'ok') { $fixed.Add(((Format-ExchangeKey $key) + ' (было: ' + $was.Text + ')')) }
     }
     if ($null -ne $Before) {
@@ -1221,6 +1255,7 @@ function Compare-ExchangeResults {
         Total = @($After.Keys).Count; OkAfter = $okAfter
         Broken = $broken.ToArray(); StillBroken = $still.ToArray(); Fixed = $fixed.ToArray()
         NewFailed = $newFailed.ToArray(); Gone = $gone.ToArray()
+        BrokenKeys = $brokenKeys.ToArray(); StillBrokenKeys = $stillKeys.ToArray(); NewFailedKeys = $newFailedKeys.ToArray()
     }
 }
 
@@ -1237,7 +1272,8 @@ function Invoke-ExchangeCompareStep {
         if ($changed.Count -gt 0) {
             $detail = "правила обмена изменены, а обмен не проверен: шаг «Обмены» самопроверки ни одного объекта не выгрузил (нет узлов, нет объектов или запись запрещена - причина в журнале самопроверки). Изменения: {0}" -f ((@($changed | Select-Object -First 3)) -join ' | ')
             [System.IO.File]::WriteAllLines((Join-Path $RunDir 'exchange-compare.txt'), [string[]]@(('ВНИМАНИЕ' + "`t" + $detail)), $Utf8Bom)
-            Add-StepResult -Name $stepName -Status 'WARN' -Detail $detail
+            $exchDiag = New-StepTelemetryDiagnostic -Kind 'exchange' -Code 'not_checked' -Counts @{ exchangeTotal = 0; rulesChanged = $changed.Count }
+            Add-StepResult -Name $stepName -Status 'WARN' -Detail $detail -Diagnostic $exchDiag
         }
         return
     }
@@ -1270,8 +1306,20 @@ function Invoke-ExchangeCompareStep {
     $status = 'OK'
     if ($comparison.StillBroken.Count -gt 0) { $status = 'WARN' }
     if ($comparison.Broken.Count -gt 0 -or $comparison.NewFailed.Count -gt 0) { $status = 'FAIL' }
+    $exchReasons = @()
+    if ($comparison.Broken.Count -gt 0) { $exchReasons += 'broken' }
+    if ($comparison.NewFailed.Count -gt 0) { $exchReasons += 'new_failed' }
+    if ($comparison.StillBroken.Count -gt 0) { $exchReasons += 'still_broken' }
+    $exchCode = if ($exchReasons.Count -eq 0) { 'passed' } elseif ($exchReasons.Count -eq 1) { $exchReasons[0] } else { 'multiple' }
+    $exchItems = @($comparison.BrokenKeys) + @($comparison.NewFailedKeys) + @($comparison.StillBrokenKeys)
+    $exchCounts = @{
+        exchangeTotal = $comparison.Total; exchangeOk = $comparison.OkAfter
+        broken = $comparison.Broken.Count; newFailed = $comparison.NewFailed.Count; stillBroken = $comparison.StillBroken.Count
+        fixed = $comparison.Fixed.Count; gone = $comparison.Gone.Count; rulesChanged = $changed.Count
+    }
+    $exchDiag = New-StepTelemetryDiagnostic -Kind 'exchange' -Code $exchCode -Counts $exchCounts -Items $exchItems
     [System.IO.File]::WriteAllLines((Join-Path $RunDir 'exchange-compare.txt'), $reportLines.ToArray(), $Utf8Bom)
-    Add-StepResult -Name $stepName -Status $status -Detail ($parts -join '; ') -Log (Join-Path $RunDir 'selfcheck-after.exchange.txt')
+    Add-StepResult -Name $stepName -Status $status -Detail ($parts -join '; ') -Log (Join-Path $RunDir 'selfcheck-after.exchange.txt') -Diagnostic $exchDiag
 }
 
 #endregion
@@ -1817,7 +1865,18 @@ function Invoke-CoverageStep {
     $status = 'OK'
     if ($newUncovered.Count -gt 0 -or $problems.Count -gt 0 -or $receiveUnchecked.Count -gt 0) { $status = 'WARN' }
     if ($status -eq 'OK') { Copy-Item -LiteralPath $coverageFile -Destination $coverageReferenceFile -Force }
-    Add-StepResult -Name $stepName -Status $status -Detail $detail -Log $coverageFile
+    $covReasons = @()
+    if ($newUncovered.Count -gt 0) { $covReasons += 'new_uncovered' }
+    if ($receiveUnchecked.Count -gt 0) { $covReasons += 'receive_unchecked' }
+    if ($problems.Count -gt 0) { $covReasons += 'problems' }
+    $covCode = if ($covReasons.Count -eq 0) { 'passed' } elseif ($covReasons.Count -eq 1) { $covReasons[0] } else { 'multiple' }
+    $covItems = @($newUncovered | ForEach-Object { [string]$_.Key })
+    $covCounts = @{
+        total = $measured.Count; covered = $covered; compiledOnly = $compiledOnly; uncovered = $none
+        newUncovered = $newUncovered.Count; testHints = $testHints.Count; receiveUnchecked = $receiveUnchecked.Count; problems = $problems.Count
+    }
+    $covDiag = New-StepTelemetryDiagnostic -Kind 'coverage' -Code $covCode -Counts $covCounts -Items $covItems
+    Add-StepResult -Name $stepName -Status $status -Detail $detail -Log $coverageFile -Diagnostic $covDiag
 }
 
 #endregion
@@ -2256,7 +2315,8 @@ function Invoke-ExchangeRulesStep {
     if ($null -eq $Dumps -or @($Dumps.Dirs.Keys).Count -eq 0) {
         $detail = 'выгрузки расширений нет, проверять нечего'
         if ($null -ne $Dumps -and @($Dumps.Problems).Count -gt 0) { $detail += ('. ' + (@($Dumps.Problems) -join ' | ')) }
-        Add-StepResult -Name $stepName -Status 'WARN' -Detail $detail
+        $erEmptyDiag = New-StepTelemetryDiagnostic -Kind 'exchange_rules' -Code 'no_dumps' -Counts @{ problems = $(if ($null -ne $Dumps) { @($Dumps.Problems).Count } else { 0 }) }
+        Add-StepResult -Name $stepName -Status 'WARN' -Detail $detail -Diagnostic $erEmptyDiag
         return
     }
     $result = Get-ExchangeRuleFindings -Dumps $Dumps -Exceptions $exchangeRuleExceptions
@@ -2314,7 +2374,20 @@ function Invoke-ExchangeRulesStep {
         Copy-Item -LiteralPath (Join-Path $RunDir 'exchange-rules.findings.txt') -Destination $exchangeRulesFindingsFile -Force
     }
     $watch.Stop()
-    Add-StepResult -Name $stepName -Status $status -Detail $detail -Log $logFile -Seconds ([int]$watch.Elapsed.TotalSeconds)
+    $erReasons = @()
+    if ($errors.Count -gt 0) { $erReasons += 'r1_errors' }
+    if ($newWarnings.Count -gt 0) { $erReasons += 'new_warnings' }
+    if (@($Dumps.Problems).Count -gt 0) { $erReasons += 'problems' }
+    $erCode = if ($erReasons.Count -eq 0) { 'passed' } elseif ($erReasons.Count -eq 1) { $erReasons[0] } else { 'multiple' }
+    $erItems = @((@($errors) + @($newWarnings)) | ForEach-Object { [string]$_.Key })
+    $erCounts = @{
+        hooks = $result.State.Count; modules = $result.Modules
+        r1Errors = $errors.Count; r1Excluded = $r1Excluded.Count
+        r2Warnings = $warnings.Count; r2NewWarnings = $newWarnings.Count
+        r3Changes = $changes.Count; r4Info = $r4Infos.Count; problems = @($Dumps.Problems).Count
+    }
+    $erDiag = New-StepTelemetryDiagnostic -Kind 'exchange_rules' -Code $erCode -Counts $erCounts -Items $erItems
+    Add-StepResult -Name $stepName -Status $status -Detail $detail -Log $logFile -Seconds ([int]$watch.Elapsed.TotalSeconds) -Diagnostic $erDiag
 }
 
 #endregion
@@ -2388,7 +2461,10 @@ function Invoke-MetricsStep {
     if ($slow.Count -gt 0) { $detail += ('. ' + (@($slowLines | Select-Object -First 3) -join ' | ') + '; все - metrics-slow.txt') }
     $status = 'OK'
     if ($slow.Count -gt 0) { $status = 'WARN' }
-    Add-StepResult -Name $stepName -Status $status -Detail $detail -Log (Join-Path $RunDir 'metrics-slow.txt')
+    $mCode = if ($slow.Count -gt 0) { 'slow_operations' } elseif ($compared -eq 0) { 'insufficient_history' } else { 'passed' }
+    $mItems = @($slow | Sort-Object Ratio -Descending | ForEach-Object { [string]$_.Key })
+    $mDiag = New-StepTelemetryDiagnostic -Kind 'metrics' -Code $mCode -Counts @{ measured = $After.Count; compared = $compared; slow = $slow.Count } -Items $mItems
+    Add-StepResult -Name $stepName -Status $status -Detail $detail -Log (Join-Path $RunDir 'metrics-slow.txt') -Diagnostic $mDiag
 }
 
 #endregion
@@ -6469,29 +6545,35 @@ function Complete-CanaryStepResult {
         Add-StatFact -Title $stepName -Seconds $ElapsedSeconds -Status $canaryStat
 
         if ($identityError) {
-            Add-StepResult -Name $stepName -Status 'FAIL' -Detail $identityError -Log $OutFile -Seconds $seconds
+            $canDiag = New-StepTelemetryDiagnostic -Kind 'canary' -Code 'login_failed' -Counts @{ activeExtensions = $activeCount; notApplied = $notApplied.Count }
+            Add-StepResult -Name $stepName -Status 'FAIL' -Detail $identityError -Log $OutFile -Seconds $seconds -Diagnostic $canDiag
             return $false
         }
         elseif ($status -ne 'ok') {
-            Add-StepResult -Name $stepName -Status 'FAIL' -Detail ("сеанс стартовал, но канарейка сообщила: {0}" -f ($content -join ' | ')) -Log $OutFile -Seconds $seconds
+            $canDiag = New-StepTelemetryDiagnostic -Kind 'canary' -Code 'login_failed' -Counts @{ activeExtensions = $activeCount; notApplied = $notApplied.Count }
+            Add-StepResult -Name $stepName -Status 'FAIL' -Detail ("сеанс стартовал, но канарейка сообщила: {0}" -f ($content -join ' | ')) -Log $OutFile -Seconds $seconds -Diagnostic $canDiag
             return $false
         }
         elseif ($notApplied.Count -gt 0) {
-            Add-StepResult -Name $stepName -Status 'FAIL' -Detail ("Расширения есть в базе, но не применились в сеансе: {0}. Сверь шаг «Проверка применимости» и журнал регистрации под этим пользователем." -f ($notApplied -join ', ')) -Log $OutFile -Seconds $seconds
+            $canDiag = New-StepTelemetryDiagnostic -Kind 'canary' -Code 'not_applied' -Counts @{ activeExtensions = $activeCount; notApplied = $notApplied.Count } -Items $notApplied
+            Add-StepResult -Name $stepName -Status 'FAIL' -Detail ("Расширения есть в базе, но не применились в сеансе: {0}. Сверь шаг «Проверка применимости» и журнал регистрации под этим пользователем." -f ($notApplied -join ', ')) -Log $OutFile -Seconds $seconds -Diagnostic $canDiag
             return $false
         }
         elseif ($extensionError.Count -gt 0) {
-            Add-StepResult -Name $stepName -Status 'WARN' -Detail ("вошёл за {0} с, но применение расширений не проверено: состав расширений не прочитан ({1})" -f $seconds, ([string]$extensionError[0]).Substring(9).Trim()) -Log $OutFile -Seconds $seconds
+            $canDiag = New-StepTelemetryDiagnostic -Kind 'canary' -Code 'extensions_unverified' -Counts @{ activeExtensions = $activeCount }
+            Add-StepResult -Name $stepName -Status 'WARN' -Detail ("вошёл за {0} с, но применение расширений не проверено: состав расширений не прочитан ({1})" -f $seconds, ([string]$extensionError[0]).Substring(9).Trim()) -Log $OutFile -Seconds $seconds -Diagnostic $canDiag
             return $true
         }
         else {
-            Add-StepResult -Name $stepName -Status 'OK' -Detail ("вошёл за {0} с, расширений в сеансе: {1}" -f $seconds, $activeCount) -Log $OutFile -Seconds $seconds
+            $canDiag = New-StepTelemetryDiagnostic -Kind 'canary' -Code 'passed' -Counts @{ activeExtensions = $activeCount }
+            Add-StepResult -Name $stepName -Status 'OK' -Detail ("вошёл за {0} с, расширений в сеансе: {1}" -f $seconds, $activeCount) -Log $OutFile -Seconds $seconds -Diagnostic $canDiag
             return $true
         }
     }
     elseif ($ProcessExited) {
         $code = if ($null -ne $Process) { $Process.ExitCode } else { 0 }
-        Add-StepResult -Name $stepName -Status 'FAIL' -Detail ("Клиент закрылся сам, результата нет (код {0}). Проверь вход под пользователем этого шага и журнал регистрации базы за время запуска." -f $code) -Seconds $seconds
+        $canDiag = New-StepTelemetryDiagnostic -Kind 'canary' -Code 'login_failed' -Counts @{ exitCode = $code }
+        Add-StepResult -Name $stepName -Status 'FAIL' -Detail ("Клиент закрылся сам, результата нет (код {0}). Проверь вход под пользователем этого шага и журнал регистрации базы за время запуска." -f $code) -Seconds $seconds -Diagnostic $canDiag
         return $false
     }
     else {
@@ -6509,7 +6591,8 @@ function Complete-CanaryStepResult {
         }
         $detail = "За {0} с результата нет: {1}. Проверь журнал регистрации за время входа и список окон клиента canary_{2}_windows.txt." -f $TimeoutSec, $stage, $UserNumber
         if ($windows.Count -gt 0) { $detail += (' Окна клиента: ' + ($windows -join ' | ')) }
-        Add-StepResult -Name $stepName -Status 'FAIL' -Detail $detail -Seconds $seconds
+        $canDiag = New-StepTelemetryDiagnostic -Kind 'canary' -Code 'timeout'
+        Add-StepResult -Name $stepName -Status 'FAIL' -Detail $detail -Seconds $seconds -Diagnostic $canDiag
         return $false
     }
 }
@@ -6601,7 +6684,11 @@ function Invoke-GateActionsStep {
         }
         if ($exitedBeforeStop) { $stage += ('. Клиент закрылся с кодом {0}' -f $process.ExitCode) }
         Add-StatFact -Title $stepName -Seconds $watch.Elapsed.TotalSeconds -Status 'FAIL'
-        Add-StepResult -Name $stepName -Status 'FAIL' -Detail ('за {0} с итога нет: {1}' -f $seconds, $stage) -Log $paramsFile -Seconds $seconds
+        $actFailCounts = @{}
+        if ($exitedBeforeStop) { $actFailCounts.exitCode = $process.ExitCode }
+        $actFailCode = if ($exitedBeforeStop) { 'exec_failed' } else { 'timeout' }
+        $actFailDiag = New-StepTelemetryDiagnostic -Kind 'actions' -Code $actFailCode -Counts $actFailCounts
+        Add-StepResult -Name $stepName -Status 'FAIL' -Detail ('за {0} с итога нет: {1}' -f $seconds, $stage) -Log $paramsFile -Seconds $seconds -Diagnostic $actFailDiag
         return
     }
     if (-not (Wait-UiProcess -Process $process -TimeoutSec 60)) { try { Stop-Process -Id $process.Id -Force -ErrorAction Stop } catch { } }
@@ -6677,10 +6764,14 @@ function Invoke-GateActionsStep {
     if ($stepStatus -eq 'FAIL') { $parts.Add('Перед повтором сверь идентификаторы из actions.txt с регистром выполненных действий.') }
     if ($historyText) { $parts.Add($historyText) }
     if ($logRows.Count -gt 0) { $parts.Add(('журнал действий - actions\log.txt: {0}' -f ((@($logRows | Select-Object -First 3)) -join ' | '))) }
+    $actCode = if ($stepStatus -eq 'FAIL') { 'failed' } elseif ($stepStatus -eq 'WARN') { 'warning' } else { 'passed' }
+    $actItems = @($done.ToArray()) + @($notRun.ToArray())
+    $actDiag = New-StepTelemetryDiagnostic -Kind 'actions' -Code $actCode -Counts @{ total = $script:GateActions.Count } -Items $actItems
     Add-StatFact -Title $stepName -Seconds $watch.Elapsed.TotalSeconds -Status $stepStatus
-    Add-StepResult -Name $stepName -Status $stepStatus -Detail ($parts -join '; ') -Log $outFile -Seconds $seconds
+    Add-StepResult -Name $stepName -Status $stepStatus -Detail ($parts -join '; ') -Log $outFile -Seconds $seconds -Diagnostic $actDiag
     if ($history -like 'error*') {
-        Add-StepResult -Name 'История загрузок' -Status 'WARN' -Detail ('запись в {0} не удалась: {1}' -f [string](Get-Setting $cfg 'HistoryRegister' ''), $history.Substring(5).TrimStart('|'))
+        $histDiag = New-StepTelemetryDiagnostic -Kind 'actions' -Code 'warning'
+        Add-StepResult -Name 'История загрузок' -Status 'WARN' -Detail ('запись в {0} не удалась: {1}' -f [string](Get-Setting $cfg 'HistoryRegister' ''), $history.Substring(5).TrimStart('|')) -Diagnostic $histDiag
     }
 }
 
@@ -6893,21 +6984,25 @@ function Add-SimpleStep {
     if ($Blocking) { $badStatus = 'FAIL' }
     if ($Result.TimedOut) {
         $detail = "Таймаут конфигуратора через {0} с. Последние строки: {1}. Перед повтором проверь журнал и какие изменения шага успели примениться." -f $Result.Seconds, (Get-LogTail $Result.Lines)
-        Add-StepResult -Name $Name -Status $badStatus -Detail $detail -Log $Result.Log -Seconds $Result.Seconds
+        $diag = New-StepTelemetryDiagnostic -Kind 'generic' -Code 'timeout'
+        Add-StepResult -Name $Name -Status $badStatus -Detail $detail -Log $Result.Log -Seconds $Result.Seconds -Diagnostic $diag
         return $false
     }
     if ($Result.ExitCode -eq 0) {
-        Add-StepResult -Name $Name -Status 'OK' -Detail ("{0} с" -f $Result.Seconds) -Log $Result.Log -Seconds $Result.Seconds
+        $diag = New-StepTelemetryDiagnostic -Kind 'generic' -Code 'passed'
+        Add-StepResult -Name $Name -Status 'OK' -Detail ("{0} с" -f $Result.Seconds) -Log $Result.Log -Seconds $Result.Seconds -Diagnostic $diag
         return $true
     }
     if (Test-DesignerBusy $Result.Lines) {
         $script:StopRun = $true
         $detail = "конфигуратор этой базы открыт в другом сеансе: закрой его и запусти прогон заново. {0}" -f (Get-LogTail $Result.Lines 2)
-        Add-StepResult -Name $Name -Status 'FAIL' -Detail $detail -Log $Result.Log -Seconds $Result.Seconds
+        $diag = New-StepTelemetryDiagnostic -Kind 'generic' -Code 'designer_busy'
+        Add-StepResult -Name $Name -Status 'FAIL' -Detail $detail -Log $Result.Log -Seconds $Result.Seconds -Diagnostic $diag
         return $false
     }
     $detail = "Конфигуратор вернул код {0}. Сообщение 1С: {1}. Проверь журнал шага и устрани указанную причину перед повтором." -f $Result.ExitCode, (Get-LogTail $Result.Lines)
-    Add-StepResult -Name $Name -Status $badStatus -Detail $detail -Log $Result.Log -Seconds $Result.Seconds
+    $diag = New-StepTelemetryDiagnostic -Kind 'generic' -Code 'exec_failed' -Counts @{ exitCode = $Result.ExitCode }
+    Add-StepResult -Name $Name -Status $badStatus -Detail $detail -Log $Result.Log -Seconds $Result.Seconds -Diagnostic $diag
     return $false
 }
 
@@ -6922,7 +7017,8 @@ function Add-CheckStep {
     $rawRecords = @(ConvertTo-CheckRecords $Result.Lines)
     if ($Result.ExitCode -eq 101 -and $rawRecords.Count -eq 0 -and -not $Result.TimedOut) {
         # До исключения известных сообщений: у выполненной проверки с кодом 101 должна быть хотя бы одна запись.
-        Add-StepResult -Name $Name -Status $badStatus -Detail 'Код 101, но в журнале конфигуратора нет замечаний или файл /Out отсутствует. Проверь право записи в папку прогона и повтори проверку. Сравнение с эталоном не выполнено.' -Log $Result.Log -Seconds $Result.Seconds
+        $chkDiag = New-StepTelemetryDiagnostic -Kind 'config_check' -Code 'empty_log_101' -Counts @{ exitCode = $Result.ExitCode }
+        Add-StepResult -Name $Name -Status $badStatus -Detail 'Код 101, но в журнале конфигуратора нет замечаний или файл /Out отсутствует. Проверь право записи в папку прогона и повтори проверку. Сравнение с эталоном не выполнено.' -Log $Result.Log -Seconds $Result.Seconds -Diagnostic $chkDiag
         return
     }
     $records = $rawRecords
@@ -6937,19 +7033,22 @@ function Add-CheckStep {
 
     if ($Result.TimedOut) {
         $detail = "Таймаут проверки конфигуратором через {0} с. Последние строки: {1}. Проверь журнал и длительность предыдущего прогона, затем повтори проверку (TimeoutCheckMin)." -f $Result.Seconds, (Get-LogTail $Result.Lines)
-        Add-StepResult -Name $Name -Status $badStatus -Detail $detail -Log $Result.Log -Seconds $Result.Seconds
+        $chkDiag = New-StepTelemetryDiagnostic -Kind 'config_check' -Code 'timeout'
+        Add-StepResult -Name $Name -Status $badStatus -Detail $detail -Log $Result.Log -Seconds $Result.Seconds -Diagnostic $chkDiag
         return
     }
     if (Test-DesignerBusy $Result.Lines) {
         $script:StopRun = $true
         $detail = "конфигуратор этой базы открыт в другом сеансе: закрой его и запусти прогон заново. {0}" -f (Get-LogTail $Result.Lines 2)
-        Add-StepResult -Name $Name -Status 'FAIL' -Detail $detail -Log $Result.Log -Seconds $Result.Seconds
+        $chkDiag = New-StepTelemetryDiagnostic -Kind 'config_check' -Code 'designer_busy'
+        Add-StepResult -Name $Name -Status 'FAIL' -Detail $detail -Log $Result.Log -Seconds $Result.Seconds -Diagnostic $chkDiag
         return
     }
     # 0 - чисто, 101 - проверка выполнена и нашла замечания. Любой другой код - проверка не выполнилась.
     if ($Result.ExitCode -ne 0 -and $Result.ExitCode -ne 101) {
         $detail = "код {0}, проверка не выполнилась: {1}. Устрани причину из журнала конфигуратора и повтори проверку." -f $Result.ExitCode, (Get-LogTail $Result.Lines 3)
-        Add-StepResult -Name $Name -Status $badStatus -Detail $detail -Log $Result.Log -Seconds $Result.Seconds
+        $chkDiag = New-StepTelemetryDiagnostic -Kind 'config_check' -Code 'exec_failed' -Counts @{ exitCode = $Result.ExitCode }
+        Add-StepResult -Name $Name -Status $badStatus -Detail $detail -Log $Result.Log -Seconds $Result.Seconds -Diagnostic $chkDiag
         return
     }
     # Записи - только у проверки, которая выполнилась: иначе разбор (report.ps1) сравнивал бы с эталоном текст
@@ -6962,11 +7061,14 @@ function Add-CheckStep {
 
     if (-not $comparison.HasBaseline) {
         if ($records.Count -eq 0) {
-            Add-StepResult -Name $Name -Status 'OK' -Detail ("замечаний нет, {0} с" -f $Result.Seconds) -Log $Result.Log -Seconds $Result.Seconds
+            $chkDiag = New-StepTelemetryDiagnostic -Kind 'config_check' -Code 'passed' -Counts @{ known = 0; newLines = 0 }
+            Add-StepResult -Name $Name -Status 'OK' -Detail ("замечаний нет, {0} с" -f $Result.Seconds) -Log $Result.Log -Seconds $Result.Seconds -Diagnostic $chkDiag
             return
         }
         $detail = "замечаний: {0}, эталона нет. Открой журнал, исправь ошибки и повтори проверку. Известные замечания можно принять после проверки. Первая запись: {1}" -f $records.Count, $records[0]
-        Add-StepResult -Name $Name -Status $badStatus -Detail $detail -Log $Result.Log -Seconds $Result.Seconds
+        $chkItems = @($records | ForEach-Object { Get-CheckRecordTelemetryKey $_ } | Where-Object { $_ })
+        $chkDiag = New-StepTelemetryDiagnostic -Kind 'config_check' -Code 'no_baseline' -Counts @{ newLines = $records.Count; exitCode = $Result.ExitCode } -Items $chkItems
+        Add-StepResult -Name $Name -Status $badStatus -Detail $detail -Log $Result.Log -Seconds $Result.Seconds -Diagnostic $chkDiag
         return
     }
 
@@ -6990,7 +7092,8 @@ function Add-CheckStep {
     }
 
     if ($comparison.NewLines.Count -eq 0) {
-        Add-StepResult -Name $Name -Status 'OK' -Detail ("новых замечаний нет, {0}, {1} с" -f $tail, $Result.Seconds) -Log $Result.Log -Seconds $Result.Seconds
+        $chkDiag = New-StepTelemetryDiagnostic -Kind 'config_check' -Code 'passed' -Counts @{ known = $knownNow; missing = $comparison.Missing.Count; newLines = 0 }
+        Add-StepResult -Name $Name -Status 'OK' -Detail ("новых замечаний нет, {0}, {1} с" -f $tail, $Result.Seconds) -Log $Result.Log -Seconds $Result.Seconds -Diagnostic $chkDiag
         return
     }
 
@@ -7001,11 +7104,17 @@ function Add-CheckStep {
     $kindText = (@($kindCounts.Keys | ForEach-Object { "{0}: {1}" -f $_, $kindCounts[$_] }) -join ', ')
     $sample = (@($newOrdered | Select-Object -First 3 | ForEach-Object { if ($_.Length -gt 220) { $_.Substring(0, 220) + '...' } else { $_ } }) -join ' | ')
     $detail = "новых замечаний: {0} ({1}), файл {2}.new.txt; {3}. {4}" -f $comparison.NewLines.Count, $kindText, $FileKey, $tail, $sample
+    $chkItems = @($newOrdered | ForEach-Object { Get-CheckRecordTelemetryKey $_ } | Where-Object { $_ })
+    $chkCode = if ($newRed.Count -gt 0) { 'new_errors' } else { 'new_warnings' }
+    $chkDiag = New-StepTelemetryDiagnostic -Kind 'config_check' -Code $chkCode -Counts @{
+        newLines = $comparison.NewLines.Count; newRed = $newRed.Count; newYellow = $newYellow.Count
+        known = $knownNow; missing = $comparison.Missing.Count; exitCode = $Result.ExitCode
+    } -Items $chkItems
     if ($newRed.Count -gt 0) {
-        Add-StepResult -Name $Name -Status $badStatus -Detail $detail -Log $Result.Log -Seconds $Result.Seconds
+        Add-StepResult -Name $Name -Status $badStatus -Detail $detail -Log $Result.Log -Seconds $Result.Seconds -Diagnostic $chkDiag
     }
     else {
-        Add-StepResult -Name $Name -Status 'WARN' -Detail $detail -Log $Result.Log -Seconds $Result.Seconds
+        Add-StepResult -Name $Name -Status 'WARN' -Detail $detail -Log $Result.Log -Seconds $Result.Seconds -Diagnostic $chkDiag
     }
 }
 
@@ -9660,17 +9769,20 @@ elseif ($kitItems.Count -gt 0 -and -not $selfCheckOff) {
         $detail += ('; снималось заново, потому что ' + $fullReason) # ** Хлебников С.Ю. 20261120
         if ($before.Problems.Count -gt 0) {
             $detail += ('. Прогон неполный: ' + ($before.Problems -join ' | '))
-            Add-StepResult -Name $stepName -Status 'WARN' -Detail $detail -Log $before.Journal -Seconds $before.Seconds
+            $beforeDiag = New-StepTelemetryDiagnostic -Kind 'selfcheck' -Code 'incomplete' -Counts @{ records = $before.Records.Count; errorsTotal = $errorsBefore; problems = $before.Problems.Count }
+            Add-StepResult -Name $stepName -Status 'WARN' -Detail $detail -Log $before.Journal -Seconds $before.Seconds -Diagnostic $beforeDiag
         }
         else {
-            Add-StepResult -Name $stepName -Status 'OK' -Detail $detail -Log $before.Journal -Seconds $before.Seconds
+            $beforeDiag = New-StepTelemetryDiagnostic -Kind 'selfcheck' -Code 'passed' -Counts @{ records = $before.Records.Count; errorsTotal = $errorsBefore }
+            Add-StepResult -Name $stepName -Status 'OK' -Detail $detail -Log $before.Journal -Seconds $before.Seconds -Diagnostic $beforeDiag
         }
     }
     else {
         $detail = "{0}. Состояние до загрузки не снято" -f (Get-SelfCheckFailure $before)
         if (Test-Path -LiteralPath $selfCheckReferenceFile) { $detail += ': сравнение будет с прежним эталоном самопроверки' }
         else { $detail += ': сравнивать будет не с чем' }
-        Add-StepResult -Name $stepName -Status 'WARN' -Detail $detail -Log $before.Journal -Seconds $before.Seconds
+        $beforeFailDiag = New-StepTelemetryDiagnostic -Kind 'selfcheck' -Code 'failed'
+        Add-StepResult -Name $stepName -Status 'WARN' -Detail $detail -Log $before.Journal -Seconds $before.Seconds -Diagnostic $beforeFailDiag
     }
     if ($exchangeBeforeFile -and $exchangeBeforeFile -eq $selfCheckExchangeFile) { $script:RunState.exchangeBefore = 'baseline' }
     elseif ($exchangeBeforeFile) { $script:RunState.exchangeBefore = 'run' }
@@ -9868,7 +9980,8 @@ if ($batchProcessingRegister -and -not $loadReused -and $proceed -and $kitProces
             $builtFile = Join-Path $procDir $proc.FileName
             $result = Complete-ProcessingBuild $buildArgs
             if ($result.ExitCode -eq 0 -and -not $result.TimedOut -and -not (Test-Path -LiteralPath $builtFile)) {
-                Add-StepResult -Name $buildArgs.Title -Status 'FAIL' -Detail ("Конфигуратор завершился с кодом 0, но не создал {0}. Проверь журнал сборки, XML выгрузки и доступ на запись в папку прогона." -f $proc.FileName) -Log $result.Log -Seconds $result.Seconds
+                $buildMissingDiag = New-StepTelemetryDiagnostic -Kind 'processing' -Code 'build_failed' -Counts @{ exitCode = $result.ExitCode }
+                Add-StepResult -Name $buildArgs.Title -Status 'FAIL' -Detail ("Конфигуратор завершился с кодом 0, но не создал {0}. Проверь журнал сборки, XML выгрузки и доступ на запись в папку прогона." -f $proc.FileName) -Log $result.Log -Seconds $result.Seconds -Diagnostic $buildMissingDiag
                 $proceed = $false; $batchBuiltOk = $false; break
             }
             $proceed = Add-SimpleStep -Name $buildArgs.Title -Result $result -Blocking $true
@@ -9882,7 +9995,8 @@ if ($batchProcessingRegister -and -not $loadReused -and $proceed -and $kitProces
         }
         $batchReadySha[$proc] = $actualSha
         if ($null -ne $proc.PSObject.Properties['ExpectSha256'] -and $proc.ExpectSha256 -and $actualSha -ne $proc.ExpectSha256) {
-            Add-StepResult -Name ("Записать в справочник {0}" -f $proc.Name) -Status 'FAIL' -Detail ("SHA-256 файла {0}, а в Git записан {1}. Регистрация остановлена до записи. Получи заново файл из проверяемого коммита и сверь его контрольную сумму." -f $actualSha, $proc.ExpectSha256)
+            $shaMismatchDiag = New-StepTelemetryDiagnostic -Kind 'processing' -Code 'hash_mismatch'
+            Add-StepResult -Name ("Записать в справочник {0}" -f $proc.Name) -Status 'FAIL' -Detail ("SHA-256 файла {0}, а в Git записан {1}. Регистрация остановлена до записи. Получи заново файл из проверяемого коммита и сверь его контрольную сумму." -f $actualSha, $proc.ExpectSha256) -Diagnostic $shaMismatchDiag
             $batchShaFailedIndex = $bi
             $proceed = $false; $batchBuiltOk = $false; break
         }
@@ -9934,7 +10048,8 @@ for ($procIndex = 0; $procIndex -lt $kitProcessings.Count; $procIndex++) {
             $builtFile = Join-Path $procDir $proc.FileName
             $result = Complete-ProcessingBuild $buildArgs
             if ($result.ExitCode -eq 0 -and -not $result.TimedOut -and -not (Test-Path -LiteralPath $builtFile)) {
-                Add-StepResult -Name $buildName -Status 'FAIL' -Detail ("Конфигуратор завершился с кодом 0, но не создал {0}. Проверь журнал сборки, XML выгрузки и доступ на запись в папку прогона." -f $proc.FileName) -Log $result.Log -Seconds $result.Seconds
+                $buildMissingDiag2 = New-StepTelemetryDiagnostic -Kind 'processing' -Code 'build_failed' -Counts @{ exitCode = $result.ExitCode }
+                Add-StepResult -Name $buildName -Status 'FAIL' -Detail ("Конфигуратор завершился с кодом 0, но не создал {0}. Проверь журнал сборки, XML выгрузки и доступ на запись в папку прогона." -f $proc.FileName) -Log $result.Log -Seconds $result.Seconds -Diagnostic $buildMissingDiag2
                 $proceed = $false
                 continue
             }
@@ -9952,7 +10067,8 @@ for ($procIndex = 0; $procIndex -lt $kitProcessings.Count; $procIndex++) {
         # Файл целиком (раздел 5.26): ставится только с тем sha256, что записан в git.
         if ($null -ne $proc.PSObject.Properties['ExpectSha256'] -and $proc.ExpectSha256) {
             if ($actualSha -ne $proc.ExpectSha256) {
-                Add-StepResult -Name $registerName -Status 'FAIL' -Detail ("SHA-256 файла {0}, а в Git записан {1}. Регистрация остановлена до записи. Получи заново файл из проверяемого коммита и сверь его контрольную сумму." -f $actualSha, $proc.ExpectSha256)
+                $shaMismatchDiag2 = New-StepTelemetryDiagnostic -Kind 'processing' -Code 'hash_mismatch'
+                Add-StepResult -Name $registerName -Status 'FAIL' -Detail ("SHA-256 файла {0}, а в Git записан {1}. Регистрация остановлена до записи. Получи заново файл из проверяемого коммита и сверь его контрольную сумму." -f $actualSha, $proc.ExpectSha256) -Diagnostic $shaMismatchDiag2
                 $proceed = $false
                 continue
             }
@@ -10015,19 +10131,22 @@ for ($procIndex = 0; $procIndex -lt $kitProcessings.Count; $procIndex++) {
     if ($session.State -ne 'result') {
         # Итога нет: записалась ли обработка, неизвестно. Если прежняя версия успела сохраниться, откат возможен.
         $proc.Touched = $true
-        Add-StepResult -Name $registerName -Status 'FAIL' -Detail (Get-ProcessingFailure $session) -Log $session.ResultFile -Seconds $session.Seconds
+        $regFailDiag = New-StepTelemetryDiagnostic -Kind 'processing' -Code 'register_failed'
+        Add-StepResult -Name $registerName -Status 'FAIL' -Detail (Get-ProcessingFailure $session) -Log $session.ResultFile -Seconds $session.Seconds -Diagnostic $regFailDiag
         $proceed = $false
         continue
     }
     if ($session.Status -ne 'done' -and -not $proc.Ref) {
         # Не записана: справочник не менялся.
-        Add-StepResult -Name $registerName -Status 'FAIL' -Detail ("не записана: {0}" -f $session.Message) -Log $session.ResultFile -Seconds $session.Seconds
+        $regFailDiag2 = New-StepTelemetryDiagnostic -Kind 'processing' -Code 'register_failed'
+        Add-StepResult -Name $registerName -Status 'FAIL' -Detail ("не записана: {0}" -f $session.Message) -Log $session.ResultFile -Seconds $session.Seconds -Diagnostic $regFailDiag2
         $proceed = $false
         continue
     }
     $proc.Touched = $true
     if ($targetRef -and $proc.Ref -and $proc.Ref -ne $targetRef) {
-        Add-StepResult -Name $registerName -Status 'FAIL' -Detail ("записалась не в тот элемент справочника: {0}, ждали {1}" -f $proc.Ref, $targetRef) -Log $session.ResultFile -Seconds $session.Seconds
+        $refMismatchDiag = New-StepTelemetryDiagnostic -Kind 'processing' -Code 'ref_mismatch'
+        Add-StepResult -Name $registerName -Status 'FAIL' -Detail ("записалась не в тот элемент справочника: {0}, ждали {1}" -f $proc.Ref, $targetRef) -Log $session.ResultFile -Seconds $session.Seconds -Diagnostic $refMismatchDiag
         $proceed = $false
         continue
     }
@@ -10052,11 +10171,13 @@ for ($procIndex = 0; $procIndex -lt $kitProcessings.Count; $procIndex++) {
     if ([string](Get-Setting $values 'check' '') -eq 'error') { $problems.Add(("не подключилась после записи: {0}" -f (Get-Setting $values 'checkerror' ''))) }
     foreach ($formError in $session.FormErrors) { $problems.Add(("форма не создаётся: {0}" -f $formError)) }
     if ($problems.Count -gt 0) {
-        Add-StepResult -Name $registerName -Status 'FAIL' -Detail ($detail + '. ' + ($problems -join ' | ')) -Log $session.ResultFile -Seconds $session.Seconds
+        $probeFailDiag = New-StepTelemetryDiagnostic -Kind 'processing' -Code 'probe_failed' -Counts @{ problems = $problems.Count }
+        Add-StepResult -Name $registerName -Status 'FAIL' -Detail ($detail + '. ' + ($problems -join ' | ')) -Log $session.ResultFile -Seconds $session.Seconds -Diagnostic $probeFailDiag
         if ($null -ne $batchSessions -and $session.Status -ne 'done') { $proceed = $false }
     }
     else {
-        Add-StepResult -Name $registerName -Status 'OK' -Detail ($detail + '; объект подключён, проверка завершена') -Log $session.ResultFile -Seconds $session.Seconds
+        $regOkDiag = New-StepTelemetryDiagnostic -Kind 'processing' -Code 'passed'
+        Add-StepResult -Name $registerName -Status 'OK' -Detail ($detail + '; объект подключён, проверка завершена') -Log $session.ResultFile -Seconds $session.Seconds -Diagnostic $regOkDiag
         $proc.Loaded = $true
         $proc.LoadedSha256 = $actualSha
         if ($values['cardjson']) {
@@ -10216,10 +10337,12 @@ elseif (-not $proceed) {
     $canaryState = 'skipped'
 }
 elseif ($canaryUsers.Count -eq 0) {
-    Add-StepResult -Name 'Канареечный вход' -Status 'WARN' -Detail 'Проверка входа пропущена: в config.psd1 пустой список CanaryUsers. Укажи пользователей для проверки и повтори вход.'
+    $canNoUsersDiag = New-StepTelemetryDiagnostic -Kind 'canary' -Code 'no_users'
+    Add-StepResult -Name 'Канареечный вход' -Status 'WARN' -Detail 'Проверка входа пропущена: в config.psd1 пустой список CanaryUsers. Укажи пользователей для проверки и повтори вход.' -Diagnostic $canNoUsersDiag
 }
 elseif (-not (Test-Path -LiteralPath $v8c)) {
-    Add-StepResult -Name 'Канареечный вход' -Status 'WARN' -Detail "нет тонкого клиента $v8c"
+    $canNoClientDiag = New-StepTelemetryDiagnostic -Kind 'canary' -Code 'missing_client'
+    Add-StepResult -Name 'Канареечный вход' -Status 'WARN' -Detail "нет тонкого клиента $v8c" -Diagnostic $canNoClientDiag
 }
 else {
     $actionsWillRun = ($script:GateActionsNeeded -and -not $script:GateActionsProblem -and -not $script:StopRun -and ($null -eq $script:ResumeRun -or -not $script:ResumeRun.Reused.ContainsKey('actions')))
@@ -10241,12 +10364,14 @@ else {
             continue
         }
         if (-not (Test-Path -LiteralPath $canaryEpf)) {
-            Add-StepResult -Name $stepName -Status 'WARN' -Detail "Проверка входа пропущена. Восстанови обработку $canaryEpf из поставки гейта и повтори вход."
+            $canNoEpfDiag = New-StepTelemetryDiagnostic -Kind 'canary' -Code 'missing_epf'
+            Add-StepResult -Name $stepName -Status 'WARN' -Detail "Проверка входа пропущена. Восстанови обработку $canaryEpf из поставки гейта и повтори вход." -Diagnostic $canNoEpfDiag
             continue
         }
         try { $authArgs = @(Get-GateCanaryAuthArgs $user) }
         catch {
-            Add-StepResult -Name $stepName -Status 'FAIL' -Detail ("Не удалось подготовить вход: {0}" -f $_.Exception.Message)
+            $canAuthFailDiag = New-StepTelemetryDiagnostic -Kind 'canary' -Code 'login_failed'
+            Add-StepResult -Name $stepName -Status 'FAIL' -Detail ("Не удалось подготовить вход: {0}" -f $_.Exception.Message) -Diagnostic $canAuthFailDiag
             continue
         }
         $outFile = Join-Path $RunDir ("canary_{0}.txt" -f $userNumber)
@@ -10263,7 +10388,8 @@ else {
         $watch = [System.Diagnostics.Stopwatch]::StartNew()
         try { $process = Start-RunPlatformProcess -Exe $v8c -ArgumentLine $argLine -Title $stepName }
         catch {
-            Add-StepResult -Name $stepName -Status 'FAIL' -Detail $_.Exception.Message
+            $canStartFailDiag = New-StepTelemetryDiagnostic -Kind 'canary' -Code 'login_failed'
+            Add-StepResult -Name $stepName -Status 'FAIL' -Detail $_.Exception.Message -Diagnostic $canStartFailDiag
             continue
         }
         $null = $process.Handle
@@ -10309,10 +10435,13 @@ elseif (-not $proceed -or $script:StopRun) {
 elseif ($script:GateActionsProblem) {
     $problemStatus = 'FAIL'
     if ($script:GateActions.Count -eq 0) { $problemStatus = 'WARN' }
-    Add-StepResult -Name 'Действия после обновления' -Status $problemStatus -Detail $script:GateActionsProblem
+    $actProbCode = if ($problemStatus -eq 'WARN') { 'warning' } else { 'failed' }
+    $actProbDiag = New-StepTelemetryDiagnostic -Kind 'actions' -Code $actProbCode -Counts @{ total = $script:GateActions.Count }
+    Add-StepResult -Name 'Действия после обновления' -Status $problemStatus -Detail $script:GateActionsProblem -Diagnostic $actProbDiag
 }
 elseif (-not (Test-Path -LiteralPath $v8c)) {
-    Add-StepResult -Name 'Действия после обновления' -Status 'FAIL' -Detail "нет тонкого клиента ${v8c}: действия не выполнялись"
+    $actNoClientDiag = New-StepTelemetryDiagnostic -Kind 'actions' -Code 'missing_client'
+    Add-StepResult -Name 'Действия после обновления' -Status 'FAIL' -Detail "нет тонкого клиента ${v8c}: действия не выполнялись" -Diagnostic $actNoClientDiag
 }
 else {
     Invoke-GateActionsStep
@@ -10383,7 +10512,8 @@ elseif (-not $runSelfCheck) {
     $selfCheckState = 'na'
 }
 elseif ($selfCheckOff) {
-    Add-StepResult -Name $afterName -Status 'WARN' -Detail $selfCheckOff
+    $scDisabledDiag = New-StepTelemetryDiagnostic -Kind 'selfcheck' -Code 'disabled'
+    Add-StepResult -Name $afterName -Status 'WARN' -Detail $selfCheckOff -Diagnostic $scDisabledDiag
 }
 elseif (-not $proceed) {
     Add-StepResult -Name $afterName -Status 'SKIP' -Detail 'пропущено: загрузка не прошла'
@@ -10398,7 +10528,8 @@ else {
     $minutes = [int][Math]::Ceiling($after.Seconds / 60)
 
     if ($after.State -ne 'done' -and $after.State -ne 'incomplete') {
-        Add-StepResult -Name $afterName -Status 'FAIL' -Detail (Get-SelfCheckFailure $after) -Log $after.Journal -Seconds $after.Seconds
+        $scFailDiag = New-StepTelemetryDiagnostic -Kind 'selfcheck' -Code 'failed' -Counts @{ records = $after.Records.Count; problems = $after.Problems.Count }
+        Add-StepResult -Name $afterName -Status 'FAIL' -Detail (Get-SelfCheckFailure $after) -Log $after.Journal -Seconds $after.Seconds -Diagnostic $scFailDiag
     }
     else {
         Save-SelfCheckLastState -Fingerprint $after.Fingerprint -Parts $after.FingerprintParts
@@ -10422,6 +10553,7 @@ else {
         # Снимки шагов (сообщения обмена): тот же объект выгрузился по-другому - замечание (жёлтый).
         # Красным не делается: сообщение может измениться и по делу, решает человек, глядя на разницу.
         $snapshotChanged = 0
+        $snapshotComparison = $null
         if ($after.Snapshots.Count -gt 0 -or (Test-Path -LiteralPath $selfCheckSnapshotsFile)) {
             if (Test-Path -LiteralPath $selfCheckSnapshotsFile) {
                 New-Item -ItemType Directory -Path $referenceCopyDir -Force | Out-Null
@@ -10441,17 +10573,43 @@ else {
             Write-RunLog ("Снимки самопроверки: всего {0}, изменились {1}, новых {2}, пропало {3}" -f $snapshotComparison.Total, $snapshotChanged, $snapshotComparison.Added.Count, $snapshotComparison.Gone.Count)
         }
 
+        $scCounts = @{
+            records = $after.Records.Count
+            errorsTotal = $comparison.ErrorsTotal
+            newErrors = $comparison.NewErrors.Count
+            newWarnings = $comparison.NewWarnings.Count
+            newSkips = $comparison.NewSkips.Count
+            knownErrors = ($comparison.ErrorsTotal - $comparison.NewErrors.Count)
+            fixedErrors = $comparison.FixedErrors
+            goneOk = $comparison.GoneOk
+            problems = $after.Problems.Count
+            snapshotsTotal = $(if ($null -ne $snapshotComparison) { $snapshotComparison.Total } else { $after.Snapshots.Count })
+            snapshotsChanged = $snapshotChanged
+            snapshotsAdded = $(if ($null -ne $snapshotComparison) { $snapshotComparison.Added.Count } else { 0 })
+            snapshotsGone = $(if ($null -ne $snapshotComparison) { $snapshotComparison.Gone.Count } else { 0 })
+        }
+        $scItems = New-Object System.Collections.Generic.List[string]
+        foreach ($newRec in $newAll) {
+            $recKey = Get-SelfCheckRecordTelemetryKey $newRec
+            if ($recKey) { $scItems.Add($recKey) }
+        }
+        if ($null -ne $snapshotComparison -and $snapshotChanged -gt 0) {
+            foreach ($chg in @($snapshotComparison.Changed)) { if ($chg) { $scItems.Add([string]$chg) } }
+        }
+
         if (-not $comparison.HasReference) {
             if ($kitItems.Count -eq 0 -and $after.State -eq 'done') {
                 Save-SelfCheckReference -Records $after.Records -Label 'after' -Fingerprint $after.Fingerprint -Snapshots $after.Snapshots -Exchange $after.Exchange
                 $status = 'OK'
                 if ($comparison.ErrorsTotal -gt 0 -or $after.Problems.Count -gt 0) { $status = 'WARN' }
                 $detail = "эталона самопроверки не было: этот прогон стал эталоном, дальше красным будет только новое. Ошибки этого прогона посмотри в selfcheck-after.norm.txt. {0}" -f $tail
+                $scCode = if ($status -eq 'OK') { 'passed' } else { 'no_reference' }
             }
             else {
                 $status = 'WARN'
                 if ($comparison.ErrorsTotal -gt 0) { $status = 'FAIL' }
                 $detail = "сравнить не с чем: эталона самопроверки нет, а этот прогон эталоном стать не может (состояние до загрузки не снято либо прогон неполный). {0}" -f $tail
+                $scCode = 'no_reference'
             }
         }
         else {
@@ -10471,12 +10629,21 @@ else {
             elseif ($newAll.Count -gt 0 -or $after.Problems.Count -gt 0 -or $snapshotChanged -gt 0) { $status = 'WARN' }
             else { $status = 'OK' }
 
+            $scReasons = @()
+            if ($comparison.NewErrors.Count -gt 0) { $scReasons += 'new_errors' }
+            if ($comparison.NewWarnings.Count -gt 0) { $scReasons += 'new_warnings' }
+            if ($comparison.NewSkips.Count -gt 0) { $scReasons += 'new_skips' }
+            if ($snapshotChanged -gt 0) { $scReasons += 'snapshot_changed' }
+            if ($after.Problems.Count -gt 0) { $scReasons += 'incomplete' }
+            $scCode = if ($scReasons.Count -eq 0) { 'passed' } elseif ($scReasons.Count -eq 1) { $scReasons[0] } else { 'multiple' }
+
             # Эталон двигается сам, только когда нового нет совсем. Иначе - после просмотра, ключом -AcceptBaseline.
             if ($status -eq 'OK' -and $after.State -eq 'done') {
                 Save-SelfCheckReference -Records $after.Records -Label 'after' -Fingerprint $after.Fingerprint -Snapshots $after.Snapshots -Exchange $after.Exchange
             }
         }
-        Add-StepResult -Name $afterName -Status $status -Detail $detail -Log $after.Journal -Seconds $after.Seconds
+        $scDiag = New-StepTelemetryDiagnostic -Kind 'selfcheck' -Code $scCode -Counts $scCounts -Items $scItems.ToArray()
+        Add-StepResult -Name $afterName -Status $status -Detail $detail -Log $after.Journal -Seconds $after.Seconds -Diagnostic $scDiag
         # Обмены: итоги выгрузки «после» против «до» (с комплектом) или эталона (без комплекта).
         Invoke-ExchangeCompareStep -After $after.Exchange -BeforeFile $exchangeBeforeFile -WithKit ($kitItems.Count -gt 0)
         # Карта покрытия - по записям этой самопроверки; при неполном прогоне покрытие было бы занижено.
@@ -10570,7 +10737,8 @@ if ($null -ne $dependencies -and (Get-Setting $cfg 'ProdBase' '')) {
         $script:VerifiedActionPackage = $null
         $proofFile = Join-Path $RunDir 'actions\verified.json'
         if (Test-Path -LiteralPath $proofFile) { Remove-Item -LiteralPath $proofFile -ErrorAction Stop }
-        Add-StepResult -Name 'Зависимости действий' -Status 'FAIL' -Detail $_.Exception.Message
+        $depDiag = New-StepTelemetryDiagnostic -Kind 'actions' -Code 'failed'
+        Add-StepResult -Name 'Зависимости действий' -Status 'FAIL' -Detail $_.Exception.Message -Diagnostic $depDiag
     }
 }
 $failed = @($script:Steps | Where-Object { $_.status -eq 'FAIL' })

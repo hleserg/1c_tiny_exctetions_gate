@@ -195,6 +195,153 @@ function ConvertTo-OperationUnitTests {
 }
 # ** Хлебников С.Ю. 20261204 конец
 
+# ** Хлебников С.Ю. 20261209 Белый список диагностики шагов, устойчивые замечания и сжатие running-тиков.
+function ConvertTo-OperationStepDiagnostic {
+    param($Value, $Secrets)
+    $fields = ConvertTo-OperationFieldMap $Value
+    if ($null -eq $fields -or $fields['kind'] -isnot [string] -or $fields['kind'] -cnotin @(
+        'selfcheck','exchange','coverage','exchange_rules','metrics','config_check','canary','actions','processing','extension','generic')) { return }
+    if ($fields['code'] -isnot [string] -or $fields['code'] -cnotin @(
+        'passed','no_reference','new_errors','new_warnings','new_skips','snapshot_changed','incomplete','multiple','failed',
+        'disabled','not_checked','broken','new_failed','still_broken','new_uncovered','receive_unchecked','problems',
+        'no_dumps','r1_errors','slow_operations','insufficient_history','no_baseline','timeout','designer_busy',
+        'empty_log_101','exec_failed','not_applied','extensions_unverified','login_failed','no_users','missing_client',
+        'missing_epf','warning','hash_mismatch','build_failed','register_failed','ref_mismatch','probe_failed',
+        'load_failed','update_failed','conflict','dump_failed')) { return }
+    $safe = [ordered]@{ kind = $fields['kind']; code = $fields['code'] }
+    if ($null -ne $fields['counts']) {
+        $rawCounts = ConvertTo-OperationFieldMap $fields['counts']
+        if ($null -ne $rawCounts) {
+            $counts = [ordered]@{}
+            foreach ($key in @(
+                'records','errorsTotal','newErrors','newWarnings','newSkips','knownErrors','fixedErrors','goneOk','problems',
+                'snapshotsTotal','snapshotsChanged','snapshotsAdded','snapshotsGone',
+                'exchangeTotal','exchangeOk','broken','newFailed','stillBroken','fixed','gone','rulesChanged',
+                'total','covered','compiledOnly','uncovered','newUncovered','testHints','receiveUnchecked',
+                'r1Errors','r1Excluded','r2Warnings','r2NewWarnings','r3Changes','r4Info','modules','hooks',
+                'measured','compared','slow',
+                'newLines','newRed','newYellow','known','missing',
+                'activeExtensions','notApplied','exitCode')) {
+                if (-not $rawCounts.Contains($key) -or $null -eq $rawCounts[$key]) { continue }
+                $rawNum = [string]$rawCounts[$key]
+                $pattern = if ($key -ceq 'exitCode') { '^-?[0-9]{1,10}$' } else { '^[0-9]{1,9}$' }
+                if ($rawNum -cmatch $pattern) { $counts[$key] = [long]$rawNum }
+            }
+            if ($counts.Count -gt 0) { $safe.counts = $counts }
+        }
+    }
+    if ($null -ne $fields['items']) {
+        $items = @(
+            foreach ($item in @($fields['items'])) {
+                if ($item -isnot [string] -or $item.Length -lt 1 -or $item.Length -gt 180) { continue }
+                if ($item -cmatch '^[a-zA-Z]:' -or $item -match '(?i)(?:gh[pousr]_|github_pat_|AKIA|xox[baprs]_|eyJ)') { continue }
+                if ($item -cnotmatch '^[\p{L}\p{Nd}_.-]+(?:[\|/:][\p{L}\p{Nd}_.-]+){0,7}$') { continue }
+                $blocked = $false
+                foreach ($secret in $Secrets) {
+                    if (Test-GateReportSecretValue $item $secret) { $blocked = $true; break }
+                }
+                if (-not $blocked) { $item }
+            }
+        )
+        if ($items.Count -gt 0) { $safe.items = @($items | Select-Object -Unique -First 20) }
+    }
+    return $safe
+}
+
+function Format-OperationStepDiagnosticSummary {
+    param($Diagnostic)
+    $fields = ConvertTo-OperationFieldMap $Diagnostic
+    if ($null -eq $fields) { return '' }
+    $codeLabels = @{
+        passed = 'пройдено'
+        no_reference = 'нет эталона'
+        new_errors = 'новые ошибки'
+        new_warnings = 'новые предупреждения'
+        new_skips = 'новые пропуски'
+        snapshot_changed = 'изменились снимки'
+        incomplete = 'неполный прогон'
+        multiple = 'несколько причин'
+        failed = 'ошибка выполнения'
+        disabled = 'отключено'
+        not_checked = 'обмен не проверен'
+        broken = 'сломалась выгрузка обмена'
+        new_failed = 'ошибка выгрузки нового объекта'
+        still_broken = 'обмен сломан до комплекта'
+        new_uncovered = 'новые пробелы покрытия'
+        receive_unchecked = 'не проверена загрузка обмена'
+        problems = 'проблемы подготовки'
+        no_dumps = 'нет выгрузок расширений'
+        r1_errors = 'ошибки правил обмена R1'
+        slow_operations = 'замедление операций'
+        insufficient_history = 'мало истории замеров'
+        no_baseline = 'нет эталона проверки'
+        timeout = 'таймаут'
+        designer_busy = 'конфигуратор занят'
+        empty_log_101 = 'код 101 без журнала'
+        exec_failed = 'ошибка запуска проверки'
+        not_applied = 'расширения не применились'
+        extensions_unverified = 'не проверен состав расширений'
+        login_failed = 'ошибка входа'
+        no_users = 'не заданы пользователи'
+        missing_client = 'нет тонкого клиента'
+        missing_epf = 'нет обработки'
+        warning = 'предупреждение'
+        hash_mismatch = 'не совпал SHA-256'
+        build_failed = 'ошибка сборки'
+        register_failed = 'ошибка записи в справочник'
+        ref_mismatch = 'неверная ссылка справочника'
+        probe_failed = 'ошибка проверки форм или подключения'
+        load_failed = 'ошибка загрузки'
+        update_failed = 'ошибка обновления конфигурации БД'
+        conflict = 'обнаружены ручные правки'
+        dump_failed = 'ошибка выгрузки'
+    }
+    $code = [string]$fields['code']
+    $summary = $codeLabels[$code]
+    if (-not $summary) { $summary = $code }
+    $countsMap = ConvertTo-OperationFieldMap $fields['counts']
+    if ($null -ne $countsMap) {
+        $pairs = New-Object System.Collections.Generic.List[string]
+        $keys = if ($countsMap -is [Collections.IDictionary]) { @($countsMap.Keys) } else { @($countsMap.PSObject.Properties | ForEach-Object { $_.Name }) }
+        foreach ($key in $keys) {
+            if ($pairs.Count -ge 6) { break }
+            $val = $countsMap[$key]
+            if ($null -ne $val -and [long]$val -ne 0) { $pairs.Add(('{0}={1}' -f $key, $val)) }
+        }
+        if ($pairs.Count -gt 0) { $summary += (' (' + ($pairs -join ', ') + ')') }
+    }
+    return $summary
+}
+
+function ConvertTo-OperationStepIssues {
+    param($Value, $Secrets)
+    $list = New-Object System.Collections.Generic.List[object]
+    foreach ($entry in @($Value)) {
+        $fields = ConvertTo-OperationFieldMap $entry
+        if ($null -eq $fields) { continue }
+        if ($fields['status'] -isnot [string] -or $fields['status'] -cnotin @('WARN','FAIL')) { continue }
+        if ($null -eq $fields['seq'] -or [string]$fields['seq'] -cnotmatch '^[0-9]{1,15}$') { continue }
+        if ($fields['time'] -isnot [string] -or -not $fields['time']) { continue }
+        $safeTitle = (Get-OperationPublicFields @{ title = $fields['title'] } $Secrets 'step')['title']
+        if (-not $safeTitle) { continue }
+        $issue = [ordered]@{ seq = [long]$fields['seq']; time = $fields['time']; status = $fields['status']; title = $safeTitle }
+        if ($null -ne $fields['step'] -and [string]$fields['step'] -cmatch '^[0-9]{1,9}$') { $issue.step = [long]$fields['step'] }
+        if ($null -ne $fields['seconds'] -and [string]$fields['seconds'] -cmatch '^[0-9]{1,15}$') { $issue.seconds = [long]$fields['seconds'] }
+        if ($null -ne $fields['diagnostic']) {
+            $diag = ConvertTo-OperationStepDiagnostic $fields['diagnostic'] $Secrets
+            if ($null -ne $diag) { $issue.diagnostic = $diag }
+        }
+        if ($null -ne $fields['unitTests']) {
+            $ut = ConvertTo-OperationUnitTests $fields['unitTests'] $Secrets
+            if ($null -ne $ut) { $issue.unitTests = $ut }
+        }
+        $list.Add($issue)
+    }
+    if ($list.Count -gt 50) { return , @($list.ToArray() | Select-Object -Last 50) }
+    return , $list.ToArray()
+}
+# ** Хлебников С.Ю. 20261209 конец
+
 function Get-OperationPublicFields {
     # Тексты интерфейса передаются как безопасные метки в точке выбора. Свободные
     # ответы, диагностические сообщения, имена пользователей, баз и серверов не копируем.
@@ -207,6 +354,10 @@ function Get-OperationPublicFields {
     foreach ($key in $Fields.Keys) {
         $value = $Fields[$key]
         switch -Regex ($key) {
+            '^diagnostic$' {
+                $stepDiag = ConvertTo-OperationStepDiagnostic $value $Secrets
+                if ($null -ne $stepDiag) { $safe.diagnostic = $stepDiag }
+            }
             '^unitTests$' {
                 $diagnostic = ConvertTo-OperationUnitTests $value $Secrets
                 if ($null -ne $diagnostic) { $safe.unitTests = $diagnostic }
@@ -266,7 +417,7 @@ function Write-OperationEvent {
         $leaf = '{0:D5}-{1}.json' -f $Operation.Next, $Event
         $source = Join-Path $Operation.Dir ([guid]::NewGuid().ToString('N') + '.tmp')
         try {
-            [IO.File]::WriteAllText($source, (ConvertTo-Json $data -Depth 6 -Compress), [Text.UTF8Encoding]::new($false))
+            [IO.File]::WriteAllText($source, (ConvertTo-Json $data -Depth 8 -Compress), [Text.UTF8Encoding]::new($false))
             [IO.File]::Move($source, (Join-Path $Operation.Dir $leaf))
             $Operation.Next++
         } finally { if ([IO.File]::Exists($source)) { [IO.File]::Delete($source) } }
@@ -396,6 +547,10 @@ function Get-OperationSnapshot {
                     $state.unitTests = ConvertTo-OperationUnitTests $state.unitTests $Secrets
                     if ($null -eq $state.unitTests) { $state.Remove('unitTests') }
                 }
+                if ($state.ContainsKey('stepIssues')) {
+                    $state.stepIssues = ConvertTo-OperationStepIssues $state.stepIssues $Secrets
+                    if (@($state.stepIssues).Count -eq 0) { $state.Remove('stepIssues') }
+                }
                 if ($state.ContainsKey('pipeline')) {
                     $state.pipeline = ConvertTo-OperationPipeline $state.pipeline $Secrets
                     if ($null -eq $state.pipeline) { throw 'Повреждён план выпуска в снимке.' }
@@ -482,12 +637,69 @@ function Update-OperationSnapshot {
         if ($Record.Contains('exitCode')) { $State.exitCode = $Record.exitCode }
     }
     $details = @($Record['status'], $Record['title'], $Record['message'], $Record['question'], $Record['answer'] | Where-Object { $_ })
+    # ** Хлебников С.Ю. 20261209 Сохраняем замечания и ошибки шагов, а также сжимаем повторные running-тики.
+    if ($Record.event -eq 'step' -and $Record['status'] -ceq 'running' -and $Record['title'] -and $Record.Contains('done') -and $Record.Contains('unitsTotal') -and [long]$Record['unitsTotal'] -gt 0) {
+        $details += ('({0}/{1})' -f $Record['done'], $Record['unitsTotal'])
+    }
+    if ($Record.Contains('diagnostic') -and ($Record.event -in @('warn','fail') -or $Record['status'] -in @('WARN','FAIL'))) {
+        $diagSummary = Format-OperationStepDiagnosticSummary $Record.diagnostic
+        if ($diagSummary) { $details += ('— ' + $diagSummary) }
+    }
+    $isStepIssue = ($Record.event -eq 'step' -and $Record['status'] -in @('WARN','FAIL') -and $Record['title']) -or
+        ($Record.event -in @('warn','fail') -and $Record['title'] -and $Record['stage'] -cne 'DeployEstimateOverrun')
+    if ($isStepIssue) {
+        $issueStatus = if ($Record.event -eq 'fail' -or $Record['status'] -ceq 'FAIL') { 'FAIL' } else { 'WARN' }
+        $issueTitle = [string]$Record['title']
+        $issueStep = if ($Record.Contains('step')) { $Record['step'] } else { $null }
+        $issueList = New-Object System.Collections.Generic.List[object]
+        if ($State.ContainsKey('stepIssues') -and $null -ne $State['stepIssues']) {
+            foreach ($existingIssue in @($State['stepIssues'])) { $issueList.Add($existingIssue) }
+        }
+        $mergedIssue = $false
+        if ($issueList.Count -gt 0) {
+            $lastIssue = $issueList[$issueList.Count - 1]
+            $lastMap = ConvertTo-OperationFieldMap $lastIssue
+            $lastStep = if ($null -ne $lastMap -and $lastMap.Contains('step')) { $lastMap['step'] } else { $null }
+            if ($null -ne $lastMap -and [string]$lastMap['title'] -ceq $issueTitle -and [string]$lastMap['status'] -ceq $issueStatus -and
+                [string]$lastStep -ceq [string]$issueStep -and ([long]$Record.seq - [long]$lastMap['seq']) -le 2) {
+                if ($Record.Contains('diagnostic') -and -not $lastMap.Contains('diagnostic')) {
+                    if ($lastIssue -is [Collections.IDictionary]) { $lastIssue['diagnostic'] = $Record['diagnostic'] }
+                    else { $lastIssue | Add-Member -NotePropertyName 'diagnostic' -NotePropertyValue $Record['diagnostic'] -Force }
+                }
+                if ($Record.Contains('unitTests') -and -not $lastMap.Contains('unitTests')) {
+                    if ($lastIssue -is [Collections.IDictionary]) { $lastIssue['unitTests'] = $Record['unitTests'] }
+                    else { $lastIssue | Add-Member -NotePropertyName 'unitTests' -NotePropertyValue $Record['unitTests'] -Force }
+                }
+                $mergedIssue = $true
+            }
+        }
+        if (-not $mergedIssue) {
+            $newIssue = [ordered]@{ seq = [long]$Record.seq; time = $Record.time; status = $issueStatus; title = $issueTitle }
+            if ($null -ne $issueStep) { $newIssue.step = [long]$issueStep }
+            if ($Record.Contains('seconds')) { $newIssue.seconds = [long]$Record['seconds'] }
+            if ($Record.Contains('diagnostic')) { $newIssue.diagnostic = $Record['diagnostic'] }
+            if ($Record.Contains('unitTests')) { $newIssue.unitTests = $Record['unitTests'] }
+            $issueList.Add($newIssue)
+        }
+        if ($issueList.Count -gt 50) { $State.stepIssues = @($issueList.ToArray() | Select-Object -Last 50) }
+        else { $State.stepIssues = @($issueList.ToArray()) }
+    }
     if ($Record.event -ceq 'warn' -and $Record['stage'] -ceq 'DeployEstimateOverrun') {
         $details += 'Время этапа значительно превысило оценку по истории.'
     }
     # Частые замеры плана отражены в таблице. В хвосте оставляем сообщения и результаты.
     if ($Record.event -eq 'step' -and $Record.Contains('pipeline') -and -not $details.Count) { return }
     $label = (@($Record.time, $Record.event) + $details) -join '  '
+    if ($Record.event -eq 'step' -and $Record['status'] -ceq 'running' -and $Record['title'] -and @($State.tail).Count -gt 0) {
+        $tailList = @($State.tail)
+        $runningPattern = '^\S+\s+step\s+running\s+' + [regex]::Escape([string]$Record['title']) + '(?:\s+\(\d+/\d+\))?$'
+        if ($tailList[$tailList.Count - 1] -cmatch $runningPattern) {
+            $tailList[$tailList.Count - 1] = $label
+            $State.tail = $tailList
+            return
+        }
+    }
+    # ** Хлебников С.Ю. 20261209 конец
     $State.tail = @( (@($State.tail) + $label) | Select-Object -Last 20 )
 }
 
@@ -554,6 +766,38 @@ function Format-OperationSnapshot {
             "Последний ответ: $($State.lastClosedWait.answer)$selection"
         }
         if ($State.Contains('outcome')) { "Итог: $($State.outcome)" }
+        if ($State.ContainsKey('stepIssues') -and @($State['stepIssues']).Count -gt 0) {
+            $issues = @($State['stepIssues'])
+            ''
+            "Замечания и ошибки шагов ($($issues.Count)):"
+            foreach ($issue in $issues) {
+                $imap = ConvertTo-OperationFieldMap $issue
+                if ($null -eq $imap) { continue }
+                $stepPrefix = if ($imap.Contains('step') -and $null -ne $imap['step']) { "Шаг $($imap['step']): " } else { '' }
+                $secSuffix = if ($imap.Contains('seconds') -and $null -ne $imap['seconds']) { " ($($imap['seconds']) с)" } else { '' }
+                $line = "- [$($imap['status'])] $stepPrefix$($imap['title'])$secSuffix"
+                $summaryText = ''
+                if ($imap.Contains('diagnostic')) { $summaryText = Format-OperationStepDiagnosticSummary $imap['diagnostic'] }
+                elseif ($imap.Contains('unitTests')) {
+                    $utMap = ConvertTo-OperationFieldMap $imap['unitTests']
+                    if ($null -ne $utMap -and $utMap['code']) { $summaryText = [string]$utMap['code'] }
+                }
+                if ($summaryText) { $line += " — $summaryText" }
+                $line
+                if ($imap.Contains('diagnostic')) {
+                    $dMap = ConvertTo-OperationFieldMap $imap['diagnostic']
+                    if ($null -ne $dMap -and $null -ne $dMap['items']) {
+                        foreach ($item in @($dMap['items'])) { if ($item) { "  Ключ: $item" } }
+                    }
+                }
+                elseif ($imap.Contains('unitTests')) {
+                    $utMap = ConvertTo-OperationFieldMap $imap['unitTests']
+                    if ($null -ne $utMap -and $null -ne $utMap['testIds']) {
+                        foreach ($id in @($utMap['testIds'])) { if ($id) { "  Тест: $id" } }
+                    }
+                }
+            }
+        }
         if ($State['unitTests']) {
             $ut = $State.unitTests
             "Модульные тесты: $($ut.code)"
@@ -593,7 +837,7 @@ function Get-OperationWireRecord {
     $prefix, $kind = ($File.Name -replace '\.json(?:\.sent)?$','') -split '-',2
     $record = [ordered]@{schemaVersion=1; operationId=$Directory.Name; seq=[long]$prefix; operation=$name; event=$kind; time=$time.ToString('o')}
     if (-not $fields['schemaVersion']) {
-        foreach ($key in 'title','question','options','message','steps','pipeline') { $fields.Remove($key) }
+        foreach ($key in 'title','question','options','message','steps','pipeline','diagnostic','unitTests') { $fields.Remove($key) }
     }
     $safe = Get-OperationPublicFields $fields $Secrets $kind
     foreach ($key in $safe.Keys) { $record[$key] = $safe[$key] }
@@ -729,7 +973,7 @@ function Read-OperationQueue {
             }
             foreach ($file in @(Get-ChildItem -LiteralPath $dir.FullName -File -Filter '*.json' | Where-Object Name -match '^\d{5,}-(start|step|log|warn|fail|crash|result|finish|release)\.json$' | Sort-Object { [long]($_.Name.Split('-')[0]) })) {
                 $record = Get-OperationWireRecord $file $dir $Secrets
-                $value = ConvertTo-Json -InputObject $record -Depth 6 -Compress
+                $value = ConvertTo-Json -InputObject $record -Depth 8 -Compress
                 foreach ($secret in $Secrets) {
                     if (Test-GateReportSecretValue $value $secret) {
                         $record = [ordered]@{schemaVersion=1; operationId=$dir.Name; seq=$record.seq; operation='gate'; event=$record.event; time=$record.time; redacted=$true}
@@ -757,7 +1001,7 @@ function Read-OperationQueue {
                     $pendingChanges[$index] = New-OperationChange $index (ConvertTo-Json $entry -Compress)
                 }
                 $human = Format-OperationSnapshot $state
-                $pendingChanges[$prefix+'status.json'] = New-OperationChange ($prefix+'status.json') (ConvertTo-Json $state -Depth 6 -Compress)
+                $pendingChanges[$prefix+'status.json'] = New-OperationChange ($prefix+'status.json') (ConvertTo-Json $state -Depth 8 -Compress)
                 $pendingChanges[$prefix+'status.md'] = New-OperationChange ($prefix+'status.md') $human
                 if ($MirrorRuns -and $state.operation -in @('run','run-resume') -and $state['run']) {
                     $live = 'live/' + $state.run + '.txt'
