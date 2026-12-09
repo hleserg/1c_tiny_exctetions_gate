@@ -265,7 +265,8 @@ function Invoke-GateIbcmd {
         [string]$IbcmdExe,
         [string[]]$Arguments,
         [int]$TimeoutSec = 300,
-        [string]$LogPath = ''
+        [string]$LogPath = '',
+        [string]$Title = ''
     )
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
     $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -284,11 +285,25 @@ function Invoke-GateIbcmd {
     $exitCode = -1
     $lines = @()
     $text = ''
+    $waitSeconds = [Math]::Max(1, $TimeoutSec)
+    $useUiWait = [bool]($Title -and (Get-Command Wait-UiProcess -ErrorAction SilentlyContinue))
+    $hasUiProgress = [bool]($Title -and (Get-Command Write-UiProgress -ErrorAction SilentlyContinue))
+    $hasCompleteProgress = [bool]($Title -and (Get-Command Complete-UiProgress -ErrorAction SilentlyContinue))
+    $hasRegisterProcess = [bool](Get-Command Register-UiProcess -ErrorAction SilentlyContinue)
+    $started = $false
     try {
+        if ($hasUiProgress) { Write-UiProgress -Title $Title -Elapsed 0 }
         [void]$proc.Start()
+        $started = $true
+        if ($hasRegisterProcess) { Register-UiProcess $proc }
         $outTask = $proc.StandardOutput.ReadToEndAsync()
         $errTask = $proc.StandardError.ReadToEndAsync()
-        $finished = $proc.WaitForExit([Math]::Max(1, $TimeoutSec) * 1000)
+        $finished = if ($useUiWait) {
+            Wait-UiProcess -Process $proc -Watch $watch -TimeoutSec $waitSeconds -Title $Title
+        }
+        else {
+            $proc.WaitForExit($waitSeconds * 1000)
+        }
         if (-not $finished) {
             $timedOut = $true
             try { $proc.Kill() } catch [System.InvalidOperationException] { }
@@ -312,6 +327,20 @@ function Invoke-GateIbcmd {
         }
     }
     finally {
+        if ($started) {
+            try {
+                if (-not $proc.HasExited) {
+                    $proc.Kill()
+                    [void]$proc.WaitForExit(3000)
+                }
+            }
+            catch { }
+        }
+        if ($hasCompleteProgress) { Complete-UiProgress }
+        $uiStopVar = Get-Variable -Name UiStopState -ErrorAction SilentlyContinue
+        if ($null -ne $uiStopVar -and $null -ne $uiStopVar.Value -and $null -ne $uiStopVar.Value.Children) {
+            [void]$uiStopVar.Value.Children.Remove($proc)
+        }
         $watch.Stop()
         $proc.Dispose()
     }
@@ -351,7 +380,8 @@ function Invoke-IbcmdExportEpf {
         [string]$LogPath = '',
         [int]$TimeoutSec = 180,
         [switch]$UseEmptyIb,
-        [string]$IbcmdExe = ''
+        [string]$IbcmdExe = '',
+        [string]$Title = ''
     )
     $ibcmd = Get-GateIbcmdPath -V8Exe $V8Exe -ExplicitPath $IbcmdExe -RootDir $RootDir
     if (-not $ibcmd) {
@@ -390,7 +420,7 @@ function Invoke-IbcmdExportEpf {
         ('--database-path=' + $dbDir),
         ('--file=' + $File),
         $OutDir
-    ) -TimeoutSec $TimeoutSec -LogPath $LogPath
+    ) -TimeoutSec $TimeoutSec -LogPath $LogPath -Title $Title
 
     if ($res.TimedOut -or $res.ExitCode -ne 0) {
         return [pscustomobject]@{ Ok = $false; Reason = 'ibcmd-failed'; NeedsFallback = $true; UnresolvedRefs = $false; NeedsSync = (-not $UseEmptyIb); ExitCode = $res.ExitCode; TimedOut = $res.TimedOut; Seconds = $res.Seconds; Log = $res.Log; Lines = $res.Lines; Text = $res.Text }
@@ -416,7 +446,8 @@ function Invoke-IbcmdImportEpf {
         [string]$LogPath = '',
         [int]$TimeoutSec = 180,
         [switch]$UseEmptyIb,
-        [string]$IbcmdExe = ''
+        [string]$IbcmdExe = '',
+        [string]$Title = ''
     )
     $ibcmd = Get-GateIbcmdPath -V8Exe $V8Exe -ExplicitPath $IbcmdExe -RootDir $RootDir
     if (-not $ibcmd) {
@@ -456,7 +487,7 @@ function Invoke-IbcmdImportEpf {
         ('--database-path=' + $dbDir),
         ('--out=' + $OutFile),
         $XmlPath
-    ) -TimeoutSec $TimeoutSec -LogPath $LogPath
+    ) -TimeoutSec $TimeoutSec -LogPath $LogPath -Title $Title
 
     if ($res.ExitCode -eq 0 -and -not $res.TimedOut -and (Test-Path -LiteralPath $OutFile -PathType Leaf)) {
         return [pscustomobject]@{ Ok = $true; OutFile = $OutFile; Reason = ''; NeedsFallback = $false; UnknownType = $false; NeedsSync = $false; ExitCode = 0; TimedOut = $false; Seconds = $res.Seconds; Log = $res.Log; Lines = $res.Lines; Text = $res.Text }
