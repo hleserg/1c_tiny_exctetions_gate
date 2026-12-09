@@ -337,6 +337,10 @@ function Invoke-GateIbcmd {
             catch { }
         }
         if ($hasCompleteProgress) { Complete-UiProgress }
+        $uiStopVar = Get-Variable -Name UiStopState -ErrorAction SilentlyContinue
+        if ($null -ne $uiStopVar -and $null -ne $uiStopVar.Value -and $null -ne $uiStopVar.Value.Children) {
+            [void]$uiStopVar.Value.Children.Remove($proc)
+        }
         $watch.Stop()
         $proc.Dispose()
     }

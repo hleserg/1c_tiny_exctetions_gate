@@ -9693,14 +9693,14 @@ exit 0
             $wanted = @('Get-GitTextSha256', 'Get-GitFolderPrint', 'Get-GitDumpComparisonKind', 'Get-GitDumpComparisonText', 'Test-GitDumpComparisonMatch', 'Test-GitProcessingIbcmdMatch')
             $defs = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $wanted -contains $n.Name }, $true) | ForEach-Object { $_.Extent.Text })
             Check ($defs.Count -eq $wanted.Count) ("в deploy.ps1 не найдены все функции ({0} из {1})" -f $defs.Count, $wanted.Count)
-            $mod = New-Module -ArgumentList ($defs -join "`n"), (Join-Path $ciRoot 'github.ps1'), (Join-Path $ciRoot 'meta-ib.ps1') -ScriptBlock {
-                param($code, $ghScript, $metaIbScript)
+            $mod = New-Module -ArgumentList ($defs -join "`n"), (Join-Path $ciRoot 'github.ps1'), (Join-Path $ciRoot 'meta-ib.ps1'), (Join-Path $ciRoot 'ui.ps1') -ScriptBlock {
+                param($code, $ghScript, $metaIbScript, $uiScript)
                 . $ghScript
+                . $uiScript
                 . $metaIbScript
                 Invoke-Expression $code
                 function Write-RunLog { param([string]$Message) }
                 function Write-Line { param([string]$Text, [string]$Color = '') }
-                function Test-UiStop { }
                 Export-ModuleMember -Function *
             }
             try {
@@ -9782,24 +9782,30 @@ exit 0
                     $CommitFiles['processings/Печать/Печать/Ext/ObjectModule.bsl'] = 'blob_other'
                     $failSafe = Test-GitProcessingIbcmdMatch -Setup $Setup -Folder 'processings/Печать' -CommitFiles $CommitFiles -Local $Local -LocalShas $LocalShas
 
-                    # Проверяем, что реальный Invoke-GateIbcmd при передаче -Title использует Wait-UiProcess и Write-UiProgress.
+                    # Проверяем, что реальный Invoke-GateIbcmd при передаче -Title использует Wait-UiProcess/Write-UiProgress и удаляет процесс из UiStopState.Children до Dispose().
                     $script:UiProgressTitle = ''
                     $script:UiWaitTitle = ''
                     $script:UiCompleted = $false
                     function Write-UiProgress { param([string]$Title, [double]$Elapsed = 0, [double]$Expected = 0) $script:UiProgressTitle = $Title }
                     function Complete-UiProgress { $script:UiCompleted = $true }
-                    function Register-UiProcess { param($Process) }
                     function Wait-UiProcess {
                         param($Process, $Watch, [int]$TimeoutSec, [string]$Title, [double]$Expected = 0)
                         $script:UiWaitTitle = $Title
                         return $Process.WaitForExit($TimeoutSec * 1000)
                     }
+                    $uiChanDir = Join-Path (Split-Path -Parent $Setup.Work) 'ui-chan'
+                    [void][IO.Directory]::CreateDirectory($uiChanDir)
+                    Initialize-Ui -Channel $uiChanDir
                     $cmdExe = Join-Path $env:SystemRoot 'System32\cmd.exe'
                     $ibRun = Invoke-GateIbcmd -IbcmdExe $cmdExe -Arguments @('/c', 'exit', '0') -TimeoutSec 15 -Title 'Проверка прогресса ibcmd'
+                    $ibRun2 = Invoke-GateIbcmd -IbcmdExe $cmdExe -Arguments @('/c', 'exit', '0') -TimeoutSec 15 -Title 'Проверка прогресса ibcmd 2'
+                    Test-UiStop
+                    $childrenCount = if ($null -ne $UiStopState -and $null -ne $UiStopState.Children) { $UiStopState.Children.Count } else { -1 }
                     return [pscustomobject]@{
                         Ok1 = $ok1; Ok2 = $ok2; Calls = $callsBeforeFail; Diff = $diff; FailSafe = $failSafe
                         ExplicitPath = $script:SeenExplicitPath; ImportTitle = $script:SeenImportTitle; ExportTitle = $script:SeenExportTitle
-                        UiProgressTitle = $script:UiProgressTitle; UiWaitTitle = $script:UiWaitTitle; UiCompleted = $script:UiCompleted; IbExit = $ibRun.ExitCode
+                        UiProgressTitle = $script:UiProgressTitle; UiWaitTitle = $script:UiWaitTitle; UiCompleted = $script:UiCompleted
+                        IbExit = $ibRun.ExitCode; IbExit2 = $ibRun2.ExitCode; ChildrenLeft = $childrenCount
                     }
                 } $setup $commitFiles $local $localShas $utf8Bom
                 Check ($res.Ok1 -and $res.Ok2) 'каноническая сверка ibcmd не подтвердила совпадающую обработку'
@@ -9808,7 +9814,7 @@ exit 0
                 Check (-not $res.FailSafe) 'при сбое ibcmd каноническая сверка не вернула false безопасно'
                 Check ($res.ExplicitPath -ceq 'custom\ibcmd.exe') ("в Get-GateIbcmdPath передан неверный путь IbcmdExe: '{0}'" -f $res.ExplicitPath)
                 Check ($res.ImportTitle -match 'Печать' -and $res.ExportTitle -match 'Печать') 'при канонической сверке в ibcmd не передано название операции с именем обработки'
-                Check ($res.IbExit -eq 0 -and $res.UiProgressTitle -ceq 'Проверка прогресса ibcmd' -and $res.UiWaitTitle -ceq 'Проверка прогресса ibcmd' -and $res.UiCompleted) 'Invoke-GateIbcmd не использовал Wait-UiProcess/Write-UiProgress при заданном Title'
+                Check ($res.IbExit -eq 0 -and $res.IbExit2 -eq 0 -and $res.ChildrenLeft -eq 0 -and $res.UiProgressTitle -ceq 'Проверка прогресса ibcmd 2' -and $res.UiWaitTitle -ceq 'Проверка прогресса ibcmd 2' -and $res.UiCompleted) 'Invoke-GateIbcmd некорректно обработал Wait-UiProcess или очистку UiStopState.Children'
             }
             finally { Remove-Module $mod -Force -ErrorAction SilentlyContinue }
         }
