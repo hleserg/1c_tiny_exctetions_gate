@@ -666,10 +666,12 @@ function Get-BaseSessions {
         if ($null -eq $Target) { $Target = Get-SessionTarget $Link $BaseName }
         foreach ($session in @($Link.Agent.GetInfoBaseSessions($target.Cluster, $target.ShortBase))) {
             if ($null -eq $session) { continue }
-            $list.Add([pscustomobject]@{ Text = (Format-ClusterSession $session); IsDesigner = ([string]$session.AppID -eq 'Designer'); IsError = $false })
+            $userName = ''
+            try { $userName = [string]$session.userName } catch { $userName = '' }
+            $list.Add([pscustomobject]@{ Text = (Format-ClusterSession $session); User = $userName; IsDesigner = ([string]$session.AppID -eq 'Designer'); IsError = $false })
         }
     }
-    catch { $list.Add([pscustomobject]@{ Text = $_.Exception.Message; IsDesigner = $false; IsError = $true }) }
+    catch { $list.Add([pscustomobject]@{ Text = $_.Exception.Message; User = ''; IsDesigner = $false; IsError = $true }) }
     return $list.ToArray()
 }
 
@@ -1349,6 +1351,8 @@ $script:ContinueWithProdSessions = $false
 $script:PendingImmediateLock = $false
 $sessionLockHours = [int](Get-Setting $cfg 'SessionLockHours' 2)
 if ($sessionLockHours -lt 1) { $sessionLockHours = 1 }
+$tempSessionLockHours = [int](Get-Setting $cfg 'TempSessionLockHours' 1)
+if ($tempSessionLockHours -lt 1) { $tempSessionLockHours = 1 }
 # Предупреждение пользователей рабочей перед обновлением: за сколько минут до начала блокировки сеансов.
 # Клиенты БСП это время показывают предупреждение и в назначенный час закрываются сами, deploy тем
 # временем делает выгрузки и резервные копии. 0 - без предупреждения.
@@ -1357,6 +1361,7 @@ if ($deployWarnMinutes -lt 0) { $deployWarnMinutes = 0 }
 $script:WarnLockAt = $null
 $script:WarnLockUntil = $null
 $script:WarnDurationMinutes = 0
+$script:ImmediateLockDurationMinutes = 0
 # ** Хлебников С.Ю. 20261120 Закрыть базу (-CloseBase): за сколько минут до закрытия предупреждать пользователей.
 # 0 - варианта с предупреждением нет, только «закрыть сейчас».
 $closeWarnMinutes = [double](Get-Setting $cfg 'CloseWarnMinutes' 10)
@@ -10886,6 +10891,17 @@ if ($needExclusive) {
         Write-Line ("  конфигуратор {0} закрыт" -f $script:TempBase) 'Green'
     }
 
+    function Read-ProdLockDurationMinutes {
+        param([string]$CancelMessage = 'Закрытие базы отменено до установки блокировки.')
+        do {
+            $typed = Read-UiText -Prompt 'На сколько минут планируется закрыть базу? Этот срок увидят пользователи' -Default ([string]($sessionLockHours * 60)) -CancelAsNull
+            if ($null -eq $typed) { throw [OperationCanceledException]::new($CancelMessage) }
+            $minutes = 0
+            if ([int]::TryParse($typed, [ref]$minutes) -and $minutes -gt 0) { return $minutes }
+            Write-Line 'Введите целое число минут больше нуля.' 'Yellow'
+        } while ($true)
+    }
+
     function Set-ProdSessionLock {
         # Блокировка начала сеансов рабочей. С Warn - начало в будущем (предупреждение пользователям): до него
         # сеансы пускаются, клиенты БСП раз в минуту видят блокировку, показывают предупреждение со временем
@@ -10916,21 +10932,22 @@ if ($needExclusive) {
         if ([string]::IsNullOrEmpty($script:UnlockCode)) { $script:UnlockCode = '123'; Write-Line '  UnlockCode пустой: на этот запуск взят код разрешения входа по умолчанию. Задай свой: Настройки, Базы, UnlockCode.' }
         $start = Get-Date
         if ($Warn) {
-            do {
-                $typed = Read-UiText -Prompt 'На сколько минут планируется закрыть базу? Этот срок увидят пользователи' -Default ([string]($sessionLockHours * 60)) -CancelAsNull
-                if ($null -eq $typed) { throw [OperationCanceledException]::new('Предупреждение отменено до отправки.') }
-                $minutes = 0
-                if ([int]::TryParse($typed, [ref]$minutes) -and $minutes -gt 0) { break }
-                Write-Line 'Введите целое число минут больше нуля.' 'Yellow'
-            } while ($true)
-            $script:WarnDurationMinutes = $minutes
+            $script:WarnDurationMinutes = Read-ProdLockDurationMinutes -CancelMessage 'Предупреждение отменено до отправки.'
             $start = (Get-Date).AddSeconds($deployWarnMinutes * 60)
         }
-        $until = $start.AddHours($sessionLockHours)
+        $lockMinutes = $sessionLockHours * 60
+        if ($Warn -and $script:WarnDurationMinutes -gt $lockMinutes) { $lockMinutes = $script:WarnDurationMinutes }
+        elseif (-not $Warn -and $script:ImmediateLockDurationMinutes -gt $lockMinutes) { $lockMinutes = $script:ImmediateLockDurationMinutes }
+        $until = $start.AddMinutes($lockMinutes)
         $from = $start
         if (-not $Warn) {
             $from = $start.AddMinutes(-30)
-            $message = "Идёт обновление расширений, база заблокирована до {0}" -f $until.ToString('HH:mm')
+            if ($script:ImmediateLockDurationMinutes -gt 0) {
+                $message = "Идёт обновление. Плановая длительность блокировки — {0} мин." -f $script:ImmediateLockDurationMinutes
+            }
+            else {
+                $message = "Идёт обновление расширений, база заблокирована до {0}" -f $until.ToString('HH:mm')
+            }
         }
         else {
             $message = "В {0} база закроется для обновления ориентировочно на {1} мин. Сохраните работу и выйдите из программы до {0}." -f $start.ToString('HH:mm'), $script:WarnDurationMinutes
@@ -10941,7 +10958,13 @@ if ($needExclusive) {
         if (-not $Warn) {
             $script:ProdClosedAt = Get-Date
             Set-DeployPipelineDowntime -Active $true -At $script:ProdClosedAt
-            Write-Line ("  поставил блокировку начала сеансов до {0}; сниму в конце" -f $until.ToString('HH:mm')) 'Green'
+            if ($script:ImmediateLockDurationMinutes -gt 0) {
+                Write-Line ("  поставил блокировку начала сеансов до {0} (плановая длительность — {1} мин); сниму в конце" -f $until.ToString('HH:mm'), $script:ImmediateLockDurationMinutes) 'Green'
+                Write-RunLog ("Блокировка начала сеансов без предупреждения: плановая длительность {0} мин, технический срок до {1}" -f $script:ImmediateLockDurationMinutes, $until.ToString('HH:mm:ss'))
+            }
+            else {
+                Write-Line ("  поставил блокировку начала сеансов до {0}; сниму в конце" -f $until.ToString('HH:mm')) 'Green'
+            }
             return
         }
         $script:WarnLockAt = $start
@@ -11010,7 +11033,7 @@ if ($needExclusive) {
         $sessionLabels = @(
             $continueLabel,
             'Выйти',
-            ("Поставить блокировку начала сеансов на {0} ч, завершить сеансы и продолжить" -f $sessionLockHours))
+            'Поставить блокировку начала сеансов без предупреждения, завершить сеансы и продолжить')
         $sessionDefault = ''
         if ($deployWarnMinutes -gt 0) {
             $sessionKeys += '4'
@@ -11036,6 +11059,13 @@ if ($needExclusive) {
         if ($answer -eq '2') { throw [OperationCanceledException]::new(("в {0} есть сеансы, выход по ответу" -f $script:ProdBase)) }
         if ($answer -eq 'empty') { Write-Line '  сеансы закончились сами' 'Green'; $null = & $setOrDeferImmediateLock }
         if ($answer -eq '3') {
+            $script:ImmediateLockDurationMinutes = 0
+            if ($null -ne $prepTarget) {
+                $preLockInfo = Read-BaseInfoAgain $prepTarget $script:ProdBase
+                if (-not [bool]$preLockInfo.SessionsDenied) {
+                    $script:ImmediateLockDurationMinutes = Read-ProdLockDurationMinutes -CancelMessage 'Закрытие базы отменено до установки блокировки.'
+                }
+            }
             $deferred = & $setOrDeferImmediateLock
             if (-not $deferred) { Stop-ProdSessionsForDeploy $prepLink }
         }

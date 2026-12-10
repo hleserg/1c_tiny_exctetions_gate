@@ -711,14 +711,26 @@
         }
         $metricsSteps = @($events | Where-Object { $_.PSObject.Properties['title'] -and $_.title -eq 'Время ключевых операций' })
         Check ($metricsSteps.Count -gt 0) 'шаг «Время ключевых операций» не получил точное название в телеметрии'
-        . (Join-Path $sb 'publish.ps1') -Config (Join-Path $sb 'unused')
-        . (Join-Path $sb 'operations.ps1')
-        $settings = Import-PowerShellDataFile (Join-Path $sb 'config.psd1')
         $gh = Get-FakeGh $sb
-        $batch = Read-OperationQueue (Get-OperationRoot $settings) (Get-OperationRoute $settings) (Get-PublishSecrets $settings '') $true
-        if ($batch.Changes.Count) { Send-OperationBatch $gh 'gate-runs' $batch }
-        $tree = Get-GhFiles $gh (Get-GhHead $gh 'gate-runs').Sha
         $prefix = 'operations/' + $opDir.Name + '/'
+        $deadline = [DateTime]::UtcNow.AddSeconds(20)
+        $tree = @{}
+        do {
+            $head = (Get-GhHead $gh 'gate-runs').Sha
+            if ($head) {
+                $tree = Get-GhFiles $gh $head
+                if ($tree.ContainsKey($prefix + 'status.md')) {
+                    $mdNow = $utf8.GetString((Get-GhBlob $gh $tree[$prefix + 'status.md']))
+                    if ($mdNow.Contains('Замечания и ошибки шагов (1):')) { break }
+                }
+            }
+            Start-Sleep -Milliseconds 300
+        } while ([DateTime]::UtcNow -lt $deadline)
+        if (-not $tree.ContainsKey($prefix + 'status.md')) {
+            & (Join-Path $sb 'publish.ps1') -WatchOperations -Config (Join-Path $sb 'config.psd1')
+            $head = (Get-GhHead $gh 'gate-runs').Sha
+            if ($head) { $tree = Get-GhFiles $gh $head }
+        }
         Check ($tree.ContainsKey($prefix + 'status.md')) 'в Git нет status.md прогона'
         if ($tree.ContainsKey($prefix + 'status.md')) {
             $md = $utf8.GetString((Get-GhBlob $gh $tree[$prefix + 'status.md']))

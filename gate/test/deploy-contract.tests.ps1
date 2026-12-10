@@ -839,7 +839,8 @@ function New-ActionsKit {
                 @{ Kind = 'one'; Header = 'Обновление erp_base'; Item = '^Обновить выбранные' },
                 @{ Kind = 'many'; Header = 'необновлённые расширения'; Indexes = @(0) },
                 $deployRiskAnswer, $deployNameAnswer,
-                @{ Kind = 'one'; Header = 'В erp_base есть сеансы'; Item = 'Поставить блокировку' })
+                @{ Kind = 'one'; Header = 'В erp_base есть сеансы'; Item = 'Поставить блокировку' },
+                @{ Kind = 'text'; Header = 'На сколько минут'; Text = '30' })
             Check-DeployCommon $r
             Check ($r.ExitCode -eq 0) ("код возврата {0}, ждали 0" -f $r.ExitCode)
             $clock = { param([string]$Text) [timespan]::ParseExact($Text, 'hh\:mm\:ss\.fff', [System.Globalization.CultureInfo]::InvariantCulture) }
@@ -1662,14 +1663,17 @@ function New-ActionsKit {
             $r4 = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Com $com4 -Answers @(
                 @{ Kind = 'one'; Header = 'Обновление erp_base'; Item = '^Выполнить только проверенные действия' },
                 $deployNameAnswer,
-                @{ Kind = 'one'; Header = 'В erp_base есть сеансы'; Item = '^Поставить блокировку' })
+                @{ Kind = 'one'; Header = 'В erp_base есть сеансы'; Item = '^Поставить блокировку' },
+                @{ Kind = 'text'; Header = 'На сколько минут'; Text = '30' })
             $r4Com = @($r4.ComLog | Select-Object -Skip @($r3.ComLog).Count)
             Check-DeployCommon $r4
             Check ($r4.ExitCode -eq 0) ("контроль с блокировкой: код возврата {0}, ждали 0" -f $r4.ExitCode)
             Check ((Get-Calls $r4 @('actions;in=')).Count -eq 1) 'контроль: исполнитель действий не запущен'
             Check (@($r4Com | Where-Object { $_ -match 'TerminateSession 5$' }).Count -eq 1) 'контроль: сеанс рабочей не завершён'
             Check (@($r4Com | Where-Object { $_ -match 'TerminateSession 6$' }).Count -eq 0) 'контроль: завершён сеанс тестовой базы'
-            Check (@($r4Com | Where-Object { $_ -match 'UpdateInfoBase erp_base .*sessionsDenied=1' }).Count -gt 0) 'контроль: блокировка начала сеансов не ставилась'
+            $r4Lock = @($r4Com | Where-Object { $_ -match 'UpdateInfoBase erp_base .*sessionsDenied=1' })
+            Check ($r4Lock.Count -gt 0) 'контроль: блокировка начала сеансов не ставилась'
+            if ($r4Lock.Count -gt 0) { Check ($r4Lock[0] -match 'message=.*30 мин') ("в блокировке без предупреждения нет введённой длительности: {0}" -f $r4Lock[0]) }
             Check ((Get-Calls $r4 @('ENTERPRISE', 'canary-plain')).Count -eq 1) 'контроль: после снятия блокировки входа не проверен вход без кода разрешения'
         }
     },
