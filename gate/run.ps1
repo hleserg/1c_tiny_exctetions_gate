@@ -1756,7 +1756,12 @@ function Invoke-ExtensionDumps {
         }
         $hasDump = Test-Path -LiteralPath (Join-Path $dir 'ConfigDumpInfo.xml')
         $command = @('/DumpConfigToFiles', ('"{0}"' -f $dir), '-Extension', $extension)
-        if ($hasDump) { $command += '-update' } else { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        if ($hasDump) { $command += '-update' }
+        else {
+            # ** Хлебников С.Ю. 20261210 Полная выгрузка без -update не удаляет старые файлы исчезнувших объектов.
+            if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+            New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        }
         $result = Invoke-Designer -Command $command -LogName ("dump_{0}.log" -f $extension) -TimeoutSec $timeoutLoadSec -Title ("Выгрузить {0} в файлы" -f $extension)
         if ($result.ExitCode -ne 0 -and $hasDump -and -not $result.TimedOut) {
             # Выгрузка с -update бывает недовольна прежней: заново целиком.
@@ -1767,7 +1772,10 @@ function Invoke-ExtensionDumps {
         }
         if ($result.ExitCode -ne 0) {
             $logText = (@($result.Lines | Where-Object { $_ }) -join ' ')
-            if ($logText -match 'не найден') { continue }
+            if ($logText -match 'не найден') {
+                if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+                continue
+            }
             $problems.Add(("{0} не выгрузилось: {1}" -f $extension, $logText))
             continue
         }
