@@ -1719,6 +1719,117 @@ function Update-ExtensionDumpHashes {
 }
 # ** Хлебников С.Ю. 20261202 конец
 
+function Remove-OrphanedDumpObjects {
+    # ** Хлебников С.Ю. 20261210 Удаление осиротевших файлов удалённых объектов из кеша выгрузки по <ChildObjects> из Configuration.xml.
+    param([string]$Dir)
+    if (-not $Dir -or -not (Test-Path -LiteralPath $Dir)) { return }
+    $cfgPath = Join-Path $Dir 'Configuration.xml'
+    if (-not (Test-Path -LiteralPath $cfgPath -PathType Leaf)) { return }
+    $typeFolders = @{
+        AccumulationRegister        = 'AccumulationRegisters'
+        AccountingRegister          = 'AccountingRegisters'
+        BusinessProcess             = 'BusinessProcesses'
+        CalculationRegister         = 'CalculationRegisters'
+        Catalog                     = 'Catalogs'
+        ChartOfAccounts             = 'ChartsOfAccounts'
+        ChartOfCalculationTypes     = 'ChartsOfCalculationTypes'
+        ChartOfCharacteristicTypes  = 'ChartsOfCharacteristicTypes'
+        CommandGroup                = 'CommandGroups'
+        CommonAttribute             = 'CommonAttributes'
+        CommonCommand               = 'CommonCommands'
+        CommonForm                  = 'CommonForms'
+        CommonModule                = 'CommonModules'
+        CommonPicture               = 'CommonPictures'
+        CommonTemplate              = 'CommonTemplates'
+        Constant                    = 'Constants'
+        DataProcessor               = 'DataProcessors'
+        DefinedType                 = 'DefinedTypes'
+        Document                    = 'Documents'
+        DocumentJournal             = 'DocumentJournals'
+        DocumentNumerator           = 'DocumentNumerators'
+        Enum                        = 'Enums'
+        EventSubscription           = 'EventSubscriptions'
+        ExchangePlan                = 'ExchangePlans'
+        FilterCriterion             = 'FilterCriteria'
+        FunctionalOption            = 'FunctionalOptions'
+        FunctionalOptionsParameter  = 'FunctionalOptionsParameters'
+        HTTPService                 = 'HTTPServices'
+        InformationRegister         = 'InformationRegisters'
+        Interface                   = 'Interfaces'
+        Language                    = 'Languages'
+        Report                      = 'Reports'
+        Role                        = 'Roles'
+        ScheduledJob                = 'ScheduledJobs'
+        Sequence                    = 'Sequences'
+        SessionParameter            = 'SessionParameters'
+        SettingsStorage             = 'SettingsStorages'
+        Style                       = 'Styles'
+        StyleItem                   = 'StyleItems'
+        Subsystem                   = 'Subsystems'
+        Task                        = 'Tasks'
+        WebService                  = 'WebServices'
+        WSReference                 = 'WSReferences'
+        XDTOPackage                 = 'XDTOPackages'
+    }
+    $expected = @{}
+    $childCount = 0
+    try {
+        [xml]$cfgXml = [System.IO.File]::ReadAllText($cfgPath, [System.Text.Encoding]::UTF8)
+        $cfgNode = $null
+        if ($null -ne $cfgXml -and $null -ne $cfgXml.PSObject.Properties['MetaDataObject']) {
+            $cfgNode = $cfgXml.MetaDataObject.Configuration
+        }
+        $childObjects = $null
+        if ($null -ne $cfgNode -and $null -ne $cfgNode.PSObject.Properties['ChildObjects']) {
+            $childObjects = $cfgNode.ChildObjects
+        }
+        if ($null -ne $childObjects) {
+            foreach ($node in @($childObjects.ChildNodes)) {
+                if ($node.NodeType -ne [System.Xml.XmlNodeType]::Element) { continue }
+                $folder = $typeFolders[$node.LocalName]
+                if (-not $folder) { continue }
+                $objName = ([string]$node.InnerText).Trim()
+                if (-not $objName) { continue }
+                if (-not $expected.ContainsKey($folder)) {
+                    $expected[$folder] = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+                }
+                [void]$expected[$folder].Add($objName)
+                $childCount++
+            }
+        }
+    }
+    catch {
+        return
+    }
+    if ($childCount -eq 0) { return }
+
+    $knownFolders = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($folder in $typeFolders.Values) { [void]$knownFolders.Add($folder) }
+
+    foreach ($folderDir in @(Get-ChildItem -LiteralPath $Dir -Directory)) {
+        if (-not $knownFolders.Contains($folderDir.Name)) { continue }
+        $allowed = $null
+        if ($expected.ContainsKey($folderDir.Name)) { $allowed = $expected[$folderDir.Name] }
+        foreach ($item in @(Get-ChildItem -LiteralPath $folderDir.FullName -Force)) {
+            if ($item.PSIsContainer) {
+                if ($null -eq $allowed -or -not $allowed.Contains($item.Name)) {
+                    Remove-Item -LiteralPath $item.FullName -Recurse -Force -ErrorAction SilentlyContinue
+                }
+            }
+            elseif ($item.Extension -ieq '.xml') {
+                $objName = $item.Name.Substring(0, $item.Name.Length - 4)
+                if ($null -eq $allowed -or -not $allowed.Contains($objName)) {
+                    Remove-Item -LiteralPath $item.FullName -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+        if (@(Get-ChildItem -LiteralPath $folderDir.FullName -Force).Count -eq 0) {
+            Remove-Item -LiteralPath $folderDir.FullName -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+# ** Хлебников С.Ю. 20261210 конец
+
 function Invoke-ExtensionDumps {
     # Расширения из Extensions выгружаются в файлы: постоянная папка baseline\<база>\dump, повторно - только изменения
     # (-update). Выгрузку берут карта покрытия и проверка правил обмена. Итог: Dirs - расширение -> папка
@@ -1740,6 +1851,7 @@ function Invoke-ExtensionDumps {
         $hashMarker = Join-Path $dir 'dump-hash.txt'
         if ($xmlLoaded.ContainsKey($extension)) {
             Sync-ExtensionDumpFromSource -SourceDir $xmlLoaded[$extension] -TargetDir $dir
+            Remove-OrphanedDumpObjects -Dir $dir
             Write-RunLog ("Выгрузка {0}: взята из XML комплекта без конфигуратора" -f $extension)
             $dirs[$extension] = $dir
             continue
@@ -1749,6 +1861,7 @@ function Invoke-ExtensionDumps {
         if ($knownHash -and (Test-Path -LiteralPath (Join-Path $dir 'Configuration.xml')) -and (Test-Path -LiteralPath $hashMarker)) {
             $savedHash = ([System.IO.File]::ReadAllText($hashMarker)).Trim()
             if ($savedHash -eq $knownHash) {
+                Remove-OrphanedDumpObjects -Dir $dir
                 Write-RunLog ("Выгрузка {0}: хеш-сумма в базе не изменилась, переиспользован прошлый дамп" -f $extension)
                 $dirs[$extension] = $dir
                 continue
@@ -1783,6 +1896,7 @@ function Invoke-ExtensionDumps {
             try { [System.IO.File]::WriteAllText($hashMarker, $knownHash, (New-Object System.Text.UTF8Encoding($false))) } catch { }
         }
         elseif (Test-Path -LiteralPath $hashMarker) { Remove-Item -LiteralPath $hashMarker -Force -ErrorAction SilentlyContinue }
+        Remove-OrphanedDumpObjects -Dir $dir
         $dirs[$extension] = $dir
     }
     return [pscustomobject]@{ Dirs = $dirs; Problems = $problems.ToArray() }
@@ -2502,6 +2616,16 @@ function Compare-SelfCheckSnapshots {
         if (-not $reference.ContainsKey($key)) { $added.Add($key); continue }
         $was = @(@($reference[$key]) | ForEach-Object { Get-MaskedSnapshotLine -Line ([string]$_) -Masks $masks })
         $now = @(@($Current[$key]) | ForEach-Object { Get-MaskedSnapshotLine -Line ([string]$_) -Masks $masks })
+        # ** Хлебников С.Ю. 20261210 Для снимков движений порядок однотипных строк регистров недетерминирован.
+        if ($key.StartsWith('движения|')) {
+            [string[]]$wasArr = @($was)
+            [string[]]$nowArr = @($now)
+            [Array]::Sort($wasArr, [System.StringComparer]::Ordinal)
+            [Array]::Sort($nowArr, [System.StringComparer]::Ordinal)
+            $was = $wasArr
+            $now = $nowArr
+        }
+        # ** Хлебников С.Ю. 20261210 конец
         if (($was -join "`n") -ceq ($now -join "`n")) { continue }
         $changed.Add($key)
         # Разница по строкам с учётом повторов: сколько раз строка была и сколько стала.
