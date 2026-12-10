@@ -1323,7 +1323,7 @@ function Lock-DeliveryTemp {
         if ([string]$info.PermissionCode -cne $script:UnlockCode) { return [pscustomobject]@{ Ok = $false; Why = 'в temp чужая блокировка начала сеансов с другим кодом разрешения'; Own = $false } }
     }
     else {
-        $until = (Get-Date).AddHours($sessionLockHours)
+        $until = (Get-Date).AddHours($tempSessionLockHours)
         Set-GateSessionLock $lock.State $target ((Get-Date).AddMinutes(-30)) $until $script:UnlockCode 'Идёт приёмка поставки в temp' { param($t) Read-BaseInfoAgain $t $script:TempBase }
         $lock.Own = $true
         $script:DeliveryTempLock = $lock

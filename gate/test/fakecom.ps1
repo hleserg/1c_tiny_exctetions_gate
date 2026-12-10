@@ -246,12 +246,13 @@ function New-FakeComProcess {
         $fromText = ''
         $toText = ''
         $fromSec = ''
+        $toSec = ''
         if ($null -ne $InfoBase.DeniedFrom) { $fromText = ([datetime]$InfoBase.DeniedFrom).ToString('s'); $fromSec = [string][int](([datetime]$InfoBase.DeniedFrom) - (Get-Date)).TotalSeconds }
-        if ($null -ne $InfoBase.DeniedTo) { $toText = ([datetime]$InfoBase.DeniedTo).ToString('s') }
+        if ($null -ne $InfoBase.DeniedTo) { $toText = ([datetime]$InfoBase.DeniedTo).ToString('s'); $toSec = [string][int](([datetime]$InfoBase.DeniedTo) - (Get-Date)).TotalSeconds }
         $base | Add-Member -NotePropertyName deniedFrom -NotePropertyValue $fromText -Force
         $base | Add-Member -NotePropertyName deniedTo -NotePropertyValue $toText -Force
         Save-FakeComState $this.StateFile $state
-        Write-FakeComLog $this.StateFile ("UpdateInfoBase {0} scheduledJobsDenied={1} sessionsDenied={2} deniedFromSec={3} message={4}" -f $InfoBase.Name, [int][bool]$InfoBase.ScheduledJobsDenied, [int][bool]$InfoBase.SessionsDenied, $fromSec, [string]$InfoBase.DeniedMessage)
+        Write-FakeComLog $this.StateFile ("UpdateInfoBase {0} scheduledJobsDenied={1} sessionsDenied={2} deniedFromSec={3} deniedToSec={4} message={5}" -f $InfoBase.Name, [int][bool]$InfoBase.ScheduledJobsDenied, [int][bool]$InfoBase.SessionsDenied, $fromSec, $toSec, [string]$InfoBase.DeniedMessage)
     }
     return $process
 }

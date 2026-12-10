@@ -2660,7 +2660,8 @@ function Original-Save-ProcessWindows {
                 @{ Kind = 'one'; Header = 'Обновление erp_base'; Item = '^Обновить выбранные' },
                 @{ Kind = 'many'; Header = 'необновлённые расширения'; Indexes = @(0) },
                 $deployRiskAnswer, $deployNameAnswer,
-                @{ Kind = 'one'; Header = 'В erp_base есть сеансы'; Item = 'Поставить блокировку' })
+                @{ Kind = 'one'; Header = 'В erp_base есть сеансы'; Item = 'Поставить блокировку' },
+                @{ Kind = 'text'; Header = 'На сколько минут'; Text = '30' })
             Check ($r.StopWatch -and $r.StopWatch.Elapsed.TotalSeconds -lt 10) 'остановка ждала окончания записи'
             Check ($r.ExitCode -ne 0 -and ($r.Output -join ' ') -match 'остановлено из интерфейса') 'нет итога остановки'
             Check ((Get-Calls $r @('/LoadCfg')).Count -eq 0) 'прерванная запись успела завершиться'
@@ -2691,7 +2692,7 @@ function Original-Save-ProcessWindows {
     },
     @{
         Name = 'deploy-sessions-lock'
-        Text = 'обновление выбранных: в рабочей сеанс - блокировка начала сеансов, сеанс завершён, в конце блокировки сняты'
+        Text = 'обновление выбранных: в рабочей сеанс - запрос длительности, блокировка начала сеансов с плановой длительностью, сеанс завершён, в конце блокировки сняты'
         Run = {
             param($Name)
             $sb = New-Sandbox $Name -Config $deployConfig
@@ -2700,14 +2701,40 @@ function Original-Save-ProcessWindows {
                 @{ Kind = 'one'; Header = 'Обновление erp_base'; Item = '^Обновить выбранные' },
                 @{ Kind = 'many'; Header = 'необновлённые расширения'; Indexes = @(0) },
                 $deployRiskAnswer, $deployNameAnswer,
-                @{ Kind = 'one'; Header = 'В erp_base есть сеансы'; Item = 'Поставить блокировку' })
+                @{ Kind = 'one'; Header = 'В erp_base есть сеансы'; Item = 'Поставить блокировку' },
+                @{ Kind = 'text'; Header = 'На сколько минут'; Text = '0' },
+                @{ Kind = 'text'; Header = 'На сколько минут'; Text = '20' })
             Check-DeployCommon $r
             Check-DeployDowntime $r (Get-DeployRecord $sb) -Own
             Check ($r.ExitCode -eq 0) ("код возврата {0}, ждали 0" -f $r.ExitCode)
             Check (@($r.ComLog | Where-Object { $_ -match 'TerminateSession 5$' }).Count -eq 1) 'сеанс рабочей не завершён'
             Check (@($r.ComLog | Where-Object { $_ -match 'TerminateSession 6$' }).Count -eq 0) 'завершён сеанс тестовой базы'
-            Check (@($r.ComLog | Where-Object { $_ -match 'UpdateInfoBase erp_base .*sessionsDenied=1' }).Count -gt 0) 'блокировку начала сеансов не ставили'
+            $lock = @($r.ComLog | Where-Object { $_ -match 'UpdateInfoBase erp_base .*sessionsDenied=1' })
+            Check ($lock.Count -gt 0) 'блокировку начала сеансов не ставили'
+            if ($lock.Count -gt 0) {
+                Check ($lock[0] -match 'message=.*20 мин') ("в блокировке отсутствует введённая длительность: {0}" -f $lock[0])
+                $toSec = [int]([regex]::Match($lock[0], 'deniedToSec=(-?\d+)').Groups[1].Value)
+                Check ($toSec -ge 7000 -and $toSec -le 7400) ("страховочный срок блокировки {0} с, ждали ~7200 с" -f $toSec)
+            }
             Check ((Get-Calls $r @('/UpdateDBCfg', '-Extension Адаптация', 'fake\erp_base')).Count -eq 1) 'конфигурация БД рабочей не обновлена'
+        }
+    },
+    @{
+        Name = 'deploy-sessions-lock-duration-cancel'
+        Text = 'отмена при вводе длительности в варианте «без предупреждения» оставляет сеансы и рабочую базу нетронутыми'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name -Config $deployConfig
+            $com = New-ComState -Sessions @(@{ id = 5; base = 'erp_base'; app = '1CV8C'; user = 'Пользователь'; host = 'pc1' })
+            $r = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Com $com -Answers @(
+                @{ Kind = 'one'; Header = 'Обновление erp_base'; Item = '^Обновить выбранные' },
+                @{ Kind = 'many'; Header = 'необновлённые расширения'; Indexes = @(0) },
+                $deployRiskAnswer, $deployNameAnswer,
+                @{ Kind = 'one'; Header = 'В erp_base есть сеансы'; Item = 'Поставить блокировку' },
+                @{ Kind = 'text'; Header = 'На сколько минут'; Cancel = $true })
+            Check ($r.ExitCode -eq 1 -and $r.Unexpected.Count -eq 0) 'выпуск не остановился при отмене ввода минут'
+            Check (@($r.ComLog | Where-Object { $_ -match 'UpdateInfoBase erp_base .*sessionsDenied=1|TerminateSession 5$' }).Count -eq 0) 'после отмены поставили блокировку или завершили сеанс'
+            Check ((Get-Calls $r @('/LoadCfg', 'fake\erp_base')).Count -eq 0) 'после отмены началась загрузка'
         }
     },
     @{
@@ -3064,7 +3091,9 @@ function Original-Save-ProcessWindows {
             $com.bases.erp_base.actionTargets = @($sales,$keeper,$source) # ** Хлебников С.Ю. 20261124
             $withSession = $com.Clone()
             $withSession.sessions = @(@{ id=17; base='erp_base'; app='1CV8C'; user='Пользователь'; host='pc' })
-            $withSessionAnswers = $answers + @{ Kind='one'; Header='есть сеансы'; Item='^Поставить блокировку' }
+            $withSessionAnswers = $answers + @(
+                @{ Kind='one'; Header='есть сеансы'; Item='^Поставить блокировку' },
+                @{ Kind='text'; Header='На сколько минут'; Text='30' })
             $failedRun = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Com $withSession -Answers $withSessionAnswers -Fake @{ actions = @(@{ fail = $ids[1] }) }
             Check-DeployCommon $failedRun
             Check-DeployPipelineView $failedRun @{ sessions='done'; actions='failed'; unlock='done' } -Absent @('load-*','apply-*','processing-*') -SessionWait
@@ -3943,7 +3972,8 @@ function Original-Save-ProcessWindows {
             Reset-FakeState $sb
             $r = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-ApplyPrepared' -Answers @(
                 $deployRiskAnswer, $deployNameAnswer,
-                @{ Kind = 'one'; Header = 'В erp_base есть сеансы'; Item = 'Поставить блокировку' })
+                @{ Kind = 'one'; Header = 'В erp_base есть сеансы'; Item = 'Поставить блокировку' },
+                @{ Kind = 'text'; Header = 'На сколько минут'; Text = '30' })
             Check-DeployCommon $r
             Check-DeployPipelineView $r @{ 'prepared-copies'='done'; 'apply-check'='done'; 'apply-????????????????????'='done' } -Absent @('load-*','take-*','seal-prepared')
             Check ($r.ExitCode -eq 0) ("код возврата {0}, ждали 0" -f $r.ExitCode)
@@ -9817,6 +9847,100 @@ exit 0
                 Check ($res.IbExit -eq 0 -and $res.IbExit2 -eq 0 -and $res.ChildrenLeft -eq 0 -and $res.UiProgressTitle -ceq 'Проверка прогресса ibcmd 2' -and $res.UiWaitTitle -ceq 'Проверка прогресса ibcmd 2' -and $res.UiCompleted) 'Invoke-GateIbcmd некорректно обработал Wait-UiProcess или очистку UiStopState.Children'
             }
             finally { Remove-Module $mod -Force -ErrorAction SilentlyContinue }
+        }
+    },
+    @{
+        Name = 'gate-temp-sessions-lock-1h'
+        Text = 'блокировка тестовой базы по умолчанию ставится на 1 час даже при SessionLockHours = 2, сеанс temp завершается, блокировка снимается в конце'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name -Config @{ File = ''; Server = 'fake'; Base = 'erp_temp_test'; SessionLockHours = 2; UnlockCode = '123' }
+            $file = Add-InboxFile $sb 'erp_temp_Адаптация_20261210.cfe'
+            $runScript = Join-Path $sb 'run.ps1'
+            $code = [IO.File]::ReadAllText($runScript).Replace('function Connect-TestBaseAgent {',
+                ('. "$PSScriptRoot\test\fakecom.ps1"' + [Environment]::NewLine + 'function Connect-TestBaseAgent {'))
+            $code = $code.Replace('$link.Connector = New-Object -ComObject V83.COMConnector',
+                '$link.Connector = New-FakeComConnector $env:CI_FAKE_COM')
+            [IO.File]::WriteAllText($runScript, $code, $utf8Bom)
+            $com = New-ComState -Sessions @(
+                @{ id = 4; base = 'erp_temp_test'; app = '1CV8C'; user = 'OtherUser'; host = 'pc1' },
+                @{ id = 5; base = 'erp_base'; app = '1CV8C'; user = 'ProdUser'; host = 'pc2' })
+            $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f $file) -Com $com -Answers @(
+                @{ Kind = 'one'; Header = 'есть сеансы'; Item = '^Поставить блокировку начала сеансов на 1 ч' })
+            Check-Common $r
+            Check-Verdict $r 'GREEN' 0
+            $lock = @($r.ComLog | Where-Object { $_ -match 'UpdateInfoBase erp_temp_test .*sessionsDenied=1' })
+            Check ($lock.Count -gt 0) 'блокировка начала сеансов temp не поставлена'
+            if ($lock.Count -gt 0) {
+                $toSec = [int]([regex]::Match($lock[0], 'deniedToSec=(-?\d+)').Groups[1].Value)
+                Check ($toSec -ge 3500 -and $toSec -le 3700) ("блокировка temp поставлена на {0} с, ждали ~3600 с (1 ч)" -f $toSec)
+            }
+            Check (@($r.ComLog | Where-Object { $_ -match 'TerminateSession 4$' }).Count -eq 1) 'сеанс temp не завершён'
+            Check (@($r.ComLog | Where-Object { $_ -match 'TerminateSession 5$' }).Count -eq 0) 'завершён сеанс другой базы'
+            Check (-not [bool]$r.ComState.bases.erp_temp_test.sessionsDenied) 'блокировка начала сеансов temp осталась после прогона'
+        }
+    },
+    @{
+        Name = 'gate-temp-sessions-auto-terminate'
+        Text = 'разрешённые сеансы в temp (AutoTerminateTempUsers) завершаются автоматически с блокировкой на 1 ч и снятием в конце; посторонние и Конфигуратор требуют вопроса'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name -Config @{ File = ''; Server = 'fake'; Base = 'erp_temp_test'; SessionLockHours = 2; UnlockCode = '123'; AutoTerminateTempUsers = @('BotUser', 'Owner*') }
+            $file = Add-InboxFile $sb 'erp_temp_Адаптация_20261210.cfe'
+            $runScript = Join-Path $sb 'run.ps1'
+            $code = [IO.File]::ReadAllText($runScript).Replace('function Connect-TestBaseAgent {',
+                ('. "$PSScriptRoot\test\fakecom.ps1"' + [Environment]::NewLine + 'function Connect-TestBaseAgent {'))
+            $code = $code.Replace('$link.Connector = New-Object -ComObject V83.COMConnector',
+                '$link.Connector = New-FakeComConnector $env:CI_FAKE_COM')
+            [IO.File]::WriteAllText($runScript, $code, $utf8Bom)
+
+            # 1) Только разрешённые сеансы: автозавершение без вопроса, блокировка на 1 ч и автоснятие после прогона.
+            $comAuto = New-ComState -Sessions @(
+                @{ id = 11; base = 'erp_temp_test'; app = 'COMConsole'; user = 'BotUser'; host = 'pc1' },
+                @{ id = 12; base = 'erp_temp_test'; app = '1CV8C'; user = 'Owner FullName'; host = 'pc2' },
+                @{ id = 13; base = 'erp_base'; app = '1CV8C'; user = 'ProdUser'; host = 'pc3' })
+            $rAuto = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f $file) -Com $comAuto
+            Check-Common $rAuto
+            Check-Verdict $rAuto 'GREEN' 0
+            Check ($rAuto.Questions.Count -eq 0) ("при автозавершении заданы вопросы: {0}" -f ($rAuto.Questions -join '; '))
+            $lock = @($rAuto.ComLog | Where-Object { $_ -match 'UpdateInfoBase erp_temp_test .*sessionsDenied=1' })
+            Check ($lock.Count -gt 0) 'при автозавершении не поставлена блокировка temp'
+            if ($lock.Count -gt 0) {
+                $toSec = [int]([regex]::Match($lock[0], 'deniedToSec=(-?\d+)').Groups[1].Value)
+                Check ($toSec -ge 3500 -and $toSec -le 3700) ("блокировка temp поставлена на {0} с, ждали ~3600 с (1 ч)" -f $toSec)
+            }
+            Check (@($rAuto.ComLog | Where-Object { $_ -match 'TerminateSession 11$' }).Count -eq 1 -and @($rAuto.ComLog | Where-Object { $_ -match 'TerminateSession 12$' }).Count -eq 1) 'разрешённые сеансы temp не завершены автоматически'
+            Check (@($rAuto.ComLog | Where-Object { $_ -match 'TerminateSession 13$' }).Count -eq 0) 'завершён сеанс другой базы'
+            Check (@($rAuto.ComState.sessions).Count -eq 1 -and $rAuto.ComState.sessions[0].id -eq 13) 'в состоянии остались завершённые сеансы temp'
+            Check (-not [bool]$rAuto.ComState.bases.erp_temp_test.sessionsDenied) 'блокировка начала сеансов temp не снята после обновления'
+
+            # 2) Смешанные сеансы (есть посторонний пользователь): без автозавершения, задаётся вопрос.
+            Reset-FakeState $sb
+            $file = Add-InboxFile $sb 'erp_temp_Адаптация_20261210.cfe'
+            $comMixed = New-ComState -Sessions @(
+                @{ id = 21; base = 'erp_temp_test'; app = '1CV8C'; user = 'BotUser'; host = 'pc1' },
+                @{ id = 22; base = 'erp_temp_test'; app = '1CV8C'; user = 'OtherUser'; host = 'pc2' })
+            $rMixed = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f $file) -Com $comMixed -Answers @(
+                @{ Kind = 'one'; Header = 'есть сеансы'; Item = '^Выйти' })
+            Check ($rMixed.ExitCode -eq 1 -and $rMixed.Unexpected.Count -eq 0 -and @($rMixed.Questions | Where-Object { $_ -match 'есть сеансы' }).Count -eq 1) 'при постороннем пользователе не спросили про сеансы'
+            Check (@($rMixed.ComLog | Select-Object -Skip @($rAuto.ComLog).Count | Where-Object { $_ -match 'TerminateSession|sessionsDenied=1' }).Count -eq 0) 'при постороннем пользователе сработало автозавершение'
+
+            # 3) Конфигуратор разрешённого пользователя: автозавершение не трогает Конфигуратор.
+            Reset-FakeState $sb
+            $comDesigner = New-ComState -Sessions @(
+                @{ id = 31; base = 'erp_temp_test'; app = 'Designer'; user = 'Owner FullName'; host = 'pc1' })
+            $rDesigner = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f $file) -Com $comDesigner -Answers @(
+                @{ Kind = 'one'; Header = 'Открыт конфигуратор'; Item = '^Отмена' })
+            Check ($rDesigner.ExitCode -eq 1 -and $rDesigner.Unexpected.Count -eq 0 -and @($rDesigner.Questions | Where-Object { $_ -match 'Открыт конфигуратор' }).Count -eq 1) 'открытый Конфигуратор разрешённого пользователя не вызвал вопрос'
+            Check (@($rDesigner.ComLog | Select-Object -Skip @($rMixed.ComLog).Count | Where-Object { $_ -match 'TerminateSession|sessionsDenied=1' }).Count -eq 0) 'Конфигуратор был завершён автоматически'
+
+            # 4) Явный -OnSessions Continue отключает автозавершение.
+            Reset-FakeState $sb
+            $comCont = New-ComState -Sessions @(
+                @{ id = 41; base = 'erp_temp_test'; app = '1CV8C'; user = 'BotUser'; host = 'pc1' })
+            $rCont = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep -OnSessions Continue' -f $file) -Com $comCont
+            Check-Common $rCont
+            Check (@($rCont.ComLog | Select-Object -Skip @($rDesigner.ComLog).Count | Where-Object { $_ -match 'TerminateSession|sessionsDenied=1' }).Count -eq 0) 'явный -OnSessions Continue не отменил автозавершение'
         }
     }
 )

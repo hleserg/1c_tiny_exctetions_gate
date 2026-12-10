@@ -5960,8 +5960,11 @@ if (@('Ask', 'Continue', 'Exit', 'Terminate') -notcontains $sessionPolicy) {
     throw "Настройка OnSessions в config.psd1: допустимо Ask, Continue, Exit или Terminate, а стоит «$sessionPolicy»."
 }
 $sessionLockHours = [int](Get-Setting $cfg 'SessionLockHours' 2)
+$tempSessionLockHours = [int](Get-Setting $cfg 'TempSessionLockHours' 1)
+$autoTerminateTempUsers = @((Get-Setting $cfg 'AutoTerminateTempUsers' @()) | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ -ne '' })
 $script:JobsLockRelease = ([bool]$ReleaseJobsLock -or [bool](Get-Setting $cfg 'ReleaseJobsLock' $false))
 if ($sessionLockHours -lt 1) { $sessionLockHours = 1 }
+if ($tempSessionLockHours -lt 1) { $tempSessionLockHours = 1 }
 
 # Сюда перед загрузкой копируется эталон самопроверки: откат комплекта возвращает и его.
 $referenceSnapshotDir = Join-Path $RunDir 'before-selfcheck'
@@ -8379,17 +8382,36 @@ function Connect-TestBaseAgent {
 
 function Get-TestBaseSessions {
     # Сеансы тестовой базы по данным агента сервера: имя базы сравнивается целиком.
-    # Возвращает объекты: Text - для человека, IsDesigner - конфигуратор, IsError - не получилось прочитать.
+    # Возвращает объекты: Text - для человека, User - имя пользователя 1С, IsDesigner - конфигуратор, IsError - не получилось прочитать.
     param($Link)
     $list = New-Object System.Collections.Generic.List[object]
     try {
         $target = Resolve-ClusterBase $Link $script:Base $adminUser $adminPassword
         foreach ($session in @($Link.Agent.GetInfoBaseSessions($target.Cluster, $target.ShortBase))) {
-            $list.Add([pscustomobject]@{ Text = (Format-ClusterSession $session); IsDesigner = ([string]$session.AppID -eq 'Designer'); IsError = $false })
+            $userName = ''
+            try { $userName = [string]$session.userName } catch { $userName = '' }
+            $list.Add([pscustomobject]@{ Text = (Format-ClusterSession $session); User = $userName; IsDesigner = ([string]$session.AppID -eq 'Designer'); IsError = $false })
         }
     }
-    catch { $list.Add([pscustomobject]@{ Text = $_.Exception.Message; IsDesigner = $false; IsError = $true }) }
+    catch { $list.Add([pscustomobject]@{ Text = $_.Exception.Message; User = ''; IsDesigner = $false; IsError = $true }) }
     return $list.ToArray()
+}
+
+function Test-AutoTerminateTempSessions {
+    param([object[]]$Sessions, [string[]]$Patterns)
+    if ($null -eq $Sessions -or $Sessions.Count -eq 0 -or $null -eq $Patterns -or $Patterns.Count -eq 0) { return $false }
+    foreach ($entry in $Sessions) {
+        if ($null -eq $entry -or $entry.IsError -or $entry.IsDesigner) { return $false }
+        $userName = ''
+        if ($entry.PSObject.Properties['User']) { $userName = ([string]$entry.User).Trim() }
+        if ([string]::IsNullOrEmpty($userName)) { return $false }
+        $matched = $false
+        foreach ($pattern in $Patterns) {
+            if ($userName -ilike $pattern) { $matched = $true; break }
+        }
+        if (-not $matched) { return $false }
+    }
+    return $true
 }
 
 function Get-TestBaseInfoBase {
@@ -9766,7 +9788,12 @@ else {
 
         $choice = $sessionPolicy
         if ($choice -eq 'Ask') {
-            if ($prepCanAsk) {
+            if ($prepErrors.Count -eq 0 -and (Test-AutoTerminateTempSessions -Sessions $prepOthers -Patterns $autoTerminateTempUsers)) {
+                $matchedUsers = @($prepOthers | ForEach-Object { ([string]$_.User).Trim() } | Sort-Object -Unique)
+                $choice = 'Terminate'
+                Add-PrepLine ("в {0} только разрешённые для автозавершения сеансы ({1}): ставлю блокировку на {2} ч и завершаю их автоматически; блокировку сниму после обновления" -f $script:Base, ($matchedUsers -join ', '), $tempSessionLockHours) 'Cyan'
+            }
+            elseif ($prepCanAsk) {
                 # Пока ждём ответа, раз в 3 секунды смотрим сеансы: ушли сами - блокировка и дальше без ответа.
                 $script:PrepLastCount = $prepOthers.Count
                 $sessionHeader = 'В {0} есть сеансы: {1}. Можно дождаться, пока закончатся сами, или:'
@@ -9774,11 +9801,12 @@ else {
                     -Keys @('1', '2', '3') -CancelKey '2' -SessionLines @($prepOthers | ForEach-Object { $_.Text }) -Labels @(
                     'Продолжить так',
                     'Выйти',
-                    ("Поставить блокировку начала сеансов на {0} ч, завершить сеансы и продолжить" -f $sessionLockHours)) -Poll {
+                    ("Поставить блокировку начала сеансов на {0} ч, завершить сеансы и продолжить" -f $tempSessionLockHours)) -Poll {
                     $nowSessions = @(Get-TestBaseSessions $prepLink)
                     # Список не прочитался - это не «никого нет», ждём дальше. Конфигуратор тоже считается.
                     if (@($nowSessions | Where-Object { $_.IsError }).Count -gt 0) { return '' }
                     if ($nowSessions.Count -eq 0) { return 'empty' }
+                    if (@($nowSessions | Where-Object { $_.IsDesigner }).Count -eq 0 -and (Test-AutoTerminateTempSessions -Sessions $nowSessions -Patterns $autoTerminateTempUsers)) { return 'auto' }
                     Update-UiSessionList -Lines @($nowSessions | ForEach-Object { $_.Text }) -Header ($sessionHeader -f $script:Base, $nowSessions.Count)
                     if ($nowSessions.Count -ne $script:PrepLastCount) {
                         $script:PrepLastCount = $nowSessions.Count
@@ -9786,7 +9814,11 @@ else {
                     }
                     return ''
                 }
-                $choice = @{ '1' = 'Continue'; '2' = 'Exit'; '3' = 'Terminate'; 'empty' = 'Emptied' }[$answer]
+                $choice = @{ '1' = 'Continue'; '2' = 'Exit'; '3' = 'Terminate'; 'empty' = 'Emptied'; 'auto' = 'AutoTerminate' }[$answer]
+                if ($choice -eq 'AutoTerminate') {
+                    Add-PrepLine ("посторонние сеансы {0} ушли, остались только разрешённые для автозавершения: ставлю блокировку на {1} ч и завершаю их автоматически" -f $script:Base, $tempSessionLockHours) 'Cyan'
+                    $choice = 'Terminate'
+                }
             }
             else {
                 $choice = 'Continue'
@@ -9822,7 +9854,7 @@ else {
                 Add-PrepLine 'блокировку начала сеансов поставить не смог (нет входа в свойства базы, см. выше): сеансы могут вернуться' 'Yellow'
             }
             else {
-                try { Add-PrepLine (Set-TestBaseSessionLock -Target $prepTarget -Code $lockCode -Hours $sessionLockHours) 'Green' }
+                try { Add-PrepLine (Set-TestBaseSessionLock -Target $prepTarget -Code $lockCode -Hours $tempSessionLockHours) 'Green' }
                 catch { Add-PrepLine ("блокировку начала сеансов поставить не смог: {0}. Сеансы могут вернуться" -f $_.Exception.Message) 'Yellow' }
             }
             if ($choice -eq 'Terminate') {
