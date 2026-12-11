@@ -1178,6 +1178,18 @@ function New-ActionsKit {
             Check ($cc1.Count -eq 2) ("ожидали 2 проверки CheckOnly, было {0}" -f $cc1.Count)
             Check (@($cc1 | Where-Object { $_.Line.Contains('-AllExtensions') }).Count -eq 0) 'с CheckOnly запускалась проверка -AllExtensions'
             Check (@($r1.Output | Where-Object { $_ -match 'Совет: полная проверка всех расширений' }).Count -eq 0) 'на 1-м прогоне подсказка появилась слишком рано'
+            $plans1 = @(foreach ($line in @($r1.Output | Where-Object { $_.StartsWith('@@ui:') })) {
+                    $ev = $null
+                    try { $ev = $line.Substring(5) | ConvertFrom-Json } catch { $ev = $null }
+                    if ($null -ne $ev -and [string]$ev.kind -eq 'plan') { $ev }
+                })
+            Check ($plans1.Count -ge 1) 'в прогоне с CheckOnly нет события plan'
+            if ($plans1.Count -ge 1) {
+                $steps1 = @($plans1[0].steps)
+                $parallel1 = @($plans1[0].parallel)
+                Check (($steps1 -contains 'Проверка конфигурации (Адаптация)') -and ($steps1 -contains 'Проверка конфигурации (Доработки)')) ("в плане шагов должны быть все расширения CheckOnly: {0}" -f ($steps1 -join ', '))
+                Check (($parallel1 -contains 'Проверка конфигурации (Адаптация)') -and ($parallel1 -contains 'Проверка конфигурации (Доработки)')) ("в parallel плана должны быть все расширения CheckOnly: {0}" -f ($parallel1 -join ', '))
+            }
 
             Start-Sleep -Seconds 2
             Reset-FakeState $sb
@@ -1202,6 +1214,19 @@ function New-ActionsKit {
             Check-Common $r4; Check-Verdict $r4 'GREEN' 0
             $cc4 = Get-Calls $r4 @('/CheckConfig')
             Check ($cc4.Count -eq 1 -and $cc4[0].Line.Contains('-AllExtensions')) 'ключ -FullCheckConfig не запустил проверку -AllExtensions'
+            $plans4 = @(foreach ($line in @($r4.Output | Where-Object { $_.StartsWith('@@ui:') })) {
+                    $ev = $null
+                    try { $ev = $line.Substring(5) | ConvertFrom-Json } catch { $ev = $null }
+                    if ($null -ne $ev -and [string]$ev.kind -eq 'plan') { $ev }
+                })
+            Check ($plans4.Count -ge 1) 'в прогоне с -FullCheckConfig нет события plan'
+            if ($plans4.Count -ge 1) {
+                $steps4 = @($plans4[0].steps)
+                $parallel4 = @($plans4[0].parallel)
+                Check (($steps4 -contains 'Проверка конфигурации (all)') -and ($parallel4 -contains 'Проверка конфигурации (all)')) ("при -FullCheckConfig в плане и parallel должна быть Проверка конфигурации (all): {0}" -f ($parallel4 -join ', '))
+                Check (-not ($steps4 -contains 'Проверка конфигурации (Адаптация)') -and -not ($steps4 -contains 'Проверка конфигурации (Доработки)')) ("при -FullCheckConfig в плане не должно быть шагов CheckOnly: {0}" -f ($steps4 -join ', '))
+                Check (-not ($parallel4 -contains 'Проверка конфигурации (Адаптация)') -and -not ($parallel4 -contains 'Проверка конфигурации (Доработки)')) ("при -FullCheckConfig в parallel не должно быть шагов CheckOnly: {0}" -f ($parallel4 -join ', '))
+            }
             $counterFile = Join-Path $sb 'baseline\erp_temp_test\checkconfig.full.txt'
             Check ((Test-Path -LiteralPath $counterFile) -and ([System.IO.File]::ReadAllText($counterFile, $utf8) -match 'runs_since_full=0')) 'после -FullCheckConfig счётчик runs_since_full не обнулился'
         }
@@ -1505,6 +1530,21 @@ function New-ActionsKit {
             Check ($canApplyAt -ge 0 -and $checkConfigAt -ge 0) 'в фоновой очереди не выполнились Проверка применимости и Проверка конфигурации'
             Check ($canaryAt -ge 0 -and $canApplyAt -gt $canaryAt) ("при ParallelCheckCanApply проверка применимости ({0}) должна стартовать после канарейки ({1})" -f $canApplyAt, $canaryAt)
             Check ($canApplyAt -lt $checkConfigAt) ("проверка применимости ({0}) должна идти раньше /CheckConfig ({1})" -f $canApplyAt, $checkConfigAt)
+            $plans = @(foreach ($line in @($r1.Output | Where-Object { $_.StartsWith('@@ui:') })) {
+                    $ev = $null
+                    try { $ev = $line.Substring(5) | ConvertFrom-Json } catch { $ev = $null }
+                    if ($null -ne $ev -and [string]$ev.kind -eq 'plan') { $ev }
+                })
+            Check ($plans.Count -ge 1) 'в прогоне с ParallelCheckCanApply нет события plan'
+            if ($plans.Count -ge 1) {
+                $planStepsList = @($plans[0].steps)
+                $planParallelList = @($plans[0].parallel)
+                Check (($planParallelList -contains 'Проверка применимости') -and ($planParallelList -contains 'Проверка конфигурации (Адаптация)')) ("в parallel плана должны быть Проверка применимости и Проверка конфигурации (Адаптация): {0}" -f ($planParallelList -join ', '))
+                $selfIdx = [array]::IndexOf($planStepsList, 'Самопроверка после загрузки')
+                $applyIdx = [array]::IndexOf($planStepsList, 'Проверка применимости')
+                $cfgIdx = [array]::IndexOf($planStepsList, 'Проверка конфигурации (Адаптация)')
+                Check ($selfIdx -ge 0 -and $applyIdx -gt $selfIdx -and $applyIdx -lt $cfgIdx) ("в плане Проверка применимости ({0}) должна стоять после самопроверки ({1}) и перед Проверкой конфигурации ({2})" -f $applyIdx, $selfIdx, $cfgIdx)
+            }
 
             # Ошибка применимости в фоне всё равно блокирует вердикт (RED).
             Start-Sleep -Seconds 2
