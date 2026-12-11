@@ -91,7 +91,7 @@ function New-Sandbox {
     $dir = Join-Path $workRoot $Name
     foreach ($sub in @('bin', 'tools', 'inbox', 'fake')) { New-Item -ItemType Directory -Path (Join-Path $dir $sub) -Force | Out-Null }
     # ** Хлебников С.Ю. 20261123 Песочница содержит полный комплект удалённой приёмки.
-    foreach ($script in @('common.ps1', 'meta-ib.ps1', 'run.ps1', 'ui.ps1', 'deploy-pipeline.ps1', 'stats.ps1', 'report.ps1', 'deploy.ps1', 'settings.ps1', 'nightly.ps1', 'unittests.ps1', 'unittests-cli.ps1', 'update.ps1', 'publish.ps1', 'operation-report.ps1', 'github.ps1', 'operations.ps1', 'delivery.ps1', 'delivery-parcel.ps1', 'delivery-designer.ps1', 'delivery-git.ps1', 'delivery-worker.ps1', 'cluster-target.ps1', 'canary-users.ps1', 'locks.ps1', 'post-update.ps1', 'timeline.ps1', 'selfcheck-compare.ps1')) {
+    foreach ($script in @('common.ps1', 'meta-ib.ps1', 'run.ps1', 'ui.ps1', 'deploy-pipeline.ps1', 'stats.ps1', 'report.ps1', 'deploy.ps1', 'settings.ps1', 'nightly.ps1', 'unittests.ps1', 'unittests-cli.ps1', 'update.ps1', 'publish.ps1', 'operation-report.ps1', 'github.ps1', 'operations.ps1', 'delivery.ps1', 'delivery-parcel.ps1', 'delivery-designer.ps1', 'delivery-git.ps1', 'delivery-worker.ps1', 'erp-update.ps1', 'cluster-target.ps1', 'canary-users.ps1', 'locks.ps1', 'post-update.ps1', 'timeline.ps1', 'selfcheck-compare.ps1')) {
         [System.IO.File]::Copy((Join-Path $ciRoot $script), (Join-Path $dir $script), $true)
     }
     # Объединение поставок (раздел 5.26): merge1c.exe рядом с fake1c.exe (собирает CI).
@@ -10328,6 +10328,7 @@ $tests = @($tests) + @(. (Join-Path $here 'stats.tests.ps1'))
 $tests = @($tests) + @(. (Join-Path $here 'allowed-test-bases.tests.ps1'))
 $tests = @($tests) + @(. (Join-Path $here 'action-no-transaction.tests.ps1'))
 $tests = @($tests) + @(. (Join-Path $here 'extension-dump-clean.tests.ps1'))
+$tests = @($tests) + @(. (Join-Path $here 'erp-update.tests.ps1'))
 foreach ($suite in 'telemetry-legacy','telemetry-sender','telemetry-ui','telemetry-entry','telemetry-other') {
     $tests = @($tests) + @(. (Join-Path $here ($suite + '.tests.ps1')))
 }
