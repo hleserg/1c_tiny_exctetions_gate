@@ -133,9 +133,10 @@ type unitRun struct {
 	Code        string            `json:"code"`
 	// NoExitCode - отчёт пишется, кода возврата нет (движок упал после отчёта); Hang - сколько секунд клиент
 	// после этого ещё висит.
-	NoReport   bool    `json:"noReport"`
-	NoExitCode bool    `json:"noexitcode"`
-	Hang       float64 `json:"hang"`
+	NoReport    bool    `json:"noReport"`
+	NoExitCode  bool    `json:"noexitcode"`
+	Hang        float64 `json:"hang"`
+	MatchFilter bool    `json:"matchFilter"`
 }
 
 // precheck - ответ режима precheck. Lines - строки журнала (пусто - журнал по умолчанию); NoStart - сборка обработки
@@ -1301,6 +1302,9 @@ func unitRun1(u unitRun, configPath string) {
 		return
 	}
 	var cfg struct {
+		Filter struct {
+			Tests []string `json:"tests"`
+		} `json:"filter"`
 		ReportPath string `json:"reportPath"`
 		ExitCode   string `json:"exitCode"`
 		Logging    struct {
@@ -1326,9 +1330,18 @@ func unitRun1(u unitRun, configPath string) {
 		t = strings.ReplaceAll(t, ">", "&gt;")
 		return strings.ReplaceAll(t, "\"", "&quot;")
 	}
+	filterSet := map[string]bool{}
+	if u.MatchFilter && len(cfg.Filter.Tests) > 0 {
+		for _, t := range cfg.Filter.Tests {
+			filterSet[strings.ToLower(strings.TrimSpace(t))] = true
+		}
+	}
 	modules := []string{}
 	byModule := map[string][]unitCase{}
 	for _, c := range u.Cases {
+		if len(filterSet) > 0 && !filterSet[strings.ToLower(c.Module+"."+c.Method)] {
+			continue
+		}
 		if c.Context == "" {
 			c.Context = "Сервер"
 		}

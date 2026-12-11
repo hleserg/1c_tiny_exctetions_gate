@@ -986,5 +986,160 @@ function Get-UtPureExternalProcessingSkipTests {
     return , [string[]]@($skip.ToArray() | Sort-Object -Unique)
 }
 
+function Read-UtTimings {
+    # ** Хлебников С.Ю. 20261211 Читает unittests.timings.txt (ms<tab>status<tab>key) и суммирует длительность в мс по имени модуля.
+    param([string]$Path)
+    $weights = @{}
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $weights }
+    try {
+        foreach ($rawLine in [System.IO.File]::ReadAllLines($Path, [System.Text.Encoding]::UTF8)) {
+            $clean = ([string]$rawLine).TrimStart([char]0xFEFF).Trim()
+            if (-not $clean -or $clean.StartsWith("ms`t")) { continue }
+            $parts = $clean.Split("`t")
+            if ($parts.Length -lt 3) { continue }
+            $ms = 0.0
+            if (-not [double]::TryParse($parts[0], [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$ms)) { continue }
+            $testKey = ($parts[2] -replace '\s*\[.*$', '').Trim()
+            if (-not $testKey) { continue }
+            $dot = $testKey.IndexOf('.')
+            $module = if ($dot -gt 0) { $testKey.Substring(0, $dot) } else { $testKey }
+            if (-not $weights.ContainsKey($module)) { $weights[$module] = 0.0 }
+            $weights[$module] = [double]$weights[$module] + [Math]::Max(1.0, $ms)
+        }
+    }
+    catch { return @{} }
+    return $weights
+}
+
+function Split-UtShards {
+    # ** Хлебников С.Ю. 20261211 Делит тесты на W непересекающихся корзин по модулям с учётом длительности и групп связанности.
+    # Модули одной группы (явные шаблоны AffinityPatterns и автосвязка <Модуль> + <Модуль>Клиент) всегда попадают в один исполнитель.
+    param(
+        [string[]]$TestKeys = @(),
+        [int]$Workers = 1,
+        [hashtable]$ModuleWeights = @{},
+        [string[]]$AffinityPatterns = @()
+    )
+    $cleanKeys = @($TestKeys | Where-Object { $_ } | ForEach-Object { ([string]$_).Trim() })
+    if ($cleanKeys.Count -eq 0) { return , @() }
+    if ($Workers -le 1) {
+        $single = New-Object System.Collections.Generic.List[object]
+        $single.Add([string[]]$cleanKeys)
+        return , $single.ToArray()
+    }
+
+    $byModule = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($key in $cleanKeys) {
+        $dot = $key.IndexOf('.')
+        $module = if ($dot -gt 0) { $key.Substring(0, $dot) } else { $key }
+        if (-not $byModule.Contains($module)) {
+            $byModule[$module] = New-Object System.Collections.Generic.List[string]
+        }
+        $byModule[$module].Add($key)
+    }
+
+    $patterns = @($AffinityPatterns | Where-Object { $_ } | ForEach-Object { ([string]$_).Trim() })
+    $groups = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($module in $byModule.Keys) {
+        $groupKey = ''
+        foreach ($pattern in $patterns) {
+            if ($module -like $pattern) {
+                $groupKey = 'pat:' + $pattern.ToLowerInvariant()
+                break
+            }
+        }
+        if (-not $groupKey) {
+            $baseName = $module -replace '(?i)Клиент$', ''
+            if ($baseName -ne $module -and $byModule.Contains($baseName)) {
+                $groupKey = 'pair:' + $baseName.ToLowerInvariant()
+            }
+            elseif ($byModule.Contains($module + 'Клиент')) {
+                $groupKey = 'pair:' + $module.ToLowerInvariant()
+            }
+            else {
+                $groupKey = 'mod:' + $module.ToLowerInvariant()
+            }
+        }
+        if (-not $groups.Contains($groupKey)) {
+            $groups[$groupKey] = [pscustomobject]@{
+                Key    = $groupKey
+                Weight = 0.0
+                Tests  = (New-Object System.Collections.Generic.List[string])
+            }
+        }
+        $modTests = $byModule[$module]
+        $modWeight = 0.0
+        if ($null -ne $ModuleWeights -and $ModuleWeights.ContainsKey($module) -and [double]$ModuleWeights[$module] -gt 0) {
+            $modWeight = [double]$ModuleWeights[$module]
+        }
+        else {
+            $modWeight = 1000.0 * [Math]::Max(1, $modTests.Count)
+        }
+        $groups[$groupKey].Weight += $modWeight
+        foreach ($t in $modTests) { $groups[$groupKey].Tests.Add($t) }
+    }
+
+    if ($groups.Count -le 1) {
+        $single = New-Object System.Collections.Generic.List[object]
+        $single.Add([string[]]$cleanKeys)
+        return , $single.ToArray()
+    }
+
+    $bucketCount = [Math]::Min($Workers, $groups.Count)
+    $buckets = @()
+    for ($i = 0; $i -lt $bucketCount; $i++) {
+        $buckets += [pscustomobject]@{
+            Index = $i
+            Load  = 0.0
+            Tests = (New-Object System.Collections.Generic.List[string])
+        }
+    }
+
+    $orderedGroups = @($groups.Values | Sort-Object -Property @{ Expression = { [double]$_.Weight }; Descending = $true }, @{ Expression = { [string]$_.Key }; Ascending = $true })
+    foreach ($grp in $orderedGroups) {
+        $best = $buckets[0]
+        for ($i = 1; $i -lt $buckets.Count; $i++) {
+            if ($buckets[$i].Load -lt $best.Load) { $best = $buckets[$i] }
+        }
+        $best.Load += $grp.Weight
+        foreach ($t in $grp.Tests) { $best.Tests.Add($t) }
+    }
+
+    $result = New-Object System.Collections.Generic.List[object]
+    foreach ($b in $buckets) {
+        if ($b.Tests.Count -gt 0) { $result.Add([string[]]$b.Tests.ToArray()) }
+    }
+    return , $result.ToArray()
+}
+
+function Merge-UtJUnitFiles {
+    # ** Хлебников С.Ю. 20261211 Объединяет отчёты jUnit нескольких исполнителей YAxUnit в один стандартный файл <testsuites>.
+    param([string[]]$Paths = @(), [string]$OutPath)
+    $target = New-Object System.Xml.XmlDocument
+    $target.PreserveWhitespace = $true
+    $decl = $target.CreateXmlDeclaration('1.0', 'UTF-8', $null)
+    $null = $target.AppendChild($decl)
+    $root = $target.CreateElement('testsuites')
+    $null = $target.AppendChild($root)
+    $suiteId = 0
+    foreach ($path in @($Paths)) {
+        if (-not $path -or -not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
+        $doc = New-Object System.Xml.XmlDocument
+        $doc.PreserveWhitespace = $true
+        $doc.LoadXml((Get-UtText $path))
+        foreach ($suite in @($doc.GetElementsByTagName('testsuite'))) {
+            $imported = $target.ImportNode($suite, $true)
+            if ($imported.HasAttribute('id')) { $imported.SetAttribute('id', [string]$suiteId) }
+            $null = $root.AppendChild($imported)
+            $suiteId++
+        }
+    }
+    $outDir = Split-Path -Parent $OutPath
+    if ($outDir) { New-Item -ItemType Directory -Path $outDir -Force | Out-Null }
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($OutPath, $target.OuterXml, $utf8NoBom)
+    return $OutPath
+}
+
 #endregion
 

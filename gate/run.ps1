@@ -124,6 +124,10 @@ param(
     [Parameter(ParameterSetName = 'Run')]
     [string]$TestFilter = '',
 
+    # ** Хлебников С.Ю. 20261211 Сколько исполнителей модульных тестов YAxUnit (1..4) - вместо UnitTestWorkers из config.psd1.
+    [Parameter(ParameterSetName = 'Run')]
+    [int]$UnitTestWorkers = 0,
+
     # Продолжить прогон с упавшего шага: last - последний прогон этой базы, или папка (имя) прогона. Шаги до выбранного
     # берутся готовыми из него, выбранный и всё после - заново.
     [Parameter(ParameterSetName = 'Run')]
@@ -2984,6 +2988,12 @@ $unitTestAuthor = [string](Get-Setting $cfg 'UnitTestAuthor' '')
 $unitTestTimeoutSec = 60 * [int](Get-Setting $cfg 'UnitTestTimeoutMin' 30)
 $runUnitTests = ([bool](Get-Setting $cfg 'RunUnitTests' $true) -and $unitTestExtensions.Count -gt 0)
 $unitTestSkipUntouchedProcessings = [bool](Get-Setting $cfg 'UnitTestSkipUntouchedProcessings' $false)
+$unitTestWorkerCount = [int](Get-Setting $cfg 'UnitTestWorkers' 1)
+if ($UnitTestWorkers -gt 0) { $unitTestWorkerCount = $UnitTestWorkers }
+if ($unitTestWorkerCount -lt 1 -or $unitTestWorkerCount -gt 4) {
+    throw "UnitTestWorkers: допустимо от 1 до 4, а стоит $unitTestWorkerCount."
+}
+$unitTestWorkerAffinity = @(Get-Setting $cfg 'UnitTestWorkerAffinity' @() | Where-Object { $_ } | ForEach-Object { ([string]$_).Trim() })
 foreach ($unitName in $unitTestExtensions) {
     if (@($knownExtensions) -contains $unitName -or @(Get-Setting $cfg 'DeployExtensions' @()) -contains $unitName -or $unitName -ieq $unitTestEngine) {
         throw ("Тестовое расширение {0} есть в Extensions или DeployExtensions config.psd1 (или совпадает с движком UnitTestEngine): тесты не грузятся комплектом и не уходят в рабочую. Оставь его только в UnitTestExtensions." -f $unitName)
@@ -4749,6 +4759,263 @@ function Invoke-UtSession {
         Windows = $windows; ExitCode = $exitCode }
 }
 
+function Get-UtPreviousModuleWeights {
+    # ** Хлебников С.Ю. 20261211 Веса модулей (мс) для равномерной балансировки исполнителей YAxUnit:
+    # сначала baseline\unittests.timings.txt, при отсутствии - последний unittests.timings.txt среди свежих прогонов.
+    $baseTimings = Join-Path $baselineDir 'unittests.timings.txt'
+    if (Test-Path -LiteralPath $baseTimings -PathType Leaf) {
+        $weights = Read-UtTimings $baseTimings
+        if ($weights.Count -gt 0) { return $weights }
+    }
+    if ($runsDir -and (Test-Path -LiteralPath $runsDir -PathType Container)) {
+        $recentDirs = @(Get-ChildItem -LiteralPath $runsDir -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 10)
+        foreach ($d in $recentDirs) {
+            if ($d.FullName -ieq $RunDir) { continue }
+            $cand = Join-Path $d.FullName 'unittests.timings.txt'
+            if (Test-Path -LiteralPath $cand -PathType Leaf) {
+                $weights = Read-UtTimings $cand
+                if ($weights.Count -gt 0) { return $weights }
+            }
+        }
+    }
+    return @{}
+}
+
+function Save-UtBaselineTimings {
+    # ** Хлебников С.Ю. 20261211 Обновляет baseline\unittests.timings.txt, сохраняя веса пропущенных модулей.
+    param([object[]]$Results, [string]$Path)
+    if (-not $Path -or @($Results).Count -eq 0) { return }
+    $byKey = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::OrdinalIgnoreCase)
+    if (Test-Path -LiteralPath $Path -PathType Leaf) {
+        foreach ($rawLine in [System.IO.File]::ReadAllLines($Path, [System.Text.Encoding]::UTF8)) {
+            $clean = ([string]$rawLine).TrimStart([char]0xFEFF).Trim()
+            if (-not $clean -or $clean.StartsWith("ms`t")) { continue }
+            $parts = $clean.Split("`t")
+            if ($parts.Length -ge 3) { $byKey[$parts[2]] = $clean }
+        }
+    }
+    foreach ($item in $Results) {
+        $ms = [int][Math]::Max(0, [Math]::Round(([double]$item.Seconds) * 1000))
+        $status = ([string]$item.Status) -replace '[\r\n\t]+', ' '
+        $key = ([string]$item.Key) -replace '[\r\n\t]+', ' '
+        $byKey[$key] = ("{0}`t{1}`t{2}" -f $ms, $status, $key)
+    }
+    $lines = New-Object System.Collections.Generic.List[string]
+    $lines.Add("ms`tstatus`tkey")
+    foreach ($entry in $byKey.Values) { $lines.Add([string]$entry) }
+    $dir = Split-Path -Parent $Path
+    if ($dir) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    [System.IO.File]::WriteAllLines($Path, $lines.ToArray(), $Utf8Bom)
+}
+
+function Invoke-UtParallelSessions {
+    # ** Хлебников С.Ю. 20261211 Параллельный запуск YAxUnit в W тонких клиентов (подпапки w1..wW) с единым
+    # таймаутом, повтором упавшего исполнителя и слиянием jUnit в общий unittests\junit.xml.
+    param([string]$OutDir, [object[]]$Shards, [string]$Title, [string]$StatTitle = '', [int]$TestCount = 0)
+    New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
+    $mergedJunit = Join-Path $OutDir 'junit.xml'
+    $mergedLog = Join-Path $OutDir 'yaxunit.log'
+    foreach ($stale in @($mergedJunit, (Join-Path $OutDir 'exitcode.txt'))) {
+        if (Test-Path -LiteralPath $stale) { Remove-Item -LiteralPath $stale -Force }
+    }
+
+    $workerCount = @($Shards).Count
+    $statKey = $Title
+    if ($StatTitle) { $statKey = $StatTitle }
+    $expected = Get-ExpectedStepSeconds -Name $statKey -Size $TestCount
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+
+    $startWorker = {
+        param($Worker)
+        New-Item -ItemType Directory -Path $Worker.Dir -Force | Out-Null
+        foreach ($stale in @($Worker.Junit, $Worker.ExitFile, $Worker.Log)) {
+            if (Test-Path -LiteralPath $stale) { Remove-Item -LiteralPath $stale -Force }
+        }
+        $filter = [ordered]@{ extensions = @($unitTestExtensions); tests = @($Worker.Tests) }
+        $settings = [ordered]@{
+            filter = $filter; reportFormat = 'jUnit'; reportPath = $Worker.Junit; closeAfterTests = $true; showReport = $false
+            exitCode = $Worker.ExitFile; logging = [ordered]@{ file = $Worker.Log; level = 'info' }
+        }
+        [System.IO.File]::WriteAllText($Worker.ConfigFile, (ConvertTo-Json -InputObject $settings -Depth 5), (New-Object System.Text.UTF8Encoding($false)))
+        if ($Worker.ConfigFile -match '[;"]') { throw 'в пути к папке прогона не должно быть точки с запятой и кавычек' }
+        $argList = @('ENTERPRISE') + @(Get-ConnectionArgs -User $adminUser -Password $adminPassword) + @(
+            '/DisableStartupDialogs', '/DisableStartupMessages', ('/C"RunUnitTests={0}"' -f $Worker.ConfigFile))
+        $argLine = $argList -join ' '
+        Write-RunLog ("> 1cv8c.exe [w{0}/{1}, тестов {2}] {3}" -f $Worker.Index, $workerCount, @($Worker.Tests).Count, ([regex]::Replace([regex]::Replace($argLine, '/P"[^"]*"', '/P"***"'), '/UC"[^"]*"', '/UC"***"')))
+        $Worker.Tries++
+        $Worker.State = ''
+        $Worker.Watch = [System.Diagnostics.Stopwatch]::StartNew()
+        $Worker.Process = Start-RunPlatformProcess -Exe $v8c -ArgumentLine $argLine -Title ("{0} [w{1}/{2}]" -f $Title, $Worker.Index, $workerCount)
+        $null = $Worker.Process.Handle
+    }
+
+    $workers = New-Object System.Collections.Generic.List[object]
+    for ($i = 0; $i -lt $workerCount; $i++) {
+        $wIdx = $i + 1
+        $wDir = Join-Path $OutDir ("w{0}" -f $wIdx)
+        $worker = [pscustomobject]@{
+            Index      = $wIdx
+            Dir        = $wDir
+            Tests      = @($Shards[$i])
+            Junit      = Join-Path $wDir 'junit.xml'
+            ExitFile   = Join-Path $wDir 'exitcode.txt'
+            Log        = Join-Path $wDir 'yaxunit.log'
+            ConfigFile = Join-Path $wDir 'yaxunit.json'
+            Process    = $null
+            Watch      = $null
+            State      = ''
+            Tries      = 0
+            Seconds    = 0
+            Code       = ''
+            ExitCode   = ''
+            Windows    = @()
+            RetryNote  = ''
+            FirstLog   = ''
+        }
+        if ($i -gt 0) { Start-Sleep -Milliseconds 1500 }
+        & $startWorker $worker
+        $workers.Add($worker)
+    }
+
+    $fatalWorker = $null
+    try {
+        while ($true) {
+            $activeCount = 0
+            $doneCount = 0
+            $totalLogKb = 0
+            foreach ($w in $workers) {
+                if ($w.State -eq 'done' -or $w.State -eq 'junit') { $doneCount++; continue }
+                $activeCount++
+                $newState = ''
+                if (Test-Path -LiteralPath $w.ExitFile) { $newState = 'done' }
+                elseif ($w.Process.HasExited) {
+                    Wait-UiDelay -Seconds 2
+                    if (Test-Path -LiteralPath $w.ExitFile) { $newState = 'done' }
+                    elseif (Test-UtJunitSettled -Path $w.Junit -SettleSec 0) { $newState = 'junit' }
+                    else { $newState = 'exited' }
+                }
+                else {
+                    $started = Test-Path -LiteralPath $w.Log
+                    if (-not $started -and $w.Watch.Elapsed.TotalSeconds -ge $selfCheckStartTimeoutSec) { $newState = 'nostart' }
+                    elseif ($watch.Elapsed.TotalSeconds -ge $unitTestTimeoutSec) { $newState = 'timeout' }
+                    elseif (Test-UtJunitSettled -Path $w.Junit -SettleSec 15) { $newState = 'junit' }
+                    elseif ($started) {
+                        try { $totalLogKb += [int]((Get-Item -LiteralPath $w.Log -ErrorAction Stop).Length / 1024) } catch { }
+                    }
+                }
+                if ($newState) {
+                    $w.Seconds += [int]$w.Watch.Elapsed.TotalSeconds
+                    if ($w.Process.HasExited) { $w.ExitCode = $w.Process.ExitCode }
+                    if ($newState -eq 'exited' -and $w.Tries -lt 2 -and -not $script:StopRun) {
+                        $firstDiag = Get-UtLogDiagnostic $w.Log
+                        $try1Log = Join-Path $w.Dir 'yaxunit.try1.log'
+                        if (Test-Path -LiteralPath $w.Log -PathType Leaf) {
+                            Copy-Item -LiteralPath $w.Log -Destination $try1Log -Force
+                            $w.FirstLog = ("unittests\w{0}\yaxunit.try1.log" -f $w.Index)
+                        }
+                        $w.RetryNote = ("w{0} со второй попытки (код {1}, {2} с; {3})" -f $w.Index, $w.ExitCode, $w.Seconds, $firstDiag)
+                        Write-RunLog ("  YAxUnit w{0}/{1}: попытка 1 закрылась без итога (код {2}, {3} с; {4}) - повторяю один раз" -f $w.Index, $workerCount, $w.ExitCode, $w.Seconds, $firstDiag)
+                        Wait-UiDelay -Seconds 2
+                        & $startWorker $w
+                        continue
+                    }
+                    $w.State = $newState
+                    if ($newState -eq 'done' -or $newState -eq 'junit') {
+                        if ($newState -eq 'junit') {
+                            Write-RunLog ("  YAxUnit w{0}/{1}: отчёт jUnit есть, кода возврата нет - итог по отчёту" -f $w.Index, $workerCount)
+                            if (-not $w.Process.HasExited) { try { Stop-Process -Id $w.Process.Id -Force -ErrorAction Stop } catch { } }
+                        }
+                        $doneCount++
+                        $activeCount--
+                    }
+                    else {
+                        $fatalWorker = $w
+                        break
+                    }
+                }
+            }
+            if ($null -ne $fatalWorker -or $activeCount -eq 0 -or $script:StopRun) { break }
+            $detail = "исполнители: готово {0} из {1}, логи {2} КБ" -f $doneCount, $workerCount, $totalLogKb
+            Write-UiProgress -Title $Title -Elapsed $watch.Elapsed.TotalSeconds -Expected $expected -Detail $detail
+            Step-BackgroundCheckQueue
+            Start-Sleep -Milliseconds 500
+        }
+        Complete-UiProgress
+
+        foreach ($w in $workers) {
+            if ($null -eq $w.Process) { continue }
+            if ($w.State -eq 'done') {
+                $exitWait = [System.Diagnostics.Stopwatch]::StartNew()
+                while (-not $w.Process.WaitForExit(250) -and $exitWait.Elapsed.TotalSeconds -lt 60) { Test-UiStop }
+                if (-not $w.Process.HasExited) { try { Stop-Process -Id $w.Process.Id -Force -ErrorAction Stop } catch { } }
+            }
+            elseif (-not $w.Process.HasExited) {
+                if ($null -ne $fatalWorker -and $w.Index -eq $fatalWorker.Index) {
+                    $w.Windows = @(Save-ProcessWindows -ProcessId $w.Process.Id -FilePrefix (Join-Path $w.Dir 'client'))
+                }
+                try { Stop-Process -Id $w.Process.Id -Force -ErrorAction Stop } catch { }
+            }
+            if ($w.Process.HasExited -and $w.ExitCode -eq '') { $w.ExitCode = $w.Process.ExitCode }
+            if (Test-Path -LiteralPath $w.ExitFile) {
+                $w.Code = ([System.IO.File]::ReadAllText($w.ExitFile, [System.Text.Encoding]::UTF8)).Trim().TrimStart([char]0xFEFF)
+            }
+        }
+    }
+    finally {
+        foreach ($w in $workers) {
+            if ($null -ne $w.Process -and -not $w.Process.HasExited) {
+                try { Stop-Process -Id $w.Process.Id -Force -ErrorAction Stop } catch { }
+            }
+        }
+    }
+
+    # Сводный журнал исполнителей в unittests\yaxunit.log.
+    $logParts = New-Object System.Collections.Generic.List[string]
+    foreach ($w in $workers) {
+        $logParts.Add(("=== Исполнитель w{0}/{1} (тестов: {2}, состояние: {3}, {4} с) ===" -f $w.Index, $workerCount, @($w.Tests).Count, $w.State, $w.Seconds))
+        if (Test-Path -LiteralPath $w.Log -PathType Leaf) {
+            try { $logParts.Add((Get-UtText $w.Log)) } catch { $logParts.Add("не удалось прочитать " + $w.Log) }
+        }
+    }
+    [System.IO.File]::WriteAllText($mergedLog, ($logParts -join "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
+
+    $wallSeconds = [int]$watch.Elapsed.TotalSeconds
+    $workerTimes = (@($workers | ForEach-Object { "w{0}: {1} с" -f $_.Index, $_.Seconds }) -join ', ')
+    $retryNotes = @($workers | Where-Object { $_.RetryNote } | ForEach-Object { $_.RetryNote })
+    $retryText = if ($retryNotes.Count -gt 0) { ' (' + ($retryNotes -join '; ') + ')' } else { '' }
+    $firstLogs = @($workers | Where-Object { $_.FirstLog } | ForEach-Object { $_.FirstLog })
+    $firstLogText = if ($firstLogs.Count -gt 0) { ($firstLogs -join ', ') } else { '' }
+
+    if ($null -ne $fatalWorker) {
+        Add-StatFact -Title $statKey -Seconds $watch.Elapsed.TotalSeconds -Status 'FAIL' -Size $TestCount
+        return [pscustomobject]@{
+            State = $fatalWorker.State; Seconds = $wallSeconds; Code = $fatalWorker.Code; Junit = $mergedJunit
+            Log = $fatalWorker.Log; Windows = $fatalWorker.Windows; ExitCode = $fatalWorker.ExitCode
+            RetryNote = $retryText; FirstLog = $firstLogText; Workers = $workerCount; WorkerTimes = $workerTimes
+        }
+    }
+
+    $junitPaths = @($workers | Where-Object { Test-Path -LiteralPath $_.Junit -PathType Leaf } | ForEach-Object { $_.Junit })
+    if ($junitPaths.Count -eq $workerCount) {
+        $null = Merge-UtJUnitFiles -Paths $junitPaths -OutPath $mergedJunit
+    }
+
+    $overallState = 'done'
+    if (@($workers | Where-Object { $_.State -eq 'junit' }).Count -gt 0) { $overallState = 'junit' }
+    $overallCode = '0'
+    foreach ($w in $workers) {
+        if ($w.State -ne 'done') { continue }
+        if ($w.Code -notin @('0', '1')) { $overallCode = $w.Code; break }
+        if ($w.Code -eq '1') { $overallCode = '1' }
+    }
+    Add-StatFact -Title $statKey -Seconds $watch.Elapsed.TotalSeconds -Status 'OK' -Size $TestCount
+    return [pscustomobject]@{
+        State = $overallState; Seconds = $wallSeconds; Code = $overallCode; Junit = $mergedJunit
+        Log = $mergedLog; Windows = @(); ExitCode = 0
+        RetryNote = $retryText; FirstLog = $firstLogText; Workers = $workerCount; WorkerTimes = $workerTimes
+    }
+}
+
 function Get-UtLogDiagnostic {
     param([string]$LogPath)
     if (-not $LogPath -or -not (Test-Path -LiteralPath $LogPath -PathType Leaf)) { return 'yaxunit.log не создан' }
@@ -4884,31 +5151,42 @@ function Invoke-UtStep {
         $statTestCount = $whitelist.Count
     }
     else { $statTestCount = $activeTests.Count }
-    $session = Invoke-UtSession -OutDir $outDir -Tests $whitelist -Title $StepName -StatTitle $statTitle -TestCount $statTestCount
-    if ($session.State -eq 'exited' -and -not $script:StopRun) {
-        $firstSec = $session.Seconds
-        $firstExit = $session.ExitCode
-        $firstDiag = Get-UtLogDiagnostic $session.Log
-        $try1Log = Join-Path $outDir 'yaxunit.try1.log'
-        if (Test-Path -LiteralPath $session.Log -PathType Leaf) {
-            Copy-Item -LiteralPath $session.Log -Destination $try1Log -Force
-            Remove-Item -LiteralPath $session.Log -Force
-        }
-        Write-RunLog ("  YAxUnit: попытка 1 закрылась без итога (код {0}, {1} с; {2}) - повторяю один раз" -f $firstExit, $firstSec, $firstDiag)
-        Wait-UiDelay -Seconds 2
-        $retry = Invoke-UtSession -OutDir $outDir -Tests $whitelist -Title ($StepName + ' (повтор)') -StatTitle $statTitle -TestCount $statTestCount
-        $firstLogRel = ''
-        if (Test-Path -LiteralPath $try1Log -PathType Leaf) { $firstLogRel = 'unittests\yaxunit.try1.log' }
-        $session = [pscustomobject]@{
-            State = $retry.State
-            Seconds = ($firstSec + $retry.Seconds)
-            Code = $retry.Code
-            Junit = $retry.Junit
-            Log = $retry.Log
-            Windows = $retry.Windows
-            ExitCode = $retry.ExitCode
-            RetryNote = (' (со второй попытки: первая закрылась с кодом {0} через {1} с; {2})' -f $firstExit, $firstSec, $firstDiag)
-            FirstLog = $firstLogRel
+    $utShards = @()
+    if ($unitTestWorkerCount -gt 1 -and -not $Filter) {
+        $shardInput = if ($isFiltered) { $effectiveFilter } else { $activeTests }
+        $moduleWeights = Get-UtPreviousModuleWeights
+        $utShards = Split-UtShards -TestKeys $shardInput -Workers $unitTestWorkerCount -ModuleWeights $moduleWeights -AffinityPatterns $unitTestWorkerAffinity
+    }
+    if ($utShards.Count -gt 1) {
+        $session = Invoke-UtParallelSessions -OutDir $outDir -Shards $utShards -Title $StepName -StatTitle $statTitle -TestCount $statTestCount
+    }
+    else {
+        $session = Invoke-UtSession -OutDir $outDir -Tests $whitelist -Title $StepName -StatTitle $statTitle -TestCount $statTestCount
+        if ($session.State -eq 'exited' -and -not $script:StopRun) {
+            $firstSec = $session.Seconds
+            $firstExit = $session.ExitCode
+            $firstDiag = Get-UtLogDiagnostic $session.Log
+            $try1Log = Join-Path $outDir 'yaxunit.try1.log'
+            if (Test-Path -LiteralPath $session.Log -PathType Leaf) {
+                Copy-Item -LiteralPath $session.Log -Destination $try1Log -Force
+                Remove-Item -LiteralPath $session.Log -Force
+            }
+            Write-RunLog ("  YAxUnit: попытка 1 закрылась без итога (код {0}, {1} с; {2}) - повторяю один раз" -f $firstExit, $firstSec, $firstDiag)
+            Wait-UiDelay -Seconds 2
+            $retry = Invoke-UtSession -OutDir $outDir -Tests $whitelist -Title ($StepName + ' (повтор)') -StatTitle $statTitle -TestCount $statTestCount
+            $firstLogRel = ''
+            if (Test-Path -LiteralPath $try1Log -PathType Leaf) { $firstLogRel = 'unittests\yaxunit.try1.log' }
+            $session = [pscustomobject]@{
+                State = $retry.State
+                Seconds = ($firstSec + $retry.Seconds)
+                Code = $retry.Code
+                Junit = $retry.Junit
+                Log = $retry.Log
+                Windows = $retry.Windows
+                ExitCode = $retry.ExitCode
+                RetryNote = (' (со второй попытки: первая закрылась с кодом {0} через {1} с; {2})' -f $firstExit, $firstSec, $firstDiag)
+                FirstLog = $firstLogRel
+            }
         }
     }
     if ($session.State -ne 'done' -and $session.State -ne 'junit') {
@@ -5000,6 +5278,9 @@ function Invoke-UtStep {
     if ($problems -gt 0) { $detail += (' Замечаний к описаниям тестов: {0} (unittests-*.catalog.txt).' -f $problems) }
     if ($session.State -eq 'junit') { $detail += ' Кода возврата YAxUnit нет. Результаты взяты из junit.xml.' }
     $detail += (' Время {0} с.' -f $session.Seconds)
+    if ($session.PSObject.Properties['Workers'] -and [int]$session.Workers -gt 1) {
+        $detail += (' Исполнителей: {0} ({1}).' -f $session.Workers, $session.WorkerTimes)
+    }
     if ($session.PSObject.Properties['RetryNote'] -and $session.RetryNote) { $detail += $session.RetryNote }
     $status = 'OK'
     if (@($comparison.NewFailed).Count -gt 0) {
@@ -5028,6 +5309,7 @@ function Invoke-UtStep {
         New-Item -ItemType Directory -Path $baselineDir -Force | Out-Null
         $mergedLines = Merge-UtBaseline -Current $results -BaselineFile $unitBaselineFile
         [System.IO.File]::WriteAllLines($unitBaselineFile, [string[]]$mergedLines, $Utf8Bom)
+        Save-UtBaselineTimings -Results $results -Path (Join-Path $baselineDir 'unittests.timings.txt')
     }
     # ** Хлебников С.Ю. 20261120 конец
     $counts.newFailed = @($comparison.NewFailed).Count
@@ -5035,6 +5317,7 @@ function Invoke-UtStep {
     $counts.gone = $goneCount
     $counts.changed = $changedCount
     if ($skipSet.Count -gt 0) { $counts.scopedSkipped = $skipSet.Count }
+    if ($session.PSObject.Properties['Workers'] -and [int]$session.Workers -gt 1) { $counts.workers = [int]$session.Workers }
     $code = if ($status -eq 'FAIL') { 'new_failure' } elseif ($status -eq 'WARN') { 'baseline_difference' } elseif ($failed.Count -gt 0) { 'known_failure' } else { 'passed' }
     Add-StepResult -Name $StepName -Status $status -Detail $detail -Log $session.Junit -Seconds $session.Seconds -UnitTests (New-UtTelemetry -Code $code -Counts $counts -Catalog $known -Results $failed)
 }
@@ -5926,6 +6209,10 @@ $isLocalServer = ($script:Server -match '^(localhost|127\.0\.0\.1|\.)($|:)')
 if ($selfCheckBgWorkers -gt 0 -and $isLocalServer -and ($script:SiteSettingKeys -contains 'SelfCheckBgWorkers')) {
     Write-RunLog ("Локальный сервер ({0}): ограничиваю SelfCheckBgWorkers ({1} -> 0) из-за лимита сеансов лицензии разработчика" -f $script:Server, $selfCheckBgWorkers)
     $selfCheckBgWorkers = 0
+}
+if ($unitTestWorkerCount -gt 2 -and $isLocalServer -and ($script:SiteSettingKeys -contains 'UnitTestWorkers') -and $UnitTestWorkers -le 0) {
+    Write-RunLog ("Локальный сервер ({0}): ограничиваю UnitTestWorkers ({1} -> 2) из-за лимита сеансов лицензии разработчика" -f $script:Server, $unitTestWorkerCount)
+    $unitTestWorkerCount = 2
 }
 # ** Хлебников С.Ю. 20261120 конец
 
@@ -10864,8 +11151,10 @@ elseif ($runUnitTestsThisRun) {
     elseif ($script:StopRun) { Add-StepResult -Name 'Модульные тесты' -Status 'SKIP' -Detail 'пропущено: прогон остановлен' }
     elseif ($canaryBroken) { Add-StepResult -Name 'Модульные тесты' -Status 'SKIP' -Detail 'пропущено: канареечный вход не прошёл, сеанс не запускается' }
     else {
-        # Запускаем снимок temp параллельно с YAxUnit (не более 2-3 сеансов одновременно).
-        Start-CheckedStateSnapshot
+        # Запускаем снимок temp параллельно с YAxUnit (на локальном сервере с 2+ исполнителями YAxUnit откладываем до Complete-CheckedStateSnapshot, чтобы не превышать лимит 3 сеансов).
+        if (-not ($isLocalServer -and $unitTestWorkerCount -ge 2)) {
+            Start-CheckedStateSnapshot
+        }
         if ($processingOnly) {
             Write-RunLog ("Модульные тесты для внешних обработок (@Проверяет): {0}" -f ($processingUnitTests -join ', '))
             Invoke-UtStep -FilterTests $processingUnitTests

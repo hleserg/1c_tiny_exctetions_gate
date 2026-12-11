@@ -4736,6 +4736,37 @@ function Original-Save-ProcessWindows {
             Check ((@($skipNone) -join ',') -eq 'ОМ_А.ДвеЕПФ,ОМ_А.ЧистыйЕПФ') ("ожидали пропуск двух чистых EPF-тестов, получили: $(@($skipNone) -join ',')")
             $skipWithPrint = Get-UtPureExternalProcessingSkipTests -Tests $scopeTests -IncludedProcessings @('Печать')
             Check (@($skipWithPrint).Count -eq 0) ("при наличии Печать в комплекте пропускать нечего, получили: $(@($skipWithPrint) -join ',')")
+            # Параллельное шардирование модулей (Read-UtTimings, Split-UtShards, Merge-UtJUnitFiles).
+            $timingsFile = Join-Path $dir 'unittests.timings.txt'
+            [System.IO.File]::WriteAllLines($timingsFile, [string[]]@(
+                "ms`tstatus`tkey",
+                "10000`tOK`tОМ_Альфа.Тест1 [Сервер]",
+                "5000`tOK`tОМ_АльфаКлиент.Тест2 [Клиент]",
+                "12000`tOK`tОМ_Бета.Тест3 [Сервер]",
+                "2000`tOK`tДок_Заказ_А.Тест4 [Сервер]",
+                "2000`tOK`tДок_Заказ_Б.Тест5 [Сервер]"
+            ), $utf8Bom)
+            $weights = Read-UtTimings $timingsFile
+            Check ([double]$weights['ОМ_Альфа'] -eq 10000 -and [double]$weights['ОМ_Бета'] -eq 12000) 'Read-UtTimings неверно прочитал веса модулей'
+            $keysToShard = @('ОМ_Альфа.Тест1', 'ОМ_АльфаКлиент.Тест2', 'ОМ_Бета.Тест3', 'Док_Заказ_А.Тест4', 'Док_Заказ_Б.Тест5')
+            $shards = Split-UtShards -TestKeys $keysToShard -Workers 2 -ModuleWeights $weights -AffinityPatterns @('Док_Заказ_*')
+            Check ($shards.Count -eq 2) ("ожидали 2 шарда, получили $($shards.Count)")
+            $s0 = @($shards[0]); $s1 = @($shards[1])
+            Check (($s0.Count + $s1.Count) -eq 5) 'Split-UtShards потерял или продублировал тесты'
+            $alphaSame = (($s0 -contains 'ОМ_Альфа.Тест1') -eq ($s0 -contains 'ОМ_АльфаКлиент.Тест2'))
+            Check $alphaSame 'пара ОМ_Альфа и ОМ_АльфаКлиент должна попадать в один шард'
+            $orderSame = (($s0 -contains 'Док_Заказ_А.Тест4') -eq ($s0 -contains 'Док_Заказ_Б.Тест5'))
+            Check $orderSame 'модули по шаблону Док_Заказ_* должны попадать в один шард'
+            $singleShard = Split-UtShards -TestKeys @('ОМ_Альфа.Тест1', 'ОМ_АльфаКлиент.Тест2') -Workers 2 -ModuleWeights $weights
+            Check ($singleShard.Count -eq 1) 'единственная связанная группа не должна делиться на 2 шарда'
+            $j1 = Join-Path $dir 'w1.junit.xml'
+            $j2 = Join-Path $dir 'w2.junit.xml'
+            $jMerged = Join-Path $dir 'merged.junit.xml'
+            [System.IO.File]::WriteAllText($j1, '<?xml version="1.0" encoding="UTF-8"?><testsuites><testsuite id="0" classname="ОМ_Альфа" context="Сервер" name="ОМ_Альфа [Сервер]"><testcase name="Т1" classname="ОМ_Альфа.Тест1" context="Сервер" time="0.2"/></testsuite></testsuites>', $utf8)
+            [System.IO.File]::WriteAllText($j2, '<?xml version="1.0" encoding="UTF-8"?><testsuites><testsuite id="0" classname="ОМ_Бета" context="Сервер" name="ОМ_Бета [Сервер]"><testcase name="Т3" classname="ОМ_Бета.Тест3" context="Сервер" time="0.3"><failure message="сломано"/></testcase></testsuite></testsuites>', $utf8)
+            $null = Merge-UtJUnitFiles -Paths @($j1, $j2) -OutPath $jMerged
+            $mergedRes = Read-UtJUnit $jMerged
+            Check ($mergedRes.Count -eq 2 -and (@($mergedRes | Where-Object { $_.Status -eq 'OK' }).Count -eq 1) -and (@($mergedRes | Where-Object { $_.Status -eq 'FAIL' }).Count -eq 1)) 'Merge-UtJUnitFiles неверно объединил отчёты'
         }
     },
     @{
@@ -4867,6 +4898,55 @@ function Original-Save-ProcessWindows {
                 $yJsonFull = [System.IO.File]::ReadAllText((Join-Path $rFull.RunDir 'unittests\yaxunit.json'), $utf8) | ConvertFrom-Json
                 Check (-not $yJsonFull.filter.PSObject.Properties['tests'] -or @($yJsonFull.filter.tests).Count -eq 0) 'с -FullUnitTests не должно быть ограничения списка тестов'
             }
+        }
+    },
+    @{
+        Name = 'unittests-parallel-workers'
+        Text = 'UnitTestWorkers = 2: делит модули на 2 исполнителя, держит пару Клиент вместе, сливает jUnit и эталон; -UnitTestWorkers 1 идёт в один сеанс'
+        Run = {
+            param($Name)
+            . (Join-Path $ciRoot 'unittests.ps1')
+            $parCfg = $unitConfig.Clone()
+            $parCfg['UnitTestWorkers'] = 2
+            $sb = New-Sandbox $Name -Config $parCfg
+            $source = Add-UnitTestSource -Dir (Join-Path $sb 'tests')
+            $null = New-UtModule -Dir $source -Name 'ОМ_ПримерКлиент' -Subsystem 'Тесты_Общие' -Method 'Форма' -Presentation 'Форма' -Checks 'CommonForm.Пример' -How 'форма' -Why 'надо' -Author 'Тестов А.Б. 20261211' -Client $true
+            $null = New-UtModule -Dir $source -Name 'ОМ_Второй' -Subsystem 'Тесты_Общие' -Method 'Расчет' -Presentation 'Расчёт' -Checks 'CommonModule.Второй.Расчет' -How 'вызов' -Why 'надо' -Author 'Тестов А.Б. 20261211'
+            $allCases = @{
+                matchFilter = $true
+                cases = @(
+                    @{ module = 'ОМ_Пример'; method = 'Сложение'; name = 'Сложение двух чисел'; status = 'ok' },
+                    @{ module = 'ОМ_Пример'; method = 'Вычитание'; name = 'Вычитание'; status = 'ok' },
+                    @{ module = 'ОМ_ПримерКлиент'; method = 'Форма'; name = 'Форма'; status = 'ok'; context = 'КлиентУправляемоеПриложение' },
+                    @{ module = 'ОМ_Второй'; method = 'Расчет'; name = 'Расчёт'; status = 'ok' }
+                )
+            }
+            $rPar = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep' -Fake @{ absent = @('Тесты'); unittests = @($allCases) }
+            Check-Common $rPar; Check-Verdict $rPar 'GREEN' 0
+            $utStep = Get-Step $rPar 'Модульные тесты'
+            Check ($null -ne $utStep -and $utStep.status -eq 'OK') 'шаг Модульные тесты должен быть OK'
+            Check ([string]$utStep.detail -match 'Исполнителей: 2') ("ожидали пометку о 2 исполнителях: {0}" -f $utStep.detail)
+            Check ((Get-Calls $rPar @('RunUnitTests=')).Count -eq 2) ("ожидали 2 запуска RunUnitTests=, получили: " + (Get-Calls $rPar @('RunUnitTests=')).Count)
+            if ($rPar.RunDir) {
+                $w1Json = [System.IO.File]::ReadAllText((Join-Path $rPar.RunDir 'unittests\w1\yaxunit.json'), $utf8) | ConvertFrom-Json
+                $w2Json = [System.IO.File]::ReadAllText((Join-Path $rPar.RunDir 'unittests\w2\yaxunit.json'), $utf8) | ConvertFrom-Json
+                $w1 = @($w1Json.filter.tests); $w2 = @($w2Json.filter.tests)
+                Check (($w1.Count + $w2.Count) -eq 4) ("сумма тестов w1+w2 должна быть 4, получили $($w1.Count)+$($w2.Count)")
+                $pairTogether = (($w1 -contains 'ОМ_Пример.Сложение') -eq ($w1 -contains 'ОМ_ПримерКлиент.Форма'))
+                Check $pairTogether 'ОМ_Пример и ОМ_ПримерКлиент должны быть в одном исполнителе'
+                $mergedResults = Read-UtJUnit (Join-Path $rPar.RunDir 'unittests\junit.xml')
+                Check ($mergedResults.Count -eq 4) ("в объединённом jUnit ожидали 4 теста, получили $($mergedResults.Count)")
+                Check (Test-Path -LiteralPath (Join-Path $rPar.RunDir 'unittests.timings.txt')) 'нет unittests.timings.txt'
+            }
+            Check (Test-Path -LiteralPath (Join-Path $sb 'baseline\erp_temp_test\unittests.txt')) 'эталон не записан'
+            Check (Test-Path -LiteralPath (Join-Path $sb 'baseline\erp_temp_test\unittests.timings.txt')) 'эталон таймингов не записан'
+
+            # Ключ -UnitTestWorkers 1 возвращает запуск в один сеанс.
+            Start-Sleep -Seconds 2
+            Reset-FakeState $sb
+            $rOne = Invoke-Script -Sandbox $sb -Arguments '-UnitTestWorkers 1 -OnNotGreen Keep' -Fake @{ unittests = @($allCases) }
+            Check-Common $rOne; Check-Verdict $rOne 'GREEN' 0
+            Check ((Get-Calls $rOne @('RunUnitTests=')).Count -eq 1) ("с -UnitTestWorkers 1 ожидали 1 запуск RunUnitTests=, получили: " + (Get-Calls $rOne @('RunUnitTests=')).Count)
         }
     },
     @{
