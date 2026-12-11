@@ -5788,14 +5788,14 @@ if ($showMainMenu) {
                 $erpKitCount = @(Get-ChildItem -LiteralPath $erpUpdDir -Directory -ErrorAction SilentlyContinue).Count
             }
             $erpTempHint = if ($erpKitCount -gt 0) { 'комплектов в {0}: {1}' -f $erpUpdRel, $erpKitCount } else { 'положите комплект в {0}\<версия>' -f $erpUpdRel }
-            $menu.Add((New-MenuItem 'erpupdatetemp' 'Обновить конфигурацию ERP (тестовая)' $erpTempHint))
+            $menu.Add((New-MenuItem 'erpupdatetemp' 'Обновить конфигурацию тестовой базы' $erpTempHint))
             $erpMarkerDir = Join-Path (Resolve-RootPath ([string](Get-Setting $cfg 'DeployDir' 'deploy'))) 'erp-update'
             $erpReadyVers = @()
             if (Test-Path -LiteralPath $erpMarkerDir -PathType Container) {
                 $erpReadyVers = @(Get-ChildItem -LiteralPath $erpMarkerDir -Filter 'temp-*.json' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | ForEach-Object { $_.BaseName.Substring(5) })
             }
             $erpProdHint = if ($erpReadyVers.Count -gt 0) { 'проверено на тестовой: {0}' -f ($erpReadyVers -join ', ') } else { 'сначала обновите и проверьте тестовую' }
-            $menu.Add((New-MenuItem 'erpupdateprod' 'Обновить конфигурацию ERP (рабочая)' $erpProdHint))
+            $menu.Add((New-MenuItem 'erpupdateprod' 'Обновить конфигурацию рабочей базы' $erpProdHint))
             $menu.Add((New-MenuItem 'comcheck' 'Проверка внешнего соединения (COM)' ('с {0}: как читаются расширения, только читает' -f $script:Base)))
             $menu.Add((New-MenuItem 'cmpext' 'Сравнить расширения' 'рабочая и temp'))
             $menu.Add((New-MenuItem 'cmpepf' 'Сравнить внешние обработки' 'рабочая и temp'))

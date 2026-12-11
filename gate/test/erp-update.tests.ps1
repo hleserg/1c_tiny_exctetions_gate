@@ -77,7 +77,8 @@
             [System.IO.File]::WriteAllText((Join-Path $kitDir 'ext\Адаптация.cfe'), 'cfe-payload', $utf8)
 
             $com = @{
-                bases    = @{
+                clusterHost = 'sample-srv'
+                bases       = @{
                     sample_temp_test = @{
                         scheduledJobsDenied = $false
                         sessionsDenied      = $false
@@ -145,7 +146,8 @@
             [System.IO.File]::WriteAllText((Join-Path $kitDir '1cv8.cfu'), 'cfu-payload', $utf8)
 
             $com = @{
-                bases    = @{
+                clusterHost = 'sample-srv'
+                bases       = @{
                     sample_temp_test = @{
                         scheduledJobsDenied = $false; sessionsDenied = $false; permissionCode = ''; deniedMessage = ''
                         config = @{ name = 'ERP'; synonym = 'ERP'; version = '2.5.22.149' }
@@ -256,7 +258,8 @@
             [System.IO.File]::WriteAllText((Join-Path $markerDir 'temp-2.5.22.186.json'), (ConvertTo-Json $markerObj), $utf8Bom)
 
             $com = @{
-                bases    = @{
+                clusterHost = 'sample-srv'
+                bases       = @{
                     sample_temp_test = @{
                         scheduledJobsDenied = $false; sessionsDenied = $false; permissionCode = ''; deniedMessage = ''
                         config = @{ name = 'ERP'; synonym = 'ERP'; version = '2.5.22.186' }
