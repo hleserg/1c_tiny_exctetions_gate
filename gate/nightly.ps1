@@ -187,7 +187,7 @@ if ($extensionsRepo -and (Test-Path -LiteralPath (Join-Path $Root 'deploy.ps1'))
     if (Test-Path -LiteralPath $importFile) { Remove-Item -LiteralPath $importFile -Force }
     $ErrorActionPreference = 'Continue'
     Write-OperationEvent $nightOperation 'step' @{title='Загрузка из Git'}
-    $output += @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root 'deploy.ps1') -GitImport -GitUnattended @childArguments 2>&1)
+    $output += @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root 'deploy.ps1') -GitImport -GitUnattended -FullUnitTests @childArguments 2>&1)
     $exitCode = $LASTEXITCODE
     $ErrorActionPreference = 'Stop'
     if (Test-Path -LiteralPath $importFile) {
@@ -212,7 +212,7 @@ if ($extensionsRepo -and (Test-Path -LiteralPath (Join-Path $Root 'deploy.ps1'))
 if (-not $gitRan) {
     $ErrorActionPreference = 'Continue'
     Write-OperationEvent $nightOperation 'step' @{title='Ночная проверка тестовой базы'}
-    $output += @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root 'run.ps1') -OnNotGreen Keep -OnSessions Continue @childArguments 2>&1)
+    $output += @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root 'run.ps1') -OnNotGreen Keep -OnSessions Continue -FullUnitTests @childArguments 2>&1)
     $exitCode = $LASTEXITCODE
     $ErrorActionPreference = 'Stop'
 }

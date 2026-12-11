@@ -122,6 +122,8 @@ param(
     [switch]$GitUnattended,
     # С -GitImport: грузить только этот коммит main (полный SHA); main уже другой - не грузить.
     [string]$GitCommit = '',
+    # ** Хлебников С.Ю. 20261211 Передать -FullUnitTests в дочерний run.ps1 (например, из ночного прогона).
+    [switch]$FullUnitTests,
     # Приёмка поставок подрядчика (раздел 5.26): «Входящие» -> разбор в технической базе -> объединение с git ->
     # pull request и CI -> загрузка проверенного SHA в temp -> гейт. DeliveryUnattended - без человека: решения
     # ждут, остальное идёт само. DeliveryId - только эта поставка.
@@ -8049,6 +8051,7 @@ function Invoke-GitImport {
     }
     if ($Config) { $runArgs += @('-Config', (& $quote $Config)) }
     if ($UiChannel) { $runArgs += @('-UiChannel', (& $quote $UiChannel)) }
+    if ($FullUnitTests) { $runArgs += '-FullUnitTests' }
     # Без человека - как ночной прогон: вопросов нет, комплект остаётся (temp идёт за main, красное видно в итоге).
     if ($Unattended) {
         if ($toLoad.Count -gt 0) { $runArgs += @('-OnNotGreen', 'Keep') }
