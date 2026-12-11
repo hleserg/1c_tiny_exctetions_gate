@@ -160,6 +160,14 @@ $script:DeployReportOutcome = ''
 $script:DeployBranchOutcome = 'completed'
 $script:DeploySessionsReport = 'этот запуск не ставил'
 $script:DeployJobsReport = 'этот запуск не ставил'
+$script:ActiveDeployMarker = ''
+
+function Clear-ActiveDeployMarker {
+    if ($script:ActiveDeployMarker -and (Test-Path -LiteralPath $script:ActiveDeployMarker)) {
+        Remove-Item -LiteralPath $script:ActiveDeployMarker -Force -ErrorAction SilentlyContinue
+    }
+    $script:ActiveDeployMarker = ''
+}
 
 trap {
     $deployFault = $_
@@ -200,6 +208,7 @@ trap {
         Complete-DeployReport $errorOutcome
     }
     if ($script:ShowDeployStages) { Close-DeployPipeline -Outcome $errorOutcome }
+    Clear-ActiveDeployMarker
     exit 1
 }
 
@@ -1144,6 +1153,15 @@ if (-not $OperationContext) {
     foreach ($flag in 'Prepare','ApplyPrepared','CancelPrepared','Resume','Rollback','StatusOnly','CompareExtensions','CompareProcessings','BaseState','ProdPreCheck','ComCheck','ManualLocks','CloseBase','OpenBase','PullExtensions','PullProcessings','GitExport','GitImport','GitProd','GitTypical','Delivery','SnapshotTemp') {
         if ($PSBoundParameters[$flag]) { $kind = $flag; break }
     }
+    if ($kind -in @('Deploy', 'Prepare', 'ApplyPrepared', 'Resume', 'Rollback', 'GitImport', 'GitExport', 'Delivery')) {
+        try {
+            $markerDir = Resolve-RootPath ([string](Get-Setting $cfg 'DeployDir' 'deploy'))
+            $null = [IO.Directory]::CreateDirectory($markerDir)
+            $script:ActiveDeployMarker = Join-Path $markerDir ('active-run.{0}.pid' -f $PID)
+            $markerProc = Get-Process -Id $PID
+            [System.IO.File]::WriteAllText($script:ActiveDeployMarker, ('{0}|{1}|{2}|{3}' -f $kind, (Get-Date -Format 'yyyyMMdd-HHmmss'), $PID, $markerProc.StartTime.ToString('o')), $Utf8Bom)
+        } catch { $script:ActiveDeployMarker = '' }
+    }
     $operation = Start-GateOperation $cfg $configPath $kind $ParentOperationId
     if ($operation) {
         $code = 1
@@ -1152,6 +1170,7 @@ if (-not $OperationContext) {
             & $PSCommandPath @PSBoundParameters -OperationContext $operation
             $code = $LASTEXITCODE
         } finally {
+            Clear-ActiveDeployMarker
             # ** Хлебников С.Ю. 20261124 Вложенный запуск мог записать результат до возврата управления в меню.
             $status = $operation.FinalStatus
             if (-not $status) { $status = if ($code -eq 0) { 'completed' } else { 'failed' } }
@@ -12971,6 +12990,7 @@ catch {
     throw
 }
 finally {
+    Clear-ActiveDeployMarker
     if ($null -ne $deployGuard) { $deployGuard.Dispose() }
     if ($script:UseIbcmdMetaIb -and $script:MetaIbNeedsSync -and -not $UiStopState.Stopping -and (Get-Command Start-GateMetaIbBackgroundSync -ErrorAction SilentlyContinue)) {
         try {

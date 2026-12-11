@@ -160,9 +160,16 @@ function Test-NightlyPidAlive {
 
 function Find-LocalActiveGateRun {
     param([string]$RunsRoot, [string]$OwnOperationId = '')
-    # 1) Маркеры активных прогонов в корне runs\ (работают даже без RunReportRepo и PublishOperations).
-    if ($RunsRoot -and (Test-Path -LiteralPath $RunsRoot)) {
-        foreach ($marker in @(Get-ChildItem -LiteralPath $RunsRoot -Filter 'active-run.*.pid' -File -ErrorAction SilentlyContinue | Sort-Object Name)) {
+    # 1) Маркеры активных прогонов и операций (runs\ и deploy\) - работают даже без RunReportRepo и PublishOperations.
+    $markerRoots = New-Object System.Collections.Generic.List[string]
+    if ($RunsRoot) { $markerRoots.Add($RunsRoot) }
+    $deployDirSetting = [string](Get-NightlySetting 'DeployDir' 'deploy')
+    if (-not $deployDirSetting) { $deployDirSetting = 'deploy' }
+    $deployRoot = if ([System.IO.Path]::IsPathRooted($deployDirSetting)) { $deployDirSetting } else { Join-Path $Root $deployDirSetting }
+    if ($deployRoot -and ($markerRoots -notcontains $deployRoot)) { $markerRoots.Add($deployRoot) }
+    foreach ($markerRoot in $markerRoots) {
+        if (-not (Test-Path -LiteralPath $markerRoot)) { continue }
+        foreach ($marker in @(Get-ChildItem -LiteralPath $markerRoot -Filter 'active-run.*.pid' -File -ErrorAction SilentlyContinue | Sort-Object Name)) {
             try {
                 $raw = [System.IO.File]::ReadAllText($marker.FullName, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF).Trim()
                 if (-not $raw) { continue }
@@ -171,10 +178,13 @@ function Find-LocalActiveGateRun {
                 $startPart = if ($parts.Count -ge 4) { $parts[3] } else { '' }
                 if (Test-NightlyPidAlive -PidText $parts[2] -StartText $startPart) {
                     $label = if ($parts[1]) { $parts[1] } else { $marker.Name }
-                    return [pscustomobject]@{ Source = 'local-marker'; Operation = $parts[0]; RunId = $label; Detail = ("локальный прогон {0} (PID {1})" -f $label, $parts[2]) }
+                    $detailText = if ($parts[0] -eq 'run') { "локальный прогон {0} (PID {1})" -f $label, $parts[2] } else { "локальная операция {0} ({1}, PID {2})" -f $parts[0], $label, $parts[2] }
+                    return [pscustomobject]@{ Source = 'local-marker'; Operation = $parts[0]; RunId = $label; Detail = $detailText }
                 }
             } catch { }
         }
+    }
+    if ($RunsRoot -and (Test-Path -LiteralPath $RunsRoot)) {
         # 2) Незавершённые папки прогонов с живым pid.txt (без verdict.json).
         foreach ($dir in @(Get-ChildItem -LiteralPath $RunsRoot -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^\d{8}-\d{6}$' } | Sort-Object Name -Descending)) {
             if (Test-Path -LiteralPath (Join-Path $dir.FullName 'verdict.json')) { continue }
@@ -285,7 +295,7 @@ function Find-RemoteActiveGateRun {
                 }
             }
         }
-        $topIds = @($candidateIds | Sort-Object -Unique -Descending | Select-Object -First 10)
+        $topIds = @($candidateIds | Sort-Object -Unique -Descending)
         foreach ($opId in $topIds) {
             if ($OwnOperationId -and $opId -eq $OwnOperationId) { continue }
             $statusPath = 'operations/{0}/status.json' -f $opId

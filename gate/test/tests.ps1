@@ -2562,8 +2562,21 @@ exit 0
             $last1 = Get-Content -LiteralPath (Join-Path $sb 'nightly\last.json') -Raw -Encoding UTF8 | ConvertFrom-Json
             Check ($last1.verdict -ceq 'NONE' -and -not $last1.runId -and $last1.mode -match 'Отменён' -and $last1.note -match '20261211-050000') ("неверный last.json при локальном маркере: " + ($last1 | ConvertTo-Json -Compress))
 
-            # 2) Живая локальная операция GitImport в deploy\operations без finish -> ночной отменён.
+            # 2) Живая локальная операция GitImport в deploy\active-run.<PID>.pid (без PublishOperations) -> ночной отменён.
             Remove-Item -LiteralPath $markerPath -Force
+            $deployDir = Join-Path $sb 'deploy'
+            New-Item -ItemType Directory -Path $deployDir -Force | Out-Null
+            $deployMarkerPath = Join-Path $deployDir ('active-run.{0}.pid' -f $PID)
+            [System.IO.File]::WriteAllText($deployMarkerPath, ('GitImport|20261211-050400|{0}|{1}' -f $PID, $selfStart), $utf8Bom)
+            $r2a = Invoke-Script -Sandbox $sb -Script 'nightly.ps1'
+            Check ($r2a.ExitCode -eq 0 -and -not $r2a.TimedOut) ("код возврата {0}, ждали 0" -f $r2a.ExitCode)
+            Check ([string]::IsNullOrWhiteSpace($r2a.Stderr)) ("stderr: " + ([string]$r2a.Stderr).Trim())
+            Check (-not (Test-Path -LiteralPath $startedFlag)) 'при локальном маркере deploy\active-run.pid запустился run.ps1'
+            $last2a = Get-Content -LiteralPath (Join-Path $sb 'nightly\last.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+            Check ($last2a.verdict -ceq 'NONE' -and -not $last2a.runId -and $last2a.note -match 'GitImport') ("неверный last.json при deploy-маркере: " + ($last2a | ConvertTo-Json -Compress))
+
+            # 2б) Живая локальная операция GitImport в deploy\operations без finish -> ночной отменён.
+            Remove-Item -LiteralPath $deployMarkerPath -Force
             $opDir = Join-Path $sb 'deploy\operations\20261211-050500-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
             New-Item -ItemType Directory -Path $opDir -Force | Out-Null
             [System.IO.File]::WriteAllText((Join-Path $opDir '00000-start.json'), '{"operation":"GitImport","event":"start"}', (New-Object System.Text.UTF8Encoding($false)))
@@ -2615,10 +2628,16 @@ exit 0
             $env:CI_FAKE_GITHUB = $fakeGhDir
             try {
                 $gh = New-GhContext -Repo 'owner/private' -Token ''
-                $c1 = New-GhCommit -Gh $gh -Parent '' -Changes @(
-                    [pscustomobject]@{ Path = ('operations/by-date/{0}/{1}.json' -f $todayUtc, $opId); Bytes = $utf8.GetBytes(('{"operationId":"' + $opId + '"}')) },
-                    [pscustomobject]@{ Path = ('operations/{0}/status.json' -f $opId); Bytes = $utf8.GetBytes($freshStatus) }
-                ) -Message 'active remote run'
+                $seedChanges = New-Object System.Collections.Generic.List[object]
+                $seedChanges.Add([pscustomobject]@{ Path = ('operations/by-date/{0}/{1}.json' -f $todayUtc, $opId); Bytes = $utf8.GetBytes(('{"operationId":"' + $opId + '"}')) })
+                $seedChanges.Add([pscustomobject]@{ Path = ('operations/{0}/status.json' -f $opId); Bytes = $utf8.GetBytes($freshStatus) })
+                # Добавляем 12 более новых неблокирующих операций update-gate поверх активного прогона: поиск не должен их отсечь.
+                for ($n = 1; $n -le 12; $n++) {
+                    $newerId = ('20261211-0550{0:D2}-{1}' -f $n, ('1' * 32))
+                    $seedChanges.Add([pscustomobject]@{ Path = ('operations/by-date/{0}/{1}.json' -f $todayUtc, $newerId); Bytes = $utf8.GetBytes(('{"operationId":"' + $newerId + '"}')) })
+                    $seedChanges.Add([pscustomobject]@{ Path = ('operations/{0}/status.json' -f $newerId); Bytes = $utf8.GetBytes(('{"operation":"update-gate","status":"completed","heartbeatAt":"' + $freshHb + '"}')) })
+                }
+                $c1 = New-GhCommit -Gh $gh -Parent '' -Changes $seedChanges.ToArray() -Message 'active remote run'
                 Set-GhBranch -Gh $gh -Branch 'gate-runs' -Sha $c1 -Create
             } finally { Remove-Item -Path 'env:CI_FAKE_GITHUB' -ErrorAction SilentlyContinue }
 
