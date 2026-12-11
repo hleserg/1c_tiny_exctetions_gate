@@ -222,7 +222,15 @@ $script:PublishRunDir = ''
 $script:GateOperation = $null
 $script:RunTelemetry = $null
 $script:ResumeReport = $null
+$script:ActiveRunMarker = ''
 $script:MaskValues = @()
+
+function Clear-ActiveRunMarker {
+    if ($script:ActiveRunMarker -and (Test-Path -LiteralPath $script:ActiveRunMarker)) {
+        Remove-Item -LiteralPath $script:ActiveRunMarker -Force -ErrorAction SilentlyContinue
+    }
+    $script:ActiveRunMarker = ''
+}
 
 # Скрипт остановился: причина одной строкой. Место в скрипте показывается только для неожиданной
 # ошибки. У остановки по throw с текстом оно ничего не объясняет; отличить её можно по тому,
@@ -238,6 +246,7 @@ trap {
     if ($hasUiTrap) { Write-UiStyled -Text ("Остановлено: {0}" -f $reason) -Color 'Red' -Style 'bad-bold' }
     else { Write-Host ("Остановлено: {0}" -f $reason) -ForegroundColor Red }
     # Проверка конфигурации, запущенная параллельно (ParallelCheckConfig), не должна пережить скрипт.
+    Clear-ActiveRunMarker
     if ($null -ne $script:BackgroundCheck) { try { Stop-Process -Id $script:BackgroundCheck.Process.Id -Force -ErrorAction Stop } catch { } }
     if ($null -ne $script:CheckedStateTask -and $null -ne $script:CheckedStateTask.Process -and -not $script:CheckedStateTask.Process.HasExited) { try { Stop-Process -Id $script:CheckedStateTask.Process.Id -Force -ErrorAction Stop } catch { } }
     if ([string]$_.FullyQualifiedErrorId -ne [string]$_.Exception.Message -and $null -ne $_.InvocationInfo) {
@@ -6104,6 +6113,11 @@ if (-not $Tests -and -not $SelfCheckGroup) {
             Start-Sleep -Milliseconds 200
         }
     }
+    $script:ActiveRunMarker = Join-Path $runsRoot ('active-run.{0}.pid' -f $PID)
+    try {
+        $markerProc = Get-Process -Id $PID
+        [System.IO.File]::WriteAllText($script:ActiveRunMarker, ('run|{0}|{1}|{2}' -f $runId, $PID, $markerProc.StartTime.ToString('o')), $Utf8Bom)
+    } catch { $script:ActiveRunMarker = '' }
 }
 # Служебные запуски для тестов (-Tests) - в tests-runs: в список прогонов гейта и в эталон они не попадают.
 if ($Tests) { $RunDir = Join-Path (Resolve-RootPath 'tests-runs') ('{0}-{1}' -f $runId, $Tests.ToLowerInvariant()) }
@@ -7347,7 +7361,8 @@ function Show-FullCheckReminder {
     $since = 0
     if ($state.ContainsKey('runs_since_full')) { [void][int]::TryParse([string]$state['runs_since_full'], [ref]$since) }
     if ($since -lt $fullCheckRemindRuns) { return }
-    $lastFull = [string](Get-Setting $state 'last_full' 'ещё не выполнялась')
+    $lastFull = [string](Get-Setting $state 'last_full' '')
+    if ([string]::IsNullOrWhiteSpace($lastFull)) { $lastFull = 'ещё не выполнялась' }
     $msg = "Совет: полная проверка всех расширений (-FullCheckConfig) не выполнялась уже {0} прогонов (последняя: {1}). Прогон идёт дальше с CheckOnly без остановки." -f $since, $lastFull
     Write-Host $msg -ForegroundColor Yellow
     Write-RunLog $msg
@@ -11623,6 +11638,7 @@ $runOutcome = 'completed'
 if ($exitCode -eq 2) { $runOutcome = 'warning' }
 elseif ($exitCode -ne 0) { $runOutcome = 'failed' }
 Complete-RunTelemetry $runOutcome $exitCode
+Clear-ActiveRunMarker
 exit $exitCode
 
 #endregion
