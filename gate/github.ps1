@@ -316,6 +316,19 @@ function Get-GhFiles {
     param($Gh, [string]$Commit)
     if ($Gh.FakeDir) {
         Write-GhFakeLog $Gh ("files {0}" -f $Commit)
+        $colon = $Commit.IndexOf(':')
+        if ($colon -gt 0) {
+            $commitSha = $Commit.Substring(0, $colon)
+            $prefixSlash = $Commit.Substring($colon + 1).Trim('/') + '/'
+            $all = (Read-GhFakeCommit $Gh $commitSha).Files
+            $sub = @{}
+            foreach ($p in @($all.Keys)) {
+                if (([string]$p).StartsWith($prefixSlash, [StringComparison]::Ordinal)) {
+                    $sub[([string]$p).Substring($prefixSlash.Length)] = $all[$p]
+                }
+            }
+            return $sub
+        }
         return (Read-GhFakeCommit $Gh $Commit).Files
     }
     $answer = Invoke-GhApi -Gh $Gh -Method 'GET' -Path ('/repos/{0}/git/trees/{1}?recursive=1' -f $Gh.Repo, $Commit)
@@ -327,6 +340,60 @@ function Get-GhFiles {
         $files[(ConvertFrom-GhJsonString $entry.Groups[1].Value)] = $entry.Groups[4].Value
     }
     return $files
+}
+
+function Get-GhTreeEntries {
+    # Прямые записи одного дерева без recursive=1: Path, Mode, Type (blob|tree), Sha.
+    # CommitOrTree - хеш коммита или дерева; в FakeDir поддерживает «<commit>:<prefix>» для поддерева.
+    param($Gh, [string]$CommitOrTree)
+    if ($Gh.FakeDir) {
+        Write-GhFakeLog $Gh ("tree {0}" -f $CommitOrTree)
+        $commitSha = $CommitOrTree
+        $prefix = ''
+        $colon = $CommitOrTree.IndexOf(':')
+        if ($colon -gt 0) {
+            $commitSha = $CommitOrTree.Substring(0, $colon)
+            $prefix = $CommitOrTree.Substring($colon + 1).Trim('/')
+        }
+        $files = (Read-GhFakeCommit $Gh $commitSha).Files
+        $prefixSlash = ''
+        if ($prefix) { $prefixSlash = $prefix + '/' }
+        $seenDirs = @{}
+        $result = New-Object System.Collections.Generic.List[object]
+        foreach ($path in @($files.Keys | Sort-Object)) {
+            $rel = [string]$path
+            if ($prefixSlash) {
+                if (-not $rel.StartsWith($prefixSlash, [StringComparison]::Ordinal)) { continue }
+                $rel = $rel.Substring($prefixSlash.Length)
+            }
+            $slash = $rel.IndexOf('/')
+            if ($slash -lt 0) {
+                $result.Add([pscustomobject]@{ Path = $rel; Mode = '100644'; Type = 'blob'; Sha = [string]$files[$path] })
+            }
+            else {
+                $dir = $rel.Substring(0, $slash)
+                if (-not $seenDirs.ContainsKey($dir)) {
+                    $seenDirs[$dir] = $true
+                    $childPrefix = if ($prefix) { $prefix + '/' + $dir } else { $dir }
+                    $result.Add([pscustomobject]@{ Path = $dir; Mode = '040000'; Type = 'tree'; Sha = ($commitSha + ':' + $childPrefix) })
+                }
+            }
+        }
+        return $result.ToArray()
+    }
+    $answer = Invoke-GhApi -Gh $Gh -Method 'GET' -Path ('/repos/{0}/git/trees/{1}' -f $Gh.Repo, $CommitOrTree)
+    if ($answer.Text -match '"truncated"\s*:\s*true') { throw 'GitHub вернул неполное дерево файлов. Сверьте размер и структуру репозитория и передайте разработчику номер коммита для проверки выгрузки.' }
+    $result = New-Object System.Collections.Generic.List[object]
+    $entries = [regex]::Matches($answer.Text, '\{"path":"((?:[^"\\]|\\.)*)","mode":"(\d+)","type":"(\w+)","sha":"([0-9a-f]{40})"')
+    foreach ($entry in $entries) {
+        $result.Add([pscustomobject]@{
+            Path = (ConvertFrom-GhJsonString $entry.Groups[1].Value)
+            Mode = $entry.Groups[2].Value
+            Type = $entry.Groups[3].Value
+            Sha  = $entry.Groups[4].Value
+        })
+    }
+    return $result.ToArray()
 }
 
 function Add-GhTreePortion {
