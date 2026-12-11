@@ -91,6 +91,10 @@ param(
     [Parameter(ParameterSetName = 'Run')]
     [switch]$FullCheckConfig,
 
+    # ** Хлебников С.Ю. 20261211 Принудительный полный прогон всех модульных тестов, включая нетронутые внешние обработки.
+    [Parameter(ParameterSetName = 'Run')]
+    [switch]$FullUnitTests,
+
     [Parameter(ParameterSetName = 'Run')]
     [ValidateSet('Ask', 'Keep', 'Rollback')]
     [string]$OnNotGreen = '',
@@ -2979,6 +2983,7 @@ $unitStateDir = Resolve-RootPath ([string](Get-Setting $cfg 'UnitTestStateDir' '
 $unitTestAuthor = [string](Get-Setting $cfg 'UnitTestAuthor' '')
 $unitTestTimeoutSec = 60 * [int](Get-Setting $cfg 'UnitTestTimeoutMin' 30)
 $runUnitTests = ([bool](Get-Setting $cfg 'RunUnitTests' $true) -and $unitTestExtensions.Count -gt 0)
+$unitTestSkipUntouchedProcessings = [bool](Get-Setting $cfg 'UnitTestSkipUntouchedProcessings' $false)
 foreach ($unitName in $unitTestExtensions) {
     if (@($knownExtensions) -contains $unitName -or @(Get-Setting $cfg 'DeployExtensions' @()) -contains $unitName -or $unitName -ieq $unitTestEngine) {
         throw ("Тестовое расширение {0} есть в Extensions или DeployExtensions config.psd1 (или совпадает с движком UnitTestEngine): тесты не грузятся комплектом и не уходят в рабочую. Оставь его только в UnitTestExtensions." -f $unitName)
@@ -4831,7 +4836,8 @@ function Invoke-UtStep {
     # Шаг «Модульные тесты»: каталог тестов (замечания к описаниям), прогон YAxUnit, сравнение с эталоном.
     # Новое падение - красный; замечания к описаниям - жёлтый; известные падения (есть в эталоне) - не новое.
     # Filter - один тест «Модуль.Метод» (кнопка «Прогнать этот тест»): эталон тогда не трогается.
-    param([string]$StepName = 'Модульные тесты', [string]$Filter = '', [string[]]$FilterTests = @())
+    # SkipTests - намеренно пропущенные по области тесты (например нетронутые внешние обработки): карта покрытия и эталон работают штатно.
+    param([string]$StepName = 'Модульные тесты', [string]$Filter = '', [string[]]$FilterTests = @(), [string[]]$SkipTests = @())
     $outDir = Join-Path $RunDir 'unittests'
     # Функции Get-Ut..., которые возвращают «, массив», - без @(): иначе массив в массиве.
     $catalogs = Get-UtCatalogs
@@ -4851,11 +4857,23 @@ function Invoke-UtStep {
     if ($Filter) { $effectiveFilter = @($Filter) }
     elseif (@($FilterTests).Count -gt 0) { $effectiveFilter = @($FilterTests) }
     $isFiltered = ($effectiveFilter.Count -gt 0)
+    $skipSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    if (-not $isFiltered) {
+        foreach ($skipKey in @($SkipTests)) {
+            if ($skipKey) { $null = $skipSet.Add([string]$skipKey) }
+        }
+    }
+    $activeTests = @($known | Where-Object { -not $_.Disabled -and $_.Registered -and -not $skipSet.Contains([string]$_.Key) } | ForEach-Object { $_.Key })
     $whitelist = @()
     if ($isFiltered) { $whitelist = $effectiveFilter }
-    elseif ($disabled.Count -gt 0) { $whitelist = @($known | Where-Object { -not $_.Disabled -and $_.Registered } | ForEach-Object { $_.Key }) }
-    if (($isFiltered -or $disabled.Count -gt 0) -and $whitelist.Count -eq 0) {
-        Add-StepResult -Name $StepName -Status 'OK' -Detail ("запускать нечего: все тесты выключены (@Выключен), выключено {0}" -f $disabled.Count) -UnitTests (New-UtTelemetry -Code all_disabled -Counts @{disabled=$disabled.Count})
+    elseif ($disabled.Count -gt 0 -or $skipSet.Count -gt 0) { $whitelist = $activeTests }
+    if (($isFiltered -or $disabled.Count -gt 0 -or $skipSet.Count -gt 0) -and $whitelist.Count -eq 0) {
+        if ($skipSet.Count -gt 0 -and $disabled.Count -eq 0) {
+            Add-StepResult -Name $StepName -Status 'OK' -Detail ("запускать нечего: все тесты относятся к нетронутым внешним обработкам ({0}; полный прогон: -FullUnitTests)" -f $skipSet.Count) -UnitTests (New-UtTelemetry -Code all_disabled -Counts @{scopedSkipped=$skipSet.Count})
+        }
+        else {
+            Add-StepResult -Name $StepName -Status 'OK' -Detail ("запускать нечего: все тесты выключены (@Выключен), выключено {0}" -f $disabled.Count) -UnitTests (New-UtTelemetry -Code all_disabled -Counts @{disabled=$disabled.Count})
+        }
         return
     }
     $statTitle = $StepName
@@ -4865,7 +4883,7 @@ function Invoke-UtStep {
         $statTitle = 'Модульные тесты (выборка)'
         $statTestCount = $whitelist.Count
     }
-    else { $statTestCount = @($known | Where-Object { -not $_.Disabled -and $_.Registered }).Count }
+    else { $statTestCount = $activeTests.Count }
     $session = Invoke-UtSession -OutDir $outDir -Tests $whitelist -Title $StepName -StatTitle $statTitle -TestCount $statTestCount
     if ($session.State -eq 'exited' -and -not $script:StopRun) {
         $firstSec = $session.Seconds
@@ -4929,7 +4947,7 @@ function Invoke-UtStep {
     # Для карты покрытия: что выполнилось и с каким итогом (одиночный/выборочный прогон карту не строит).
     if (-not $isFiltered) { $script:UtRunResults = @($results) }
     if ($results.Count -gt 0) { Write-UtTimings -Results $results -Path (Join-Path $RunDir 'unittests.timings.txt') }
-    $expectedTests = @($known | Where-Object { $_.Registered -and -not $_.Disabled } | ForEach-Object { $_.Key })
+    $expectedTests = $activeTests
     if ($isFiltered) { $expectedTests = $effectiveFilter }
     $reported = @{}
     foreach ($result in $results) {
@@ -4963,10 +4981,14 @@ function Invoke-UtStep {
     # ** Хлебников С.Ю. 20261120 Пустой и неполный отчёт - красный выше (сверка с запланированными). Здесь - тесты,
     # что были в эталоне, а в каталоге их больше нет (Gone): жёлтый, эталон их не теряет.
     $goneCount = 0
-    if (-not $isFiltered) { $goneCount = @($comparison.Gone).Count }
+    if (-not $isFiltered) {
+        $effectiveGone = @($comparison.Gone | Where-Object { -not $skipSet.Contains(($_ -replace '\s*\[.*$', '')) })
+        $goneCount = $effectiveGone.Count
+    }
     $changedCount = @($comparison.ReasonChanged).Count
     # ** Хлебников С.Ю. 20261120 конец
     $detail = 'Прошло {0} из {1}.' -f $passed, $results.Count
+    if ($skipSet.Count -gt 0) { $detail += (' Пропущено тестов нетронутых внешних обработок: {0} (полный прогон: -FullUnitTests).' -f $skipSet.Count) }
     if (@($comparison.NewFailed).Count -gt 0) { $detail += (' Новых падений {0}.' -f @($comparison.NewFailed).Count) }
     if (@($comparison.KnownFailed).Count -gt 0) { $detail += (' Падений, уже принятых в эталон: {0}.' -f @($comparison.KnownFailed).Count) }
     if ($changedCount -gt 0) { $detail += (' У {0} из них изменилась причина (unittests.changed.txt).' -f $changedCount) }
@@ -5012,6 +5034,7 @@ function Invoke-UtStep {
     $counts.knownFailed = @($comparison.KnownFailed).Count
     $counts.gone = $goneCount
     $counts.changed = $changedCount
+    if ($skipSet.Count -gt 0) { $counts.scopedSkipped = $skipSet.Count }
     $code = if ($status -eq 'FAIL') { 'new_failure' } elseif ($status -eq 'WARN') { 'baseline_difference' } elseif ($failed.Count -gt 0) { 'known_failure' } else { 'passed' }
     Add-StepResult -Name $StepName -Status $status -Detail $detail -Log $session.Junit -Seconds $session.Seconds -UnitTests (New-UtTelemetry -Code $code -Counts $counts -Catalog $known -Results $failed)
 }
@@ -10846,6 +10869,24 @@ elseif ($runUnitTestsThisRun) {
         if ($processingOnly) {
             Write-RunLog ("Модульные тесты для внешних обработок (@Проверяет): {0}" -f ($processingUnitTests -join ', '))
             Invoke-UtStep -FilterTests $processingUnitTests
+        }
+        elseif ($unitTestSkipUntouchedProcessings -and -not $FullUnitTests) {
+            $includedProcs = New-Object System.Collections.Generic.List[string]
+            foreach ($proc in @($kitProcessings)) {
+                if ($null -eq $proc) { continue }
+                if ($proc.PSObject.Properties['Name'] -and $proc.Name) { $includedProcs.Add([string]$proc.Name) }
+                if ($proc.PSObject.Properties['ObjectName'] -and $proc.ObjectName) { $includedProcs.Add([string]$proc.ObjectName) }
+            }
+            $allCatalogTests = New-Object System.Collections.Generic.List[object]
+            foreach ($cat in (Get-UtCatalogs)) {
+                foreach ($t in @($cat.Tests)) { $allCatalogTests.Add($t) }
+            }
+            $scopedSkipTests = Get-UtPureExternalProcessingSkipTests -Tests $allCatalogTests.ToArray() -IncludedProcessings $includedProcs.ToArray()
+            if ($scopedSkipTests.Count -gt 0) {
+                Write-RunLog ("Модульные тесты: пропущено {0} тестов нетронутых внешних обработок (-FullUnitTests для полного прогона)" -f $scopedSkipTests.Count)
+                Invoke-UtStep -SkipTests $scopedSkipTests
+            }
+            else { Invoke-UtStep }
         }
         else { Invoke-UtStep }
         $unitState = 'done'

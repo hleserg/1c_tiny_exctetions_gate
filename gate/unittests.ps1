@@ -957,5 +957,34 @@ function Set-UtDisabled {
     return $path
 }
 
+function Get-UtPureExternalProcessingSkipTests {
+    # ** Хлебников С.Ю. 20261211 Возвращает ключи тестов, чей @Проверяет указывает исключительно на внешние обработки/отчёты,
+    # не входящие в текущий комплект (IncludedProcessings). Смешанные тесты (с объектами расширений) и тесты без @Проверяет не пропускаются.
+    param([object[]]$Tests = @(), [string[]]$IncludedProcessings = @())
+    $included = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($name in @($IncludedProcessings)) {
+        if ($name) { $null = $included.Add(([string]$name).Trim()) }
+    }
+    $skip = New-Object System.Collections.Generic.List[string]
+    foreach ($test in @($Tests)) {
+        if ($null -eq $test -or -not $test.Registered -or $test.Disabled -or -not $test.Checks) { continue }
+        $tokens = @(([string]$test.Checks -split '[,;\r\n]+') | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        if ($tokens.Count -eq 0) { continue }
+        $allExternal = $true
+        $anyIncluded = $false
+        foreach ($token in $tokens) {
+            if ($token -match '^(?:ExternalDataProcessor|ExternalReport|ВнешняяОбработка|ВнешнийОтчет)\.([^.\s]+)') {
+                if ($included.Contains($Matches[1])) { $anyIncluded = $true; break }
+            }
+            else {
+                $allExternal = $false
+                break
+            }
+        }
+        if ($allExternal -and -not $anyIncluded) { $skip.Add([string]$test.Key) }
+    }
+    return , [string[]]@($skip.ToArray() | Sort-Object -Unique)
+}
+
 #endregion
 

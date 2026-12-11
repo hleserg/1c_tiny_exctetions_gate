@@ -4724,6 +4724,18 @@ function Original-Save-ProcessWindows {
             Check (@($merged | Where-Object { $_ -match '^FAIL\tОМ_Сломан \[Сервер\] набор\tстарое$' }).Count -eq 1) 'известное падение не сохранило прежнюю запись'
             Check (@($merged | Where-Object { $_ -match 'ОМ_Пропал\.Тест' }).Count -eq 1) 'пропавший тест выпал из эталона'
             Check (@($merged | Where-Object { $_ -match '^FAIL\tОМ_Пример\.Вычитание \[Сервер\]\t' }).Count -eq 0) 'новое падение попало в эталон'
+            # Пропуск тестов нетронутых внешних обработок: только чистые ExternalDataProcessor/ExternalReport.
+            $scopeTests = @(
+                [pscustomobject]@{ Key = 'ОМ_А.ЧистыйЕПФ'; Registered = $true; Disabled = $false; Checks = 'ExternalDataProcessor.Печать.Сформировать' },
+                [pscustomobject]@{ Key = 'ОМ_А.ДвеЕПФ'; Registered = $true; Disabled = $false; Checks = 'ВнешняяОбработка.Печать, ExternalReport.Отчет1' },
+                [pscustomobject]@{ Key = 'ОМ_А.Смешанный'; Registered = $true; Disabled = $false; Checks = 'ExternalDataProcessor.Печать, CommonForm.Расширения' },
+                [pscustomobject]@{ Key = 'ОМ_А.Расширение'; Registered = $true; Disabled = $false; Checks = 'CommonModule.ПродажиСервер' },
+                [pscustomobject]@{ Key = 'ОМ_А.Выключен'; Registered = $true; Disabled = $true; Checks = 'ExternalDataProcessor.Печать' }
+            )
+            $skipNone = Get-UtPureExternalProcessingSkipTests -Tests $scopeTests -IncludedProcessings @()
+            Check ((@($skipNone) -join ',') -eq 'ОМ_А.ДвеЕПФ,ОМ_А.ЧистыйЕПФ') ("ожидали пропуск двух чистых EPF-тестов, получили: $(@($skipNone) -join ',')")
+            $skipWithPrint = Get-UtPureExternalProcessingSkipTests -Tests $scopeTests -IncludedProcessings @('Печать')
+            Check (@($skipWithPrint).Count -eq 0) ("при наличии Печать в комплекте пропускать нечего, получили: $(@($skipWithPrint) -join ',')")
         }
     },
     @{
@@ -4809,6 +4821,52 @@ function Original-Save-ProcessWindows {
             $rFail = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f $printEpf) -Fake @{ unittests = @($onlyAddFail) }
             Check-Common $rFail; Check-Verdict $rFail 'RED' 1
             Check-Step $rFail 'Модульные тесты' 'FAIL'
+        }
+    },
+    @{
+        Name = 'unittests-scoped-skip-untouched-processings'
+        Text = 'UnitTestSkipUntouchedProcessings: в обычном прогоне пропускаются чистые EPF-тесты без потери эталона и покрытия; с обработкой в комплекте и с -FullUnitTests идут все'
+        Run = {
+            param($Name)
+            $scopedCfg = $unitConfig.Clone()
+            $scopedCfg['UnitTestSkipUntouchedProcessings'] = $true
+            $sb = New-Sandbox $Name -Config $scopedCfg
+            $source = Add-UnitTestSource -Dir (Join-Path $sb 'tests')
+            $modFile = Join-Path $source 'CommonModules\ОМ_Пример\Ext\Module.bsl'
+            $modText = [System.IO.File]::ReadAllText($modFile, $utf8)
+            $modText = $modText.Replace('// @Проверяет CommonModule.Пример.Сложить', '// @Проверяет ExternalDataProcessor.Печать')
+            $modText = $modText.Replace('// @Проверяет CommonModule.Пример.Вычесть', '// @Проверяет Document.ЗаказКлиента')
+            [System.IO.File]::WriteAllText($modFile, $modText, $utf8Bom)
+
+            $baseline = Join-Path $sb 'baseline\erp_temp_test\unittests.txt'
+            New-Item -ItemType Directory -Path (Split-Path -Parent $baseline) -Force | Out-Null
+            [System.IO.File]::WriteAllLines($baseline, [string[]]@("OK`tОМ_Пример.Сложение [Сервер]`tпрежний", "OK`tОМ_Пример.Вычитание [Сервер]`tпрежний"), $utf8Bom)
+
+            # 1) Прогон «как есть» без Печать.epf: запускается только Вычитание; Сложение пропущено без Gone и сохранено в эталоне.
+            $onlySubOk = @{ exit = 0; cases = @($unitAllOk.cases[1]) }
+            $rScoped = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep' -Fake @{ absent = @('Тесты'); unittests = @($onlySubOk) }
+            Check-Common $rScoped; Check-Verdict $rScoped 'GREEN' 0
+            $utStep = Get-Step $rScoped 'Модульные тесты'
+            Check ($null -ne $utStep -and $utStep.status -eq 'OK') 'шаг Модульные тесты должен быть OK'
+            Check ([string]$utStep.detail -match 'Пропущено тестов нетронутых внешних обработок: 1') ("ожидали пометку о пропуске EPF-теста: {0}" -f $utStep.detail)
+            Check ([string]$utStep.detail -notmatch 'больше нет в каталоге') ("пропущенный EPF-тест попал в Gone: {0}" -f $utStep.detail)
+            if ($rScoped.RunDir) {
+                $yJson = [System.IO.File]::ReadAllText((Join-Path $rScoped.RunDir 'unittests\yaxunit.json'), $utf8) | ConvertFrom-Json
+                Check ((@($yJson.filter.tests) -join ',') -eq 'ОМ_Пример.Вычитание') ("ожидали запуск только ОМ_Пример.Вычитание, получили: $(@($yJson.filter.tests) -join ',')")
+            }
+            $baseAfter = [System.IO.File]::ReadAllText($baseline, $utf8)
+            Check ($baseAfter -match 'ОМ_Пример\.Сложение \[Сервер\]' -and $baseAfter -match 'ОМ_Пример\.Вычитание \[Сервер\]') 'эталон потерял пропущенный EPF-тест'
+
+            # 2) Прогон с -FullUnitTests: запускаются оба теста (без фильтрации по внешним обработкам).
+            Start-Sleep -Seconds 2
+            Reset-FakeState $sb
+            $rFull = Invoke-Script -Sandbox $sb -Arguments '-FullUnitTests -OnNotGreen Keep' -Fake @{ unittests = @($unitAllOk) }
+            Check-Common $rFull; Check-Verdict $rFull 'GREEN' 0
+            Check-Step $rFull 'Модульные тесты' 'OK'
+            if ($rFull.RunDir) {
+                $yJsonFull = [System.IO.File]::ReadAllText((Join-Path $rFull.RunDir 'unittests\yaxunit.json'), $utf8) | ConvertFrom-Json
+                Check (-not $yJsonFull.filter.PSObject.Properties['tests'] -or @($yJsonFull.filter.tests).Count -eq 0) 'с -FullUnitTests не должно быть ограничения списка тестов'
+            }
         }
     },
     @{
