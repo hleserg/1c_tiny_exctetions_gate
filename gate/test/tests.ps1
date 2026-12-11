@@ -9193,6 +9193,93 @@ if ($env:CI_FAKE_HTTP) {
         }
     },
     @{
+        Name = 'gate-publish-run-files-large-branch-and-skip-chunks'
+        Text = 'Get-RunFileList пропускает промежуточные файлы прогресса selfcheck-*/p*.txt, а Publish-RunFiles читает только runs/ и поддерево прогона без рекурсивного обхода всей ветки'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name -Config @{ RunFilesRepo = 'owner/ext'; RunFilesBranch = 'gate-runs' }
+            . (Join-Path $sb 'publish.ps1') -Config (Join-Path $sb 'config.psd1')
+            $null = New-Item -ItemType Directory -Path (Join-Path $sb 'fake-github') -Force
+            $env:CI_FAKE_GITHUB = Join-Path $sb 'fake-github'
+            try {
+                # 1) Фильтр Get-RunFileList: исключает pNNNNNN.txt внутри selfcheck-before/after, но сохраняет сводки, info.txt, before-selfcheck и корневой p000307.txt.
+                $runDir = Join-Path $sb 'runs\20261210-120000'
+                foreach ($sub in @('before-selfcheck', 'selfcheck-before\w1-try1', 'selfcheck-after\w1-try1', 'selfcheck-after\w2-try1')) {
+                    New-Item -ItemType Directory -Path (Join-Path $runDir $sub) -Force | Out-Null
+                }
+                [IO.File]::WriteAllText((Join-Path $runDir 'summary.txt'), 'Итог прогона', $utf8Bom)
+                [IO.File]::WriteAllText((Join-Path $runDir 'selfcheck-after.journal.txt'), 'Сводный журнал', $utf8Bom)
+                [IO.File]::WriteAllText((Join-Path $runDir 'before-selfcheck\selfcheck.snapshots.txt'), 'Снимок до', $utf8Bom)
+                [IO.File]::WriteAllText((Join-Path $runDir 'selfcheck-before\w1-try1\p000001.txt'), '@@piece=1', $utf8Bom)
+                [IO.File]::WriteAllText((Join-Path $runDir 'selfcheck-after\w2-try1\p000452.txt'), '@@piece=452', $utf8Bom)
+                [IO.File]::WriteAllText((Join-Path $runDir 'selfcheck-after\w1-try1\info.txt'), 'Сведения попытки', $utf8Bom)
+                [IO.File]::WriteAllText((Join-Path $runDir 'p000307.txt'), 'Корневой файл для теста', $utf8Bom)
+
+                $listed = Get-RunFileList -Dir $runDir -Id '20261210-120000' -Secrets @()
+                $listedPaths = @($listed.Files | ForEach-Object { [string]$_.Path })
+                Check ($listedPaths -notcontains 'runs/20261210-120000/selfcheck-before/w1-try1/p000001.txt') 'Get-RunFileList не должен брать selfcheck-before/w1-try1/p000001.txt'
+                Check ($listedPaths -notcontains 'runs/20261210-120000/selfcheck-after/w2-try1/p000452.txt') 'Get-RunFileList не должен брать selfcheck-after/w2-try1/p000452.txt'
+                foreach ($mustKeep in @(
+                    'runs/20261210-120000/summary.txt',
+                    'runs/20261210-120000/selfcheck-after.journal.txt',
+                    'runs/20261210-120000/before-selfcheck/selfcheck.snapshots.txt',
+                    'runs/20261210-120000/selfcheck-after/w1-try1/info.txt',
+                    'runs/20261210-120000/p000307.txt'
+                )) {
+                    Check ($listedPaths -contains $mustKeep) ("Get-RunFileList потерял нужный файл: {0}" -f $mustKeep)
+                }
+
+                # 2) Publish-RunFiles на большой ветке: запрещаем рекурсивный Get-GhFiles по корневому коммиту (имитация truncated=true).
+                $gh = New-GhContext -Repo 'owner/ext' -Token ''
+                $seedSha = New-GhCommit -Gh $gh -Parent '' -Changes @([pscustomobject]@{ Path = 'README.md'; Bytes = $utf8.GetBytes('main') }) -Message 'seed'
+                Set-GhBranch -Gh $gh -Branch 'main' -Sha $seedSha -Create
+                $opSha = New-GhCommit -Gh $gh -Parent '' -Changes @(
+                    [pscustomobject]@{ Path = 'operations/op-1/00000-start.json'; Bytes = $utf8.GetBytes('{}') },
+                    [pscustomobject]@{ Path = 'runs/20261201-010000/summary.txt'; Bytes = $utf8.GetBytes('Старый прогон') },
+                    [pscustomobject]@{ Path = 'runs/latest.txt'; Bytes = $utf8.GetBytes("20261201-010000`n") }
+                ) -Message 'seed gate-runs'
+                Set-GhBranch -Gh $gh -Branch 'gate-runs' -Sha $opSha -Create
+
+                $script:RealGetGhFilesLarge = (Get-Command Get-GhFiles -CommandType Function).ScriptBlock
+                function Get-GhFiles {
+                    param($Gh, [string]$Commit)
+                    if ($Commit -notlike '*:*') {
+                        throw 'GitHub вернул неполное дерево файлов. Сверьте размер и структуру репозитория и передайте разработчику номер коммита для проверки выгрузки.'
+                    }
+                    & $script:RealGetGhFilesLarge -Gh $Gh -Commit $Commit
+                }
+
+                # Новый прогон 20261210-120000 -> должен загрузиться без полного recursive=1 и обновить runs/latest.txt.
+                $res1 = Publish-RunFiles -Dir $runDir -Kind 'final' -Repo 'owner/ext' -Branch 'gate-runs' -Token '' -Settings @{}
+                Check ($res1.Changed -ge 6) ("ожидалась загрузка файлов прогона, получено Changed={0}" -f $res1.Changed)
+                $head1 = (Get-GhHead -Gh $gh -Branch 'gate-runs').Sha
+                $files1 = (Read-GhFakeCommit $gh $head1).Files
+                Check ($files1.ContainsKey('runs/20261210-120000/summary.txt')) 'нет summary.txt нового прогона'
+                Check ($files1.ContainsKey('runs/20261210-120000/selfcheck-after/w1-try1/info.txt')) 'нет info.txt нового прогона'
+                Check (-not $files1.ContainsKey('runs/20261210-120000/selfcheck-before/w1-try1/p000001.txt')) 'в git попал p000001.txt'
+                Check (-not $files1.ContainsKey('runs/20261210-120000/selfcheck-after/w2-try1/p000452.txt')) 'в git попал p000452.txt'
+                $latest1 = ($utf8.GetString((Get-GhBlob $gh $files1['runs/latest.txt']))).Trim()
+                Check ($latest1 -eq '20261210-120000') ("runs/latest.txt: «{0}», ждали 20261210-120000" -f $latest1)
+
+                # Повторная отправка того же прогона без изменений -> Changed = 0 (сравнение по поддереву работает).
+                $res2 = Publish-RunFiles -Dir $runDir -Kind 'final' -Repo 'owner/ext' -Branch 'gate-runs' -Token '' -Settings @{}
+                Check ($res2.Changed -eq 0) ("повтор без изменений создал коммит: Changed={0}" -f $res2.Changed)
+
+                # Досылка более старого прогона 20261125-090000 -> файлы добавляются, но runs/latest.txt остаётся 20261210-120000.
+                $oldDir = Join-Path $sb 'runs\20261125-090000'
+                New-Item -ItemType Directory -Path $oldDir -Force | Out-Null
+                [IO.File]::WriteAllText((Join-Path $oldDir 'summary.txt'), 'Досылка старого прогона', $utf8Bom)
+                $res3 = Publish-RunFiles -Dir $oldDir -Kind 'final' -Repo 'owner/ext' -Branch 'gate-runs' -Token '' -Settings @{}
+                Check ($res3.Changed -ge 2) ("старый прогон не выгрузился: Changed={0}" -f $res3.Changed)
+                $head3 = (Get-GhHead -Gh $gh -Branch 'gate-runs').Sha
+                $files3 = (Read-GhFakeCommit $gh $head3).Files
+                Check ($files3.ContainsKey('runs/20261125-090000/summary.txt')) 'нет summary.txt старого прогона'
+                $latest3 = ($utf8.GetString((Get-GhBlob $gh $files3['runs/latest.txt']))).Trim()
+                Check ($latest3 -eq '20261210-120000') ("досылка старого прогона перетёрла runs/latest.txt на «{0}»" -f $latest3)
+            } finally { Remove-Item -Path 'env:CI_FAKE_GITHUB' -ErrorAction SilentlyContinue }
+        }
+    },
+    @{
         Name = 'gate-unittests-exited-retry'
         Text = 'при неожиданном выходе клиента YAxUnit (exited) шаг повторяет запуск один раз; при повторном обрыве сохраняет диагностику yaxunit.log'
         Run = {

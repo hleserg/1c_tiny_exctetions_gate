@@ -383,6 +383,7 @@ function Get-RunFileList {
         # README.md папки в git пишет сам гейт (New-RunFilesReadme).
         if ($relative -in @('README.md', 'publish.json', 'run-launch.json', 'operation-route.txt')) { continue }
         if ($parts.Count -gt 1 -and $RunFilesSkipDirs -contains $parts[0]) { $other++; continue }
+        if ($parts.Count -ge 3 -and ($parts[0] -eq 'selfcheck-before' -or $parts[0] -eq 'selfcheck-after') -and $parts[$parts.Count - 1] -match '^p\d+\.txt$') { $other++; continue }
         if ($RunFilesExtensions -notcontains $file.Extension.ToLowerInvariant()) { $other++; continue }
         if ($file.Length -gt $RunFilesMaxFileBytes) {
             $skipped.Add(('{0}: больше {1} МБ ({2:N1} МБ)' -f $relative, ($RunFilesMaxFileBytes / 1MB), ($file.Length / 1MB)))
@@ -482,27 +483,44 @@ function Publish-RunFiles {
     for ($try = 1; $try -le 6; $try++) {
         $head = Get-GhHead -Gh $gh -Branch $Branch
         if ($head.Empty) { throw ('В репозитории {0} ещё нет ни одного коммита. Создайте начальный коммит в основной ветке и повторите отправку файлов.' -f $Repo) }
-        $existing = @{}
-        if ($head.Sha) { $existing = Get-GhFiles -Gh $gh -Commit $head.Sha }
+        $existingRunFiles = @{}
+        $latest = $id
+        $latestKnownSha = ''
+        if ($head.Sha) {
+            $rootEntries = @(Get-GhTreeEntries -Gh $gh -CommitOrTree $head.Sha)
+            $runsEntry = $rootEntries | Where-Object { $_.Type -eq 'tree' -and $_.Path -ceq 'runs' } | Select-Object -First 1
+            if ($null -ne $runsEntry) {
+                $runsEntries = @(Get-GhTreeEntries -Gh $gh -CommitOrTree ([string]$runsEntry.Sha))
+                $runTreeSha = ''
+                foreach ($entry in $runsEntries) {
+                    if ($entry.Type -eq 'tree' -and $entry.Path -match '^\d{8}-\d{6}$') {
+                        if ([string]::CompareOrdinal($entry.Path, $latest) -gt 0) { $latest = $entry.Path }
+                        if ($entry.Path -ceq $id) { $runTreeSha = [string]$entry.Sha }
+                    }
+                    elseif ($entry.Type -eq 'blob' -and $entry.Path -ceq 'latest.txt') {
+                        $latestKnownSha = [string]$entry.Sha
+                    }
+                }
+                if ($runTreeSha) {
+                    $subFiles = Get-GhFiles -Gh $gh -Commit $runTreeSha
+                    foreach ($relPath in @($subFiles.Keys)) {
+                        $existingRunFiles[('runs/{0}/{1}' -f $id, $relPath)] = [string]$subFiles[$relPath]
+                    }
+                }
+            }
+        }
         $changes = New-Object System.Collections.Generic.List[object]
         $wanted = New-Object System.Collections.Generic.List[object]
         foreach ($file in $list.Files) { $wanted.Add($file) }
         $wanted.Add($readme)
         foreach ($file in $wanted) {
             $known = ''
-            if ($existing.ContainsKey($file.Path)) { $known = [string]$existing[$file.Path] }
+            if ($existingRunFiles.ContainsKey($file.Path)) { $known = [string]$existingRunFiles[$file.Path] }
             if ($known -ne (Get-GitBlobSha ([byte[]]$file.Bytes))) { $changes.Add($file) }
-        }
-        $latest = $id
-        foreach ($path in @($existing.Keys)) {
-            $found = [regex]::Match([string]$path, '^runs/(\d{8}-\d{6})/')
-            if ($found.Success -and [string]::CompareOrdinal($found.Groups[1].Value, $latest) -gt 0) { $latest = $found.Groups[1].Value }
         }
         if ($latest -eq $id) {
             $latestBytes = $Utf8NoBom.GetBytes($id + "`n")
-            $known = ''
-            if ($existing.ContainsKey('runs/latest.txt')) { $known = [string]$existing['runs/latest.txt'] }
-            if ($known -ne (Get-GitBlobSha $latestBytes)) { $changes.Add([pscustomobject]@{ Path = 'runs/latest.txt'; Bytes = $latestBytes }) }
+            if ($latestKnownSha -ne (Get-GitBlobSha $latestBytes)) { $changes.Add([pscustomobject]@{ Path = 'runs/latest.txt'; Bytes = $latestBytes }) }
         }
         if ($changes.Count -eq 0) { return $result }
         $commit = New-GhCommit -Gh $gh -Parent $head.Sha -Changes $changes.ToArray() -Message ('Прогон {0}: файлы прогона ({1})' -f $id, $Kind) -BlobCache $blobCache
