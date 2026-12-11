@@ -132,6 +132,11 @@ param(
     [switch]$Delivery,
     [switch]$DeliveryUnattended,
     [string]$DeliveryId = '',
+    # Автоматическое обновление типовой конфигурации информационной базы (тестовая и рабочая).
+    [switch]$ErpUpdateTemp,
+    [switch]$ErpUpdateProd,
+    [string]$ErpUpdateKit = '',
+    [switch]$ErpUpdateUnattended,
     # Папка канала интерфейса ci.exe: его задаёт сам ci.exe (или run.ps1 из ci.exe), руками не нужен.
     [string]$UiChannel = '',
     [Parameter(DontShow)][string]$ParentOperationId = '',
@@ -148,6 +153,7 @@ if ($UiChannel) {
 
 # До входа в подготовку у этого запуска нет собственных блокировок.
 $script:ProdLockState = $null
+$deployLink = $null
 # ** Хлебников С.Ю. 20261120 Простой рабочей (#24): когда базу закрыли для пользователей и когда открыли снова.
 $script:ProdClosedAt = $null
 $script:ProdOpenedAt = $null
@@ -526,7 +532,7 @@ function Invoke-Designer {
     param([string]$BaseName, [string[]]$Command, [string]$LogName, [int]$TimeoutSec, [string]$Title = '')
     $inv = New-DesignerInvocation -BaseName $BaseName -Command $Command -LogName $LogName
     while ($true) {
-        if ($BaseName -ieq $script:ProdBase -and $Command[0] -in @('/LoadCfg', '/LoadConfigFromFiles', '/DeleteCfg', '/UpdateDBCfg')) {
+        if ($null -ne $deployLink -and $BaseName -ieq $script:ProdBase -and $Command[0] -in @('/LoadCfg', '/LoadConfigFromFiles', '/DeleteCfg', '/UpdateCfg', '/UpdateDBCfg')) {
             $null = Get-BaseInfo $deployLink $BaseName $inv.User $inv.Password
             Close-DeployWorkerConnection $deployLink $BaseName
         }
@@ -545,7 +551,7 @@ function Invoke-DesignerPair {
     $invs = New-Object System.Collections.Generic.List[object]
     foreach ($sp in $specs) {
         $inv = New-DesignerInvocation -BaseName $sp.BaseName -Command $sp.Command -LogName $sp.LogName
-        if ($sp.BaseName -ieq $script:ProdBase -and $sp.Command[0] -in @('/LoadCfg', '/LoadConfigFromFiles', '/DeleteCfg', '/UpdateDBCfg')) {
+        if ($null -ne $deployLink -and $sp.BaseName -ieq $script:ProdBase -and $sp.Command[0] -in @('/LoadCfg', '/LoadConfigFromFiles', '/DeleteCfg', '/UpdateCfg', '/UpdateDBCfg')) {
             $null = Get-BaseInfo $deployLink $sp.BaseName $inv.User $inv.Password
             Close-DeployWorkerConnection $deployLink $sp.BaseName
         }
@@ -1150,10 +1156,10 @@ $script:GateOperation = $OperationContext
 if ($script:GateOperation) { $childConfig['ParentOperationId'] = [IO.Path]::GetFileName($script:GateOperation.Dir) }
 if (-not $OperationContext) {
     $kind = 'Deploy'
-    foreach ($flag in 'Prepare','ApplyPrepared','CancelPrepared','Resume','Rollback','StatusOnly','CompareExtensions','CompareProcessings','BaseState','ProdPreCheck','ComCheck','ManualLocks','CloseBase','OpenBase','PullExtensions','PullProcessings','GitExport','GitImport','GitProd','GitTypical','Delivery','SnapshotTemp') {
+    foreach ($flag in 'Prepare','ApplyPrepared','CancelPrepared','Resume','Rollback','StatusOnly','CompareExtensions','CompareProcessings','BaseState','ProdPreCheck','ComCheck','ManualLocks','CloseBase','OpenBase','PullExtensions','PullProcessings','GitExport','GitImport','GitProd','GitTypical','Delivery','ErpUpdateTemp','ErpUpdateProd','SnapshotTemp') {
         if ($PSBoundParameters[$flag]) { $kind = $flag; break }
     }
-    if ($kind -in @('Deploy', 'Prepare', 'ApplyPrepared', 'Resume', 'Rollback', 'GitImport', 'GitExport', 'Delivery')) {
+    if ($kind -in @('Deploy', 'Prepare', 'ApplyPrepared', 'Resume', 'Rollback', 'GitImport', 'GitExport', 'Delivery', 'ErpUpdateTemp', 'ErpUpdateProd')) {
         try {
             $markerDir = Resolve-RootPath ([string](Get-Setting $cfg 'DeployDir' 'deploy'))
             $null = [IO.Directory]::CreateDirectory($markerDir)
@@ -1202,6 +1208,7 @@ if (-not $SnapshotTemp) {
         'com-check' = $ComCheck; 'prod-precheck' = $ProdPreCheck
         'compare-extensions' = $CompareExtensions; 'compare-processings' = $CompareProcessings
         'pull-extensions' = $PullExtensions; 'pull-processings' = $PullProcessings; 'delivery' = $Delivery
+        'erp-update-temp' = $ErpUpdateTemp; 'erp-update-prod' = $ErpUpdateProd
         'git-typical' = $GitTypical; 'git-prod' = $GitProd; 'git-export' = $GitExport; 'git-import' = $GitImport
         'cancel-prepared' = $CancelPrepared; 'rollback' = $Rollback; 'prepare' = $Prepare
         'apply-prepared' = $ApplyPrepared; 'resume-deploy' = $Resume; 'status' = $StatusOnly; 'deploy' = $true
@@ -1433,7 +1440,7 @@ $deployRoot = Resolve-RootPath ([string](Get-Setting $cfg 'DeployDir' 'deploy'))
 $mirrorRoot = Join-Path $deployRoot 'mirror'
 $epfCacheDir = Join-Path $deployRoot 'epf-cache'
 $runId = Get-Date -Format 'yyyyMMdd-HHmmss'
-$viewOnly = ($BaseState -or $ManualLocks -or $CloseBase -or $OpenBase -or $CompareExtensions -or $CompareProcessings -or $ProdPreCheck -or $ComCheck -or $GitExport -or $GitImport -or $GitProd -or $GitTypical -or $Delivery)
+$viewOnly = ($BaseState -or $ManualLocks -or $CloseBase -or $OpenBase -or $CompareExtensions -or $CompareProcessings -or $ProdPreCheck -or $ComCheck -or $GitExport -or $GitImport -or $GitProd -or $GitTypical -or $Delivery -or $ErpUpdateTemp -or $ErpUpdateProd)
 if ($viewOnly) {
     # Показать состояние или сравнить - не запуск обновления: своей папки запуска нет (в истории обновлений его не видно),
     # журнал - в deploy\state\run.log, каждый раз заново.
@@ -1441,7 +1448,7 @@ if ($viewOnly) {
     if ($ManualLocks) { $viewName = 'locks' }
     # ** Хлебников С.Ю. 20261120 Закрыть и открыть базу: журнал - deploy\close\run.log, там же файл закрытия и history.log.
     if ($CloseBase -or $OpenBase) { $viewName = 'close' }
-    if ($CompareExtensions) { $viewName = 'compare-ext' } elseif ($CompareProcessings) { $viewName = 'compare-epf' } elseif ($ProdPreCheck) { $viewName = 'precheck' } elseif ($ComCheck) { $viewName = 'comcheck' } elseif ($GitExport -or $GitImport -or $GitProd -or $GitTypical) { $viewName = 'git' } elseif ($Delivery) { $viewName = 'delivery' }
+    if ($CompareExtensions) { $viewName = 'compare-ext' } elseif ($CompareProcessings) { $viewName = 'compare-epf' } elseif ($ProdPreCheck) { $viewName = 'precheck' } elseif ($ComCheck) { $viewName = 'comcheck' } elseif ($GitExport -or $GitImport -or $GitProd -or $GitTypical) { $viewName = 'git' } elseif ($Delivery) { $viewName = 'delivery' } elseif ($ErpUpdateTemp -or $ErpUpdateProd) { $viewName = Join-Path 'erp-update' ('run-' + $runId) }
     $script:RunDir = Join-Path $deployRoot $viewName
     New-Item -ItemType Directory -Path $script:RunDir -Force | Out-Null
     $script:RunLogPath = Join-Path $script:RunDir 'run.log'
@@ -8823,6 +8830,16 @@ if ($Delivery) {
     $deliveryCode = Invoke-Delivery -Unattended:$DeliveryUnattended -OnlyId $DeliveryId
     Set-DeployReportResult $(if ($deliveryCode -ne 0) { 'failed' } else { 'completed' })
     exit $deliveryCode
+}
+
+if ($ErpUpdateTemp -and $ErpUpdateProd) { throw '-ErpUpdateTemp и -ErpUpdateProd вместе не задаются' }
+if ($ErpUpdateTemp -or $ErpUpdateProd) {
+    if (-not $ErpUpdateUnattended -and -not (Test-UiCanAsk)) { throw 'обновление типовой конфигурации запускается из консоли или ci.exe (без человека - с ключом -ErpUpdateUnattended)' }
+    . (Join-Path $Root 'github.ps1')
+    . (Join-Path $Root 'erp-update.ps1')
+    $erpCode = if ($ErpUpdateTemp) { Invoke-ErpUpdateTemp -KitName $ErpUpdateKit -Unattended:$ErpUpdateUnattended } else { Invoke-ErpUpdateProd -KitName $ErpUpdateKit -Unattended:$ErpUpdateUnattended }
+    Set-DeployReportResult $(if ($erpCode -ne 0) { 'failed' } else { 'completed' })
+    exit $erpCode
 }
 
 if ($GitExport -or $GitImport -or $GitProd -or $GitTypical) {

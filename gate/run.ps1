@@ -5672,11 +5672,11 @@ if ($showMainMenu) {
     $menuSlots = @(
         @('kit', 'Тестовая база', '1'), @('asis', 'Тестовая база', '2'), @('resume', 'Тестовая база', '3'),
         @('gitimport', 'Тестовая база', '4'), @('gitexport', 'Тестовая база', '5'), @('delivery', 'Тестовая база', 's'), @('accept', 'Тестовая база', '6'),
-        @('runs', 'Тестовая база', '7'), @('tests', 'Тестовая база', '8'), @('templocks', 'Тестовая база', 'q'),
+        @('runs', 'Тестовая база', '7'), @('tests', 'Тестовая база', '8'), @('templocks', 'Тестовая база', 'q'), @('erpupdatetemp', 'Тестовая база', 'x'),
         @('sitemigration', 'Перенос данных', 'w'),
         @('precheck', 'Рабочая база', '9'), @('applyprep', 'Рабочая база', 'a'), @('prepare', 'Рабочая база', 'b'),
         @('cancelprep', 'Рабочая база', 'c'), @('deploy', 'Рабочая база', 'd'), @('resumedeploy', 'Рабочая база', 'v'), @('rollback', 'Рабочая база', 'e'),
-        @('basestate', 'Рабочая база', 'f'), @('prodclose', 'Рабочая база', 't'), @('prodopen', 'Рабочая база', 'u'), @('prodlocks', 'Рабочая база', 'r'),
+        @('basestate', 'Рабочая база', 'f'), @('prodclose', 'Рабочая база', 't'), @('prodopen', 'Рабочая база', 'u'), @('prodlocks', 'Рабочая база', 'r'), @('erpupdateprod', 'Рабочая база', 'y'),
         @('cmpext', 'Сравнить и забрать', 'g'), @('cmpepf', 'Сравнить и забрать', 'h'), @('pullext', 'Сравнить и забрать', 'i'),
         @('pullepf', 'Сравнить и забрать', 'j'), @('gitprod', 'Сравнить и забрать', 'k'),
         @('settings', 'Гейт', 'l'), @('update', 'Гейт', 'm'), @('stats', 'Гейт', 'n'), @('comcheck', 'Гейт', 'o'), @('exit', 'Гейт', 'p'))
@@ -5779,6 +5779,23 @@ if ($showMainMenu) {
             # Блокировки руками (deploy.ps1 -ManualLocks): поставить или снять, каждое изменение - выбором человека.
             $menu.Add((New-MenuItem 'templocks' 'Блокировки тестовой базы' ('{0}: поставить или снять начало сеансов, регламентные задания' -f $script:Base)))
             $menu.Add((New-MenuItem 'prodlocks' 'Блокировки рабочей базы' ('{0}: поставить или снять начало сеансов, регламентные задания' -f [string](Get-Setting $cfg 'ProdBase' 'рабочая'))))
+            # Автоматическое обновление типовой конфигурации (deploy.ps1 -ErpUpdateTemp / -ErpUpdateProd).
+            $erpUpdRel = [string](Get-Setting $cfg 'ErpUpdatesDir' 'erp-updates')
+            if (-not $erpUpdRel) { $erpUpdRel = 'erp-updates' }
+            $erpUpdDir = Resolve-RootPath $erpUpdRel
+            $erpKitCount = 0
+            if (Test-Path -LiteralPath $erpUpdDir -PathType Container) {
+                $erpKitCount = @(Get-ChildItem -LiteralPath $erpUpdDir -Directory -ErrorAction SilentlyContinue).Count
+            }
+            $erpTempHint = if ($erpKitCount -gt 0) { 'комплектов в {0}: {1}' -f $erpUpdRel, $erpKitCount } else { 'положите комплект в {0}\<версия>' -f $erpUpdRel }
+            $menu.Add((New-MenuItem 'erpupdatetemp' 'Обновить конфигурацию тестовой базы' $erpTempHint))
+            $erpMarkerDir = Join-Path (Resolve-RootPath ([string](Get-Setting $cfg 'DeployDir' 'deploy'))) 'erp-update'
+            $erpReadyVers = @()
+            if (Test-Path -LiteralPath $erpMarkerDir -PathType Container) {
+                $erpReadyVers = @(Get-ChildItem -LiteralPath $erpMarkerDir -Filter 'temp-*.json' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | ForEach-Object { $_.BaseName.Substring(5) })
+            }
+            $erpProdHint = if ($erpReadyVers.Count -gt 0) { 'проверено на тестовой: {0}' -f ($erpReadyVers -join ', ') } else { 'сначала обновите и проверьте тестовую' }
+            $menu.Add((New-MenuItem 'erpupdateprod' 'Обновить конфигурацию рабочей базы' $erpProdHint))
             $menu.Add((New-MenuItem 'comcheck' 'Проверка внешнего соединения (COM)' ('с {0}: как читаются расширения, только читает' -f $script:Base)))
             $menu.Add((New-MenuItem 'cmpext' 'Сравнить расширения' 'рабочая и temp'))
             $menu.Add((New-MenuItem 'cmpepf' 'Сравнить внешние обработки' 'рабочая и temp'))
@@ -5934,6 +5951,14 @@ if ($showMainMenu) {
             $deliveryArgs = @{ Delivery = $true }
             if ($UiChannel) { $deliveryArgs['UiChannel'] = $UiChannel }
             try { & (Join-Path $Root 'deploy.ps1') @deliveryArgs }
+            catch { Write-Host ("Не получилось: {0}" -f $_.Exception.Message) -ForegroundColor Red }
+            Wait-UiAcknowledge
+            continue
+        }
+        if ($choice -eq 'erpupdatetemp' -or $choice -eq 'erpupdateprod') {
+            $erpArgs = @{ ErpUpdateTemp = ($choice -eq 'erpupdatetemp'); ErpUpdateProd = ($choice -eq 'erpupdateprod'); Config = $configPath }
+            if ($UiChannel) { $erpArgs['UiChannel'] = $UiChannel }
+            try { & (Join-Path $Root 'deploy.ps1') @erpArgs }
             catch { Write-Host ("Не получилось: {0}" -f $_.Exception.Message) -ForegroundColor Red }
             Wait-UiAcknowledge
             continue

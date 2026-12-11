@@ -239,6 +239,17 @@
     # Папка с обновлениями для меню гейта (.\run.cmd без ключей).
     InboxDir = 'inbox'
 
+    # Автоматическое обновление типовой конфигурации (deploy.ps1 -ErpUpdateTemp / -ErpUpdateProd, меню x и y).
+    # Комплекты складываются в подпапки <ErpUpdatesDir>\<версия>\ (1cv8.cfu / 1cv8.cf, ext\*.cfe, update.json).
+    ErpUpdatesDir               = 'erp-updates'
+    ErpUpdateBackupDir          = ''   # каталог резервных копий *.bak рабочей БД для проверки свежести
+    ErpUpdateBackupMaxAgeHours  = 4    # максимальный возраст резервной копии, часов
+    ErpUpdateBackupSqlServer    = ''   # необязательно: экземпляр SQL для создания COPY_ONLY бэкапа из гейта
+    ErpUpdateBackupSqlDatabase  = ''   # необязательно: имя БД SQL для создания COPY_ONLY бэкапа
+    ErpUpdateHandlersTimeoutMin = 60   # таймаут монопольных обработчиков обновления ИБ, минут
+    ErpUpdateDeferredTimeoutMin = 60   # таймаут отложенных обработчиков обновления ИБ, минут
+    ErpUpdatePostGitSync        = $true # предлагать выгрузку типовой / расширений / prod в Git после обновления рабочей
+
     # Приёмка поставок подрядчика (раздел 5.26, deploy.ps1 -Delivery, меню «Приёмка поставок»): бинарники .cfe,
     # .epf, .erf или папка комплекта во «Входящих» -> git (PR, CI) -> temp -> гейт. Отдельно от inbox: оттуда прямой
     # загрузкой ничего не берётся. Техническая база - файловая, для разбора поставок (имя папки - как у тестовой).

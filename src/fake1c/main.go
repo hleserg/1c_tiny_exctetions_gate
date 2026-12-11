@@ -166,9 +166,22 @@ type actionsRun struct {
 	Canary   *canary  `json:"canary"`
 }
 
+type erpUpdateRun struct {
+	Status          string `json:"status"`
+	TreeVersion     string `json:"treeVersion"`
+	ConfigVersion   string `json:"configVersion"`
+	DeferredTotal   int    `json:"deferredTotal"`
+	DeferredPending int    `json:"deferredPending"`
+	DeferredErrors  int    `json:"deferredErrors"`
+	Error           string `json:"error"`
+	NoStart         bool   `json:"nostart"`
+	NoResult        bool   `json:"noresult"`
+}
+
 type scenario struct {
 	Designer  []designerRule `json:"designer"`
 	Actions   []actionsRun   `json:"actions"`
+	ErpUpdate []erpUpdateRun `json:"erpUpdate"`
 	Canary    []canary       `json:"canary"`
 	Selfcheck []selfcheck    `json:"selfcheck"`
 	Regepf    []processing   `json:"regepf"`
@@ -536,6 +549,58 @@ func client(sc scenario, args []string, state map[string]int) int {
 	case "actions":
 		a, _ := pick(sc.Actions, state, "actions")
 		actionsRun1(sc, state, a, p["in"], p["out"], p)
+	case "запуститьобновлениеинформационнойбазы":
+		// Имитация монопольного запуска обработчиков обновления ИБ.
+		return sc.ClientExit
+	case "erpupdate":
+		u, _ := pick(sc.ErpUpdate, state, "erpupdate")
+		out := p["out"]
+		if !u.NoStart && out != "" {
+			writeUTF8(out+".started", "started=1")
+		}
+		if u.NoResult {
+			time.Sleep(time.Hour)
+		}
+		status := u.Status
+		if status == "" {
+			status = "ok"
+		}
+		action := p["action"]
+		target := p["target"]
+		treeVer := u.TreeVersion
+		if treeVer == "" {
+			treeVer = target
+		}
+		cfgVer := u.ConfigVersion
+		if cfgVer == "" {
+			cfgVer = target
+		}
+		lines := []string{
+			"erpupdate=20261212.000000",
+			"action=" + action,
+			"version=" + cfgVer,
+			"tree_version=" + treeVer,
+			fmt.Sprintf("deferred_total=%d", u.DeferredTotal),
+			fmt.Sprintf("deferred_pending=%d", u.DeferredPending),
+			fmt.Sprintf("deferred_errors=%d", u.DeferredErrors),
+		}
+		if action == "confirmlegality" {
+			lines = append(lines, "legality=confirmed")
+		}
+		if target != "" {
+			if treeVer == "" || treeVer == target {
+				lines = append(lines, "version_match=1")
+			} else {
+				lines = append(lines, "version_match=0")
+			}
+		}
+		if u.Error != "" {
+			lines = append(lines, "error="+u.Error)
+		}
+		lines = append(lines, "status="+status)
+		if out != "" {
+			writeUTF8(out, strings.Join(lines, "\n"))
+		}
 	case "precheck":
 		c, ok := pick(sc.Precheck, state, "precheck")
 		if !ok {
