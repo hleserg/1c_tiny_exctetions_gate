@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -72,6 +73,104 @@ func TestParallelResultKeepsEarlierSteps(t *testing.T) {
 	}
 	if got := nodeStatus(m, verdictNode); got != nodePending {
 		t.Fatalf("вердикт отмечен раньше времени: %q", got)
+	}
+}
+
+// Досрочно завершившиеся параллельные шаги переносятся к выполненным (перед текущим шагом),
+// не оставляя зелёную галочку среди ещё не начатых серых шагов внизу; если шаг закончился в своё время - остаётся на месте.
+func TestParallelResultMovesBeforePending(t *testing.T) {
+	m := newModel("", "", nil)
+	m.running = true
+	m.setPlan(
+		[]string{
+			"Подготовка базы",
+			"Правила обмена",
+			"Самопроверка после загрузки",
+			"Модульные тесты",
+			"Карта покрытия",
+			"Проверка конфигурации (Адаптация)",
+			"Проверка конфигурации (Доработки)",
+		},
+		[]string{
+			"Проверка конфигурации (Адаптация)",
+			"Проверка конфигурации (Доработки)",
+		},
+		false,
+	)
+	m.markResult("OK", "Правила обмена")
+	m.markProgress("Самопроверка после загрузки")
+	activeIdx := m.firstPending()
+	if activeIdx < 0 || m.pipe[activeIdx].name != "Самопроверка после загрузки" {
+		t.Fatalf("ожидали активной самопроверку, получили индекс %d", activeIdx)
+	}
+	selfStart := m.pipe[activeIdx].started
+
+	// Первая фоновая проверка закончилась во время самопроверки: уходит наверх перед самопроверкой.
+	m.markResult("OK", "Проверка конфигурации (Адаптация)")
+	activeIdx = m.firstPending()
+	if activeIdx < 0 || m.pipe[activeIdx].name != "Самопроверка после загрузки" {
+		t.Fatalf("после первой фоновой проверки активной осталась не самопроверка: %d", activeIdx)
+	}
+	if !m.pipe[activeIdx].started.Equal(selfStart) {
+		t.Fatalf("время старта самопроверки сбилось: было %v, стало %v", selfStart, m.pipe[activeIdx].started)
+	}
+	if activeIdx == 0 || m.pipe[activeIdx-1].name != "Проверка конфигурации (Адаптация)" || m.pipe[activeIdx-1].status != "OK" {
+		t.Fatalf("завершённая фоновая проверка не встала перед самопроверкой: %+v", m.pipe)
+	}
+	if got := nodeStatus(&m, "Проверка конфигурации (Доработки)"); got != nodePending {
+		t.Fatalf("вторая фоновая проверка должна остаться в ожидании: %q", got)
+	}
+
+	// Вторая фоновая проверка тоже завершилась раньше своего места в плане.
+	m.markResult("OK", "Проверка конфигурации (Доработки)")
+	activeIdx = m.firstPending()
+	if activeIdx < 0 || m.pipe[activeIdx].name != "Самопроверка после загрузки" {
+		t.Fatalf("после второй фоновой проверки активной осталась не самопроверка: %d", activeIdx)
+	}
+	for i := 0; i < activeIdx; i++ {
+		if m.pipe[i].status == nodePending {
+			t.Fatalf("до активного шага остался незавершённый узел %q", m.pipe[i].name)
+		}
+	}
+	for i := activeIdx; i < len(m.pipe); i++ {
+		if m.pipe[i].status != nodePending {
+			t.Fatalf("после активного шага остался завершённый узел %q (%q)", m.pipe[i].name, m.pipe[i].status)
+		}
+	}
+
+	// На экране панели шагов (ширина 32) обе фоновые проверки выше активных «Модульных тестов», а серые - ниже.
+	m.markResult("OK", "Самопроверка после загрузки")
+	m.markProgress("Модульные тесты")
+	view := m.viewPipe(32, 24)
+	idxA := strings.Index(view, "(Адаптация)")
+	idxB := strings.Index(view, "(Доработки)")
+	idxTests := strings.Index(view, "Модульные тесты")
+	idxCov := strings.Index(view, "Карта покрытия")
+	idxVerdict := strings.Index(view, "Вердикт")
+	if idxA < 0 || idxB <= idxA || idxTests <= idxB || idxCov <= idxTests || idxVerdict <= idxCov {
+		t.Fatalf("нарушен порядок шагов в панели (Адаптация=%d, Доработки=%d, Тесты=%d, Карта=%d, Вердикт=%d):\n%s",
+			idxA, idxB, idxTests, idxCov, idxVerdict, view)
+	}
+
+	// Если параллельный шаг закончился в своё плановое время (уже первый незавершённый), он остаётся на месте.
+	m2 := newModel("", "", nil)
+	m2.running = true
+	m2.setPlan(
+		[]string{"Самопроверка после загрузки", "Карта покрытия", "Проверка конфигурации (Адаптация)"},
+		[]string{"Проверка конфигурации (Адаптация)"},
+		false,
+	)
+	m2.markResult("OK", "Самопроверка после загрузки")
+	m2.markResult("OK", "Карта покрытия")
+	if i := m2.firstPending(); i != 2 || m2.pipe[i].name != "Проверка конфигурации (Адаптация)" {
+		t.Fatalf("перед завершением в срок активным ожидали параллельный шаг (2), получили %d", i)
+	}
+	m2.markResult("OK", "Проверка конфигурации (Адаптация)")
+	if m2.pipe[2].name != "Проверка конфигурации (Адаптация)" || m2.pipe[2].status != "OK" {
+		t.Fatalf("параллельный шаг, завершившийся в срок, сдвинулся с позиции 2: %+v", m2.pipe)
+	}
+	if i := m2.firstPending(); i != 3 || m2.pipe[i].name != verdictNode {
+		t.Fatalf("следующим активным после завершения в срок ожидали Вердикт (3), получили %d", i)
 	}
 }
 

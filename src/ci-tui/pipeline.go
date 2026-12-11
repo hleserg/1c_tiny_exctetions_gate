@@ -154,10 +154,12 @@ func (m *model) markResult(status, text string) {
 	}
 	// Параллельный шаг закончился раньше своего места в плане: шаги перед ним ещё идут, закрывать их нельзя
 	// (иначе текущий шаг становится «не выполнялся», а активным - «Вердикт»).
-	if !m.parallel[m.pipe[j].name] {
+	isParallel := m.parallel[m.pipe[j].name]
+	if !isParallel {
 		m.closeBefore(j)
 	}
 	generic := !samePrefix(text, m.pipe[j].name) // «Канареечный вход» на весь план «Канареечный вход: …»
+	end := j
 	for i := j; i < len(m.pipe); i++ {
 		if (i > j && m.pipe[i].status != nodePending) || m.pipe[i].name == verdictNode {
 			break
@@ -170,8 +172,18 @@ func (m *model) markResult(status, text string) {
 		if m.pipe[i].started.IsZero() {
 			m.pipe[i].started = now
 		}
+		end = i + 1
 		if !generic {
 			break
+		}
+	}
+	// Досрочно завершившийся параллельный шаг переносим к выполненным (перед первым незавершённым),
+	// чтобы среди ещё не начатых серых шагов внизу не оставалась выполненная отметка.
+	if isParallel && end > j {
+		if at := m.firstPending(); at >= 0 && at < j {
+			moved := append([]pipeNode(nil), m.pipe[j:end]...)
+			copy(m.pipe[at+len(moved):end], m.pipe[at:j])
+			copy(m.pipe[at:at+len(moved)], moved)
 		}
 	}
 	m.touchActive()

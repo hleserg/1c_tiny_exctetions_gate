@@ -9959,7 +9959,7 @@ elseif (-not $SkipChecks) {
         if ([bool](Get-Setting $cfg 'RunCheckModules' $false)) { $planSteps.Add(("Синтаксис-контроль ({0})" -f $planKey)) }
         if ([bool](Get-Setting $cfg 'RunCheckConfig' $true) -and -not $parallelCheckConfig) { $planSteps.Add(("Проверка конфигурации ({0})" -f $planKey)) }
     }
-    if ([bool](Get-Setting $cfg 'RunCheckCanApply' $true)) { $planSteps.Add('Проверка применимости') }
+    if ([bool](Get-Setting $cfg 'RunCheckCanApply' $true) -and -not ($parallelCheckConfig -and $parallelCheckCanApply)) { $planSteps.Add('Проверка применимости') }
 }
 if ($processingOnly) { Write-RunLog 'План: комплект только из внешних обработок, канарейки нет' }
 elseif ($SkipCanary -or $planCanary.Count -eq 0) { $planSteps.Add('Канареечный вход') }
@@ -9983,7 +9983,13 @@ if ($runUnitTests -and -not $processingOnly -and $runCoverage -and -not $SkipSel
 # не закрывал шаги, которые ещё идут.
 $planParallel = @()
 if ($parallelCheckConfig -and -not $processingOnly -and -not $SkipChecks) {
-    foreach ($planKey in @(@($checkOnly | ForEach-Object { [string]$_ }) + @('all') | Select-Object -First 1)) {
+    if ([bool](Get-Setting $cfg 'RunCheckCanApply' $true) -and $parallelCheckCanApply) {
+        $planSteps.Add('Проверка применимости')
+        $planParallel += 'Проверка применимости'
+    }
+    $parallelPlanKeys = @('all')
+    if ($checkOnly.Count -gt 0) { $parallelPlanKeys = @($checkOnly | ForEach-Object { [string]$_ }) }
+    foreach ($planKey in $parallelPlanKeys) {
         $planSteps.Add(("Проверка конфигурации ({0})" -f $planKey))
         $planParallel += ("Проверка конфигурации ({0})" -f $planKey)
     }
