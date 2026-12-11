@@ -4767,8 +4767,9 @@ function Get-UtPreviousModuleWeights {
         $weights = Read-UtTimings $baseTimings
         if ($weights.Count -gt 0) { return $weights }
     }
-    if ($runsDir -and (Test-Path -LiteralPath $runsDir -PathType Container)) {
-        $recentDirs = @(Get-ChildItem -LiteralPath $runsDir -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 10)
+    $runsParent = if ($RunDir) { Split-Path -Parent $RunDir } else { '' }
+    if ($runsParent -and (Test-Path -LiteralPath $runsParent -PathType Container)) {
+        $recentDirs = @(Get-ChildItem -LiteralPath $runsParent -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 10)
         foreach ($d in $recentDirs) {
             if ($d.FullName -ieq $RunDir) { continue }
             $cand = Join-Path $d.FullName 'unittests.timings.txt'
