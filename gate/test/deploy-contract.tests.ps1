@@ -1204,7 +1204,7 @@ function New-ActionsKit {
             $f3 = Add-InboxFile $sb $cfeName
             $r3 = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f $f3)
             Check-Common $r3; Check-Verdict $r3 'GREEN' 0
-            Check (@($r3.Output | Where-Object { $_ -match 'Совет: полная проверка всех расширений \(-FullCheckConfig\) не выполнялась уже 2 прогонов' }).Count -eq 1) 'не показан неблокирующий совет на старте после FullCheckRemindRuns прогонов'
+            Check (@($r3.Output | Where-Object { $_ -match 'Совет: полная проверка всех расширений \(-FullCheckConfig\) не выполнялась уже 2 прогонов \(последняя: ещё не выполнялась\)' }).Count -eq 1) 'не показан неблокирующий совет на старте после FullCheckRemindRuns прогонов или пустая дата последней проверки'
 
             # Запуск с -FullCheckConfig: выполняется -AllExtensions, счётчик обнуляется.
             Start-Sleep -Seconds 2

@@ -136,11 +136,223 @@ if ($Status) {
 }
 
 # Ночной прогон. Один родительский журнал связывает импорт и проверку в отдельных процессах.
+if (Test-Path -LiteralPath (Join-Path $Root 'common.ps1')) { . (Join-Path $Root 'common.ps1') }
 . (Join-Path $Root 'operations.ps1')
 . (Join-Path $Root 'operation-report.ps1')
+
+$nightlyBlockingOps = @('run', 'run-resume', 'GitImport', 'GitExport', 'Deploy', 'Prepare', 'ApplyPrepared', 'Delivery', 'tests', 'nightly')
+
+function Test-NightlyPidAlive {
+    param([string]$PidText, [string]$StartText = '')
+    $procId = 0
+    if (-not [int]::TryParse($PidText.Trim(), [ref]$procId) -or $procId -le 0) { return $false }
+    if ($procId -eq $PID) { return $false }
+    $proc = Get-Process -Id $procId -ErrorAction SilentlyContinue
+    if ($null -eq $proc) { return $false }
+    if (-not $StartText) { return $true }
+    try {
+        if ($proc.StartTime.ToString('o') -eq $StartText.Trim()) { return $true }
+        if ([Environment]::OSVersion.Platform -ne [PlatformID]::Unix) { return $false }
+        $expected = [datetimeoffset]::Parse($StartText.Trim(), [System.Globalization.CultureInfo]::InvariantCulture)
+        return ([Math]::Abs(($proc.StartTime.ToUniversalTime() - $expected.UtcDateTime).TotalMilliseconds) -lt 50)
+    } catch { return $true }
+}
+
+function Find-LocalActiveGateRun {
+    param([string]$RunsRoot, [string]$OwnOperationId = '')
+    # 1) Маркеры активных прогонов и операций (runs\ и deploy\) - работают даже без RunReportRepo и PublishOperations.
+    $markerRoots = New-Object System.Collections.Generic.List[string]
+    if ($RunsRoot) { $markerRoots.Add($RunsRoot) }
+    $deployDirSetting = [string](Get-NightlySetting 'DeployDir' 'deploy')
+    if (-not $deployDirSetting) { $deployDirSetting = 'deploy' }
+    $deployRoot = if ([System.IO.Path]::IsPathRooted($deployDirSetting)) { $deployDirSetting } else { Join-Path $Root $deployDirSetting }
+    if ($deployRoot -and ($markerRoots -notcontains $deployRoot)) { $markerRoots.Add($deployRoot) }
+    foreach ($markerRoot in $markerRoots) {
+        if (-not (Test-Path -LiteralPath $markerRoot)) { continue }
+        foreach ($marker in @(Get-ChildItem -LiteralPath $markerRoot -Filter 'active-run.*.pid' -File -ErrorAction SilentlyContinue | Sort-Object Name)) {
+            try {
+                $raw = [System.IO.File]::ReadAllText($marker.FullName, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF).Trim()
+                if (-not $raw) { continue }
+                $parts = $raw.Split('|')
+                if ($parts.Count -lt 3) { continue }
+                $startPart = if ($parts.Count -ge 4) { $parts[3] } else { '' }
+                if (Test-NightlyPidAlive -PidText $parts[2] -StartText $startPart) {
+                    $label = if ($parts[1]) { $parts[1] } else { $marker.Name }
+                    $detailText = if ($parts[0] -eq 'run') { "локальный прогон {0} (PID {1})" -f $label, $parts[2] } else { "локальная операция {0} ({1}, PID {2})" -f $parts[0], $label, $parts[2] }
+                    return [pscustomobject]@{ Source = 'local-marker'; Operation = $parts[0]; RunId = $label; Detail = $detailText }
+                }
+            } catch { }
+        }
+    }
+    if ($RunsRoot -and (Test-Path -LiteralPath $RunsRoot)) {
+        # 2) Незавершённые папки прогонов с живым pid.txt (без verdict.json).
+        foreach ($dir in @(Get-ChildItem -LiteralPath $RunsRoot -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^\d{8}-\d{6}$' } | Sort-Object Name -Descending)) {
+            if (Test-Path -LiteralPath (Join-Path $dir.FullName 'verdict.json')) { continue }
+            $pidFile = Join-Path $dir.FullName 'pid.txt'
+            if (-not (Test-Path -LiteralPath $pidFile)) { continue }
+            try {
+                $raw = [System.IO.File]::ReadAllText($pidFile, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF).Trim()
+                $parts = $raw.Split('|')
+                if ($parts.Count -ge 1 -and (Test-NightlyPidAlive -PidText $parts[0] -StartText $(if ($parts.Count -ge 2) { $parts[1] } else { '' }))) {
+                    return [pscustomobject]@{ Source = 'local-run'; Operation = 'run'; RunId = $dir.Name; Detail = ("локальный прогон {0} (PID {1})" -f $dir.Name, $parts[0]) }
+                }
+            } catch { }
+        }
+    }
+    # 3) Живые локальные операции гейта (deploy\operations и runs\operations) без *-finish.json*.
+    $opRoots = New-Object System.Collections.Generic.List[string]
+    try {
+        $primaryOps = Get-OperationRoot $cfg
+        if ($primaryOps) { $opRoots.Add($primaryOps) }
+    } catch { }
+    if ($RunsRoot) {
+        $altOps = Join-Path $RunsRoot 'operations'
+        if ($opRoots -notcontains $altOps) { $opRoots.Add($altOps) }
+    }
+    foreach ($opsRoot in $opRoots) {
+        if (-not (Test-Path -LiteralPath $opsRoot)) { continue }
+        foreach ($opDir in @(Get-ChildItem -LiteralPath $opsRoot -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending)) {
+            if ($OwnOperationId -and $opDir.Name -eq $OwnOperationId) { continue }
+            if (@(Get-ChildItem -LiteralPath $opDir.FullName -Filter '*-finish.json*' -File -ErrorAction SilentlyContinue).Count -gt 0) { continue }
+            $pidFile = Join-Path $opDir.FullName 'pid.txt'
+            if (-not (Test-Path -LiteralPath $pidFile)) { continue }
+            try {
+                $raw = [System.IO.File]::ReadAllText($pidFile, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF).Trim()
+                $parts = $raw.Split('|')
+                if ($parts.Count -lt 1 -or -not (Test-NightlyPidAlive -PidText $parts[0] -StartText $(if ($parts.Count -ge 2) { $parts[1] } else { '' }))) { continue }
+                $opName = ''
+                foreach ($startName in @('00000-start.json', '00000-start.json.sent')) {
+                    $startPath = Join-Path $opDir.FullName $startName
+                    if (Test-Path -LiteralPath $startPath) {
+                        $startObj = [System.IO.File]::ReadAllText($startPath, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF) | ConvertFrom-Json
+                        if ($null -ne $startObj -and $null -ne $startObj.PSObject.Properties['operation']) { $opName = [string]$startObj.operation }
+                        break
+                    }
+                }
+                if ($opName -and ($nightlyBlockingOps -contains $opName)) {
+                    return [pscustomobject]@{ Source = 'local-operation'; Operation = $opName; RunId = $opDir.Name; Detail = ("локальная операция {0} ({1}, PID {2})" -f $opName, $opDir.Name, $parts[0]) }
+                }
+            } catch { }
+        }
+    }
+    return $null
+}
+
+function Find-RemoteActiveGateRun {
+    param([string]$OwnOperationId = '')
+    try {
+        if (-not (Test-OperationEnabled $cfg)) { return $null }
+        $repo = [string](Get-NightlySetting 'RunFilesRepo' '')
+        if ($repo -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') { return $null }
+        $ghScript = Join-Path $Root 'github.ps1'
+        if (-not (Test-Path -LiteralPath $ghScript)) { return $null }
+        $fakeDir = [string]$env:CI_FAKE_GITHUB
+        $token = ''
+        if ($fakeDir) {
+            $token = 'fake'
+        }
+        else {
+            $passFile = [string](Get-NightlySetting 'GitHubTokenPassFile' '')
+            if (-not $passFile) { return $null }
+            if ($passFile -eq 'gh-keyring') {
+                if (-not (Get-Command Get-GhKeyringToken -CommandType Function -ErrorAction SilentlyContinue)) { return $null }
+                $token = Get-GhKeyringToken
+            }
+            else {
+                $tokenPath = $passFile
+                if (-not [System.IO.Path]::IsPathRooted($tokenPath)) { $tokenPath = Join-Path $Root $tokenPath }
+                $token = Read-GateTokenFile $tokenPath
+            }
+            if (-not $token) { return $null }
+        }
+        if (-not (Get-Command New-GhContext -CommandType Function -ErrorAction SilentlyContinue)) { . $ghScript }
+        $branch = [string](Get-NightlySetting 'RunFilesBranch' 'gate-runs')
+        if (-not $branch) { $branch = 'gate-runs' }
+        $gh = New-GhContext -Repo $repo -Token $token
+        $nowUtc = [DateTimeOffset]::UtcNow
+        $dates = @($nowUtc.ToString('yyyy-MM-dd'), $nowUtc.AddDays(-1).ToString('yyyy-MM-dd'))
+        $candidateIds = New-Object System.Collections.Generic.List[string]
+        $fakeFiles = $null
+        if ($gh.FakeDir) {
+            $head = Get-GhHead -Gh $gh -Branch $branch
+            if (-not $head.Sha) { return $null }
+            $fakeFiles = Get-GhFiles -Gh $gh -Commit $head.Sha
+            foreach ($key in @($fakeFiles.Keys)) {
+                if ($key -match '^operations/by-date/([^/]+)/([^/]+)\.json$' -and ($dates -contains $Matches[1])) {
+                    $candidateIds.Add($Matches[2])
+                }
+            }
+        }
+        else {
+            foreach ($d in $dates) {
+                $ans = Invoke-GhApi -Gh $gh -Method 'GET' -Path ('/repos/{0}/contents/operations/by-date/{1}?ref={2}' -f $gh.Repo, $d, [uri]::EscapeDataString($branch)) -AllowStatus @(404)
+                if ($ans.Status -ne 200) { continue }
+                $entries = @($ans.Text | ConvertFrom-Json)
+                foreach ($entry in $entries) {
+                    if ($null -ne $entry -and $null -ne $entry.PSObject.Properties['name'] -and ([string]$entry.name) -like '*.json') {
+                        $candidateIds.Add([IO.Path]::GetFileNameWithoutExtension([string]$entry.name))
+                    }
+                }
+            }
+        }
+        $topIds = @($candidateIds | Sort-Object -Unique -Descending)
+        foreach ($opId in $topIds) {
+            if ($OwnOperationId -and $opId -eq $OwnOperationId) { continue }
+            $statusPath = 'operations/{0}/status.json' -f $opId
+            $st = $null
+            if ($gh.FakeDir) {
+                if (-not $fakeFiles.ContainsKey($statusPath)) { continue }
+                $rawBytes = Get-GhBlob -Gh $gh -Sha $fakeFiles[$statusPath]
+                $st = [System.Text.Encoding]::UTF8.GetString($rawBytes).TrimStart([char]0xFEFF) | ConvertFrom-Json
+            }
+            else {
+                $stAns = Invoke-GhApi -Gh $gh -Method 'GET' -Path ('/repos/{0}/contents/{1}?ref={2}' -f $gh.Repo, $statusPath, [uri]::EscapeDataString($branch)) -AllowStatus @(404)
+                if ($stAns.Status -ne 200) { continue }
+                $contentObj = $stAns.Text | ConvertFrom-Json
+                if ($null -eq $contentObj -or $null -eq $contentObj.PSObject.Properties['content']) { continue }
+                $decoded = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String(([string]$contentObj.content -replace '\s', ''))).TrimStart([char]0xFEFF)
+                $st = $decoded | ConvertFrom-Json
+            }
+            if ($null -eq $st) { continue }
+            $stStatus = if ($null -ne $st.PSObject.Properties['status']) { [string]$st.status } else { '' }
+            if ($stStatus -notin @('running', 'waitingForOperator')) { continue }
+            $stOp = if ($null -ne $st.PSObject.Properties['operation']) { [string]$st.operation } else { '' }
+            if (-not $stOp -or ($nightlyBlockingOps -notcontains $stOp)) { continue }
+            $latestAt = [DateTimeOffset]::MinValue
+            foreach ($field in @('heartbeatAt', 'lastEventAt', 'startedAt')) {
+                if ($null -ne $st.PSObject.Properties[$field] -and $st.$field) {
+                    $parsedAt = [DateTimeOffset]::MinValue
+                    if ([DateTimeOffset]::TryParse([string]$st.$field, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind, [ref]$parsedAt)) {
+                        if ($parsedAt -gt $latestAt) { $latestAt = $parsedAt }
+                    }
+                }
+            }
+            if ($latestAt -eq [DateTimeOffset]::MinValue -or ($nowUtc - $latestAt).TotalMinutes -gt 20) { continue }
+            $stRun = if ($null -ne $st.PSObject.Properties['run']) { [string]$st.run } else { '' }
+            $stTitle = if ($null -ne $st.PSObject.Properties['title']) { [string]$st.title } else { '' }
+            $label = if ($stRun) { $stRun } else { $opId }
+            $detail = "удалённая операция {0} ({1})" -f $stOp, $label
+            if ($stTitle) { $detail += (", шаг: {0}" -f $stTitle) }
+            return [pscustomobject]@{ Source = 'github'; Operation = $stOp; RunId = $label; Detail = $detail }
+        }
+    } catch { }
+    return $null
+}
+
+function Find-ActiveGateRun {
+    param([string]$RunsRoot, [string]$OwnOperationId = '')
+    $local = Find-LocalActiveGateRun -RunsRoot $RunsRoot -OwnOperationId $OwnOperationId
+    if ($null -ne $local) { return $local }
+    return (Find-RemoteActiveGateRun -OwnOperationId $OwnOperationId)
+}
+
 $nightOperation = Start-GateOperation $cfg $configPath 'nightly'
+$ownOperationId = ''
 $childArguments = @()
-if ($nightOperation) { $childArguments = @('-ParentOperationId', [IO.Path]::GetFileName($nightOperation.Dir)) }
+if ($nightOperation) {
+    $ownOperationId = [IO.Path]::GetFileName($nightOperation.Dir)
+    $childArguments = @('-ParentOperationId', $ownOperationId)
+}
 $nightOutcome = 'failed'
 $exitCode = 1
 $runId = ''
@@ -165,6 +377,18 @@ if (Test-NightlyDenied $started) {
 }
 $runsRoot = Join-Path $Root ([string](Get-NightlySetting 'RunsDir' 'runs'))
 if ([System.IO.Path]::IsPathRooted([string](Get-NightlySetting 'RunsDir' 'runs'))) { $runsRoot = [string](Get-NightlySetting 'RunsDir' 'runs') }
+$activeRun = Find-ActiveGateRun -RunsRoot $runsRoot -OwnOperationId $ownOperationId
+if ($null -ne $activeRun) {
+    $note = ('ночной прогон отменён на эту ночь: уже идёт {0}' -f $activeRun.Detail)
+    [System.IO.File]::WriteAllLines($logFile, [string[]]@($note), $utf8Bom)
+    $record = [ordered]@{ time = $started.ToString('yyyy-MM-dd HH:mm:ss'); finished = $started.ToString('yyyy-MM-dd HH:mm:ss'); runId = ''; verdict = 'NONE'; exitCode = 0; log = $logFile; note = $note; mode = 'Отменён: шёл другой прогон'; commit = '' }
+    [System.IO.File]::WriteAllText((Join-Path $nightlyDir 'last.json'), (ConvertTo-Json -InputObject $record), $utf8Bom)
+    [System.IO.File]::AppendAllText((Join-Path $nightlyDir 'history.txt'), ("{0}`t{1}`t{2}`t{3}`r`n" -f $record.time, 'NONE', '', 0), $utf8Bom)
+    Write-Host $note
+    $nightOutcome = 'skipped'
+    $exitCode = 0
+    exit 0
+}
 $known = @{}
 if (Test-Path -LiteralPath $runsRoot) { foreach ($dir in @(Get-ChildItem -LiteralPath $runsRoot -Directory)) { $known[$dir.Name] = $true } }
 
@@ -187,7 +411,7 @@ if ($extensionsRepo -and (Test-Path -LiteralPath (Join-Path $Root 'deploy.ps1'))
     if (Test-Path -LiteralPath $importFile) { Remove-Item -LiteralPath $importFile -Force }
     $ErrorActionPreference = 'Continue'
     Write-OperationEvent $nightOperation 'step' @{title='Загрузка из Git'}
-    $output += @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root 'deploy.ps1') -GitImport -GitUnattended -FullUnitTests @childArguments 2>&1)
+    $output += @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root 'deploy.ps1') -GitImport -GitUnattended -FullUnitTests -FullCheckConfig @childArguments 2>&1)
     $exitCode = $LASTEXITCODE
     $ErrorActionPreference = 'Stop'
     if (Test-Path -LiteralPath $importFile) {
@@ -212,7 +436,7 @@ if ($extensionsRepo -and (Test-Path -LiteralPath (Join-Path $Root 'deploy.ps1'))
 if (-not $gitRan) {
     $ErrorActionPreference = 'Continue'
     Write-OperationEvent $nightOperation 'step' @{title='Ночная проверка тестовой базы'}
-    $output += @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root 'run.ps1') -OnNotGreen Keep -OnSessions Continue -FullUnitTests @childArguments 2>&1)
+    $output += @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root 'run.ps1') -OnNotGreen Keep -OnSessions Continue -FullUnitTests -FullCheckConfig @childArguments 2>&1)
     $exitCode = $LASTEXITCODE
     $ErrorActionPreference = 'Stop'
 }

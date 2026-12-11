@@ -724,10 +724,10 @@ $gitBootstrapAnswers = @(
 
 # Заглушка run.ps1 для «Загрузить из git»: записывает, с каким комплектом её позвали, и итог прогона - всё загрузилось.
 $gitRunStub = @'
-param([string]$Kit = '', [string]$GitCardWatchFile = '', [string]$KitSource = '', [string]$KitBranch = '', [string]$ActionsDir = '', [string]$Config = '', [string]$UiChannel = '', [string]$OnNotGreen = '', [string]$OnSessions = '')
+param([string]$Kit = '', [string]$GitCardWatchFile = '', [string]$KitSource = '', [string]$KitBranch = '', [string]$ActionsDir = '', [string]$Config = '', [string]$UiChannel = '', [string]$OnNotGreen = '', [string]$OnSessions = '', [switch]$FullCheckConfig)
 $dir = Join-Path $PSScriptRoot ('runs\' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
 New-Item -ItemType Directory -Path $dir -Force | Out-Null
-$lines = @(('Kit=' + $Kit), ('KitSource=' + $KitSource), ('KitBranch=' + $KitBranch), ('ActionsFrom=' + $ActionsDir), ('OnNotGreen=' + $OnNotGreen), ('OnSessions=' + $OnSessions))
+$lines = @(('Kit=' + $Kit), ('KitSource=' + $KitSource), ('KitBranch=' + $KitBranch), ('ActionsFrom=' + $ActionsDir), ('OnNotGreen=' + $OnNotGreen), ('OnSessions=' + $OnSessions), ('FullCheckConfig=' + $FullCheckConfig))
 $items = @()
 if ($Kit) {
     foreach ($sub in @(Get-ChildItem -LiteralPath $Kit -Directory | Sort-Object Name)) { $lines += ('dir=' + $sub.Name) }
@@ -2533,6 +2533,138 @@ function Original-Save-ProcessWindows {
             $r = Invoke-Script -Sandbox $sb -Script 'nightly.ps1' -Arguments '-Install -At 03:00'
             Check ($r.ExitCode -eq 1) ("код возврата {0}, ждали 1" -f $r.ExitCode)
             Check (@($r.Output | Where-Object { $_ -match 'часы 02:00-05:00' }).Count -gt 0) 'нет объяснения про часы 02:00-05:00'
+        }
+    },
+    @{
+        Name = 'nightly-skip-when-active-run'
+        Text = 'ночной прогон отменяется на эту ночь, если локально уже идёт ручной прогон или активная операция (active-run.pid / deploy\operations), но не блокируется мёртвым маркером или update-gate и передаёт -FullCheckConfig'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name -Config @{ NightlyDeniedFrom = 0; NightlyDeniedTo = 0 }
+            $startedFlag = Join-Path $sb 'fake-started.txt'
+            $stub = @'
+param([string]$OnNotGreen = '', [string]$OnSessions = '', [switch]$FullUnitTests, [switch]$FullCheckConfig, [string]$ParentOperationId = '')
+[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'fake-started.txt'), ('FullUnitTests={0};FullCheckConfig={1}' -f $FullUnitTests, $FullCheckConfig))
+exit 0
+'@
+            [System.IO.File]::WriteAllText((Join-Path $sb 'run.ps1'), $stub, $utf8Bom)
+            $selfStart = (Get-Process -Id $PID).StartTime.ToString('o')
+
+            # 1) Живой локальный маркер active-run.<PID>.pid -> ночной отменён на эту ночь.
+            $runsDir = Join-Path $sb 'runs'
+            New-Item -ItemType Directory -Path $runsDir -Force | Out-Null
+            $markerPath = Join-Path $runsDir ('active-run.{0}.pid' -f $PID)
+            [System.IO.File]::WriteAllText($markerPath, ('run|20261211-050000|{0}|{1}' -f $PID, $selfStart), $utf8Bom)
+            $r1 = Invoke-Script -Sandbox $sb -Script 'nightly.ps1'
+            Check ($r1.ExitCode -eq 0 -and -not $r1.TimedOut) ("код возврата {0}, ждали 0" -f $r1.ExitCode)
+            Check ([string]::IsNullOrWhiteSpace($r1.Stderr)) ("stderr: " + ([string]$r1.Stderr).Trim())
+            Check (-not (Test-Path -LiteralPath $startedFlag)) 'при активном локальном маркере запустился run.ps1'
+            $last1 = Get-Content -LiteralPath (Join-Path $sb 'nightly\last.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+            Check ($last1.verdict -ceq 'NONE' -and -not $last1.runId -and $last1.mode -match 'Отменён' -and $last1.note -match '20261211-050000') ("неверный last.json при локальном маркере: " + ($last1 | ConvertTo-Json -Compress))
+
+            # 2) Живая локальная операция GitImport в deploy\active-run.<PID>.pid (без PublishOperations) -> ночной отменён.
+            Remove-Item -LiteralPath $markerPath -Force
+            $deployDir = Join-Path $sb 'deploy'
+            New-Item -ItemType Directory -Path $deployDir -Force | Out-Null
+            $deployMarkerPath = Join-Path $deployDir ('active-run.{0}.pid' -f $PID)
+            [System.IO.File]::WriteAllText($deployMarkerPath, ('GitImport|20261211-050400|{0}|{1}' -f $PID, $selfStart), $utf8Bom)
+            $r2a = Invoke-Script -Sandbox $sb -Script 'nightly.ps1'
+            Check ($r2a.ExitCode -eq 0 -and -not $r2a.TimedOut) ("код возврата {0}, ждали 0" -f $r2a.ExitCode)
+            Check ([string]::IsNullOrWhiteSpace($r2a.Stderr)) ("stderr: " + ([string]$r2a.Stderr).Trim())
+            Check (-not (Test-Path -LiteralPath $startedFlag)) 'при локальном маркере deploy\active-run.pid запустился run.ps1'
+            $last2a = Get-Content -LiteralPath (Join-Path $sb 'nightly\last.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+            Check ($last2a.verdict -ceq 'NONE' -and -not $last2a.runId -and $last2a.note -match 'GitImport') ("неверный last.json при deploy-маркере: " + ($last2a | ConvertTo-Json -Compress))
+
+            # 2б) Живая локальная операция GitImport в deploy\operations без finish -> ночной отменён.
+            Remove-Item -LiteralPath $deployMarkerPath -Force
+            $opDir = Join-Path $sb 'deploy\operations\20261211-050500-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+            New-Item -ItemType Directory -Path $opDir -Force | Out-Null
+            [System.IO.File]::WriteAllText((Join-Path $opDir '00000-start.json'), '{"operation":"GitImport","event":"start"}', (New-Object System.Text.UTF8Encoding($false)))
+            [System.IO.File]::WriteAllText((Join-Path $opDir 'pid.txt'), ('{0}|{1}' -f $PID, $selfStart), (New-Object System.Text.UTF8Encoding($false)))
+            $r2 = Invoke-Script -Sandbox $sb -Script 'nightly.ps1'
+            Check ($r2.ExitCode -eq 0 -and -not $r2.TimedOut) ("код возврата {0}, ждали 0" -f $r2.ExitCode)
+            Check ([string]::IsNullOrWhiteSpace($r2.Stderr)) ("stderr: " + ([string]$r2.Stderr).Trim())
+            Check (-not (Test-Path -LiteralPath $startedFlag)) 'при активной локальной операции GitImport запустился run.ps1'
+            $last2 = Get-Content -LiteralPath (Join-Path $sb 'nightly\last.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+            Check ($last2.verdict -ceq 'NONE' -and -not $last2.runId -and $last2.note -match 'GitImport') ("неверный last.json при GitImport: " + ($last2 | ConvertTo-Json -Compress))
+
+            # 3) Мёртвый маркер и неблокирующая операция update-gate не мешают ночному прогону; передаётся -FullCheckConfig.
+            Remove-Item -LiteralPath $opDir -Recurse -Force
+            [System.IO.File]::WriteAllText((Join-Path $runsDir 'active-run.999999.pid'), 'run|20261210-010000|999999|2000-01-01T00:00:00.0000000+03:00', $utf8Bom)
+            $updDir = Join-Path $sb 'deploy\operations\20261211-050600-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+            New-Item -ItemType Directory -Path $updDir -Force | Out-Null
+            [System.IO.File]::WriteAllText((Join-Path $updDir '00000-start.json'), '{"operation":"update-gate","event":"start"}', (New-Object System.Text.UTF8Encoding($false)))
+            [System.IO.File]::WriteAllText((Join-Path $updDir 'pid.txt'), ('{0}|{1}' -f $PID, $selfStart), (New-Object System.Text.UTF8Encoding($false)))
+            $r3 = Invoke-Script -Sandbox $sb -Script 'nightly.ps1'
+            Check ($r3.ExitCode -eq 0 -and -not $r3.TimedOut) ("код возврата {0}, ждали 0" -f $r3.ExitCode)
+            Check ([string]::IsNullOrWhiteSpace($r3.Stderr)) ("stderr: " + ([string]$r3.Stderr).Trim())
+            Check (Test-Path -LiteralPath $startedFlag) 'мёртвый маркер или update-gate заблокировали ночной прогон'
+            if (Test-Path -LiteralPath $startedFlag) {
+                $argsText = [System.IO.File]::ReadAllText($startedFlag, $utf8)
+                Check ($argsText -match 'FullUnitTests=True' -and $argsText -match 'FullCheckConfig=True') ("nightly.ps1 не передал флаги полного прогона: " + $argsText)
+            }
+        }
+    },
+    @{
+        Name = 'nightly-skip-when-remote-active-run'
+        Text = 'ночной прогон отменяется на эту ночь при свежей активной операции в ветке gate-runs (запуск с другого ПК), а устаревшую запись игнорирует'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name -Config @{
+                PublishOperations = $true
+                RunFilesRepo      = 'owner/private'
+                RunFilesBranch    = 'gate-runs'
+                NightlyDeniedFrom = 0
+                NightlyDeniedTo   = 0
+            }
+            $startedFlag = Join-Path $sb 'fake-started.txt'
+            [System.IO.File]::WriteAllText((Join-Path $sb 'run.ps1'), "[IO.File]::WriteAllText((Join-Path `$PSScriptRoot 'fake-started.txt'), 'ok'); exit 0", $utf8Bom)
+            $fakeGhDir = Join-Path $sb 'fake-github'
+            New-Item -ItemType Directory -Path $fakeGhDir -Force | Out-Null
+            $todayUtc = [DateTimeOffset]::UtcNow.ToString('yyyy-MM-dd')
+            $opId = '20261211-054132-abcdef0123456789abcdef0123456789'
+            $freshHb = [DateTimeOffset]::UtcNow.AddMinutes(-2).ToString('o')
+            $freshStatus = ('{"operation":"run","status":"running","run":"20261211-054133","title":"Самопроверка после загрузки","heartbeatAt":"' + $freshHb + '"}')
+            $env:CI_FAKE_GITHUB = $fakeGhDir
+            try {
+                $gh = New-GhContext -Repo 'owner/private' -Token ''
+                $seedChanges = New-Object System.Collections.Generic.List[object]
+                $seedChanges.Add([pscustomobject]@{ Path = ('operations/by-date/{0}/{1}.json' -f $todayUtc, $opId); Bytes = $utf8.GetBytes(('{"operationId":"' + $opId + '"}')) })
+                $seedChanges.Add([pscustomobject]@{ Path = ('operations/{0}/status.json' -f $opId); Bytes = $utf8.GetBytes($freshStatus) })
+                # Добавляем 12 более новых неблокирующих операций update-gate поверх активного прогона: поиск не должен их отсечь.
+                for ($n = 1; $n -le 12; $n++) {
+                    $newerId = ('20261211-0550{0:D2}-{1}' -f $n, ('1' * 32))
+                    $seedChanges.Add([pscustomobject]@{ Path = ('operations/by-date/{0}/{1}.json' -f $todayUtc, $newerId); Bytes = $utf8.GetBytes(('{"operationId":"' + $newerId + '"}')) })
+                    $seedChanges.Add([pscustomobject]@{ Path = ('operations/{0}/status.json' -f $newerId); Bytes = $utf8.GetBytes(('{"operation":"update-gate","status":"completed","heartbeatAt":"' + $freshHb + '"}')) })
+                }
+                $c1 = New-GhCommit -Gh $gh -Parent '' -Changes $seedChanges.ToArray() -Message 'active remote run'
+                Set-GhBranch -Gh $gh -Branch 'gate-runs' -Sha $c1 -Create
+            } finally { Remove-Item -Path 'env:CI_FAKE_GITHUB' -ErrorAction SilentlyContinue }
+
+            $r1 = Invoke-Script -Sandbox $sb -Script 'nightly.ps1'
+            Check ($r1.ExitCode -eq 0 -and -not $r1.TimedOut) ("код возврата {0}, ждали 0" -f $r1.ExitCode)
+            Check ([string]::IsNullOrWhiteSpace($r1.Stderr)) ("stderr: " + ([string]$r1.Stderr).Trim())
+            Check (-not (Test-Path -LiteralPath $startedFlag)) 'при свежей активной операции в gate-runs запустился run.ps1'
+            $last1 = Get-Content -LiteralPath (Join-Path $sb 'nightly\last.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+            Check ($last1.verdict -ceq 'NONE' -and -not $last1.runId -and $last1.note -match '20261211-054133' -and $last1.note -match 'run') ("неверный last.json при удалённом прогоне: " + ($last1 | ConvertTo-Json -Compress))
+
+            # Устаревший heartbeat (-45 мин) не блокирует ночной прогон.
+            $staleHb = [DateTimeOffset]::UtcNow.AddMinutes(-45).ToString('o')
+            $staleStatus = ('{"operation":"run","status":"running","run":"20261211-054133","title":"Самопроверка после загрузки","heartbeatAt":"' + $staleHb + '"}')
+            $env:CI_FAKE_GITHUB = $fakeGhDir
+            try {
+                $gh = New-GhContext -Repo 'owner/private' -Token ''
+                $head = (Get-GhHead -Gh $gh -Branch 'gate-runs').Sha
+                $c2 = New-GhCommit -Gh $gh -Parent $head -Changes @(
+                    [pscustomobject]@{ Path = ('operations/{0}/status.json' -f $opId); Bytes = $utf8.GetBytes($staleStatus) }
+                ) -Message 'stale remote run'
+                Set-GhBranch -Gh $gh -Branch 'gate-runs' -Sha $c2
+            } finally { Remove-Item -Path 'env:CI_FAKE_GITHUB' -ErrorAction SilentlyContinue }
+
+            $r2 = Invoke-Script -Sandbox $sb -Script 'nightly.ps1'
+            Check ($r2.ExitCode -eq 0 -and -not $r2.TimedOut) ("код возврата {0}, ждали 0" -f $r2.ExitCode)
+            Check ([string]::IsNullOrWhiteSpace($r2.Stderr)) ("stderr: " + ([string]$r2.Stderr).Trim())
+            Check (Test-Path -LiteralPath $startedFlag) 'устаревшая запись в gate-runs заблокировала ночной прогон'
         }
     },
     @{
@@ -7767,6 +7899,7 @@ $card.use = 'Отключена'
                 $stub = [System.IO.File]::ReadAllText((Join-Path $runs[0].FullName 'stub.txt'), $utf8)
                 Check ($stub -match 'dir=Доработки' -and $stub -match ('KitSource=git owner/ext@' + $merged.Substring(0, 7))) ("ночью гейт загружал не то: " + $stub)
                 Check ($stub -match 'OnNotGreen=Keep' -and $stub -match 'OnSessions=Continue') ("ночной прогон из git не без вопросов: " + $stub)
+                Check ($stub -match 'FullCheckConfig=True') ("ночной прогон из git не передал -FullCheckConfig: " + $stub)
             }
             $lastFile = Join-Path $sb 'nightly\last.json'
             Check (Test-Path -LiteralPath $lastFile) 'нет nightly\last.json'
@@ -7793,6 +7926,7 @@ $card.use = 'Отключена'
                 $lastAsIs = Get-Content -LiteralPath $lastFile -Raw -Encoding UTF8 | ConvertFrom-Json
                 Check ($lastAsIs.mode -eq 'Текущее состояние базы' -and -not $lastAsIs.commit) 'прежний коммит показан для прогона текущего состояния'
                 Check ($stub2 -match '(?m)^Kit=\s*$' -and $stub2 -notmatch 'dir=') ("второй ночью грузился комплект, ждали «как есть»: " + $stub2)
+                Check ($stub2 -match 'FullCheckConfig=True') ("второй ночной прогон «как есть» не передал -FullCheckConfig: " + $stub2)
             }
             $importFile = Join-Path $sb 'git\ext\last-import.json'
             if (Test-Path -LiteralPath $importFile) {
