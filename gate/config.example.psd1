@@ -240,7 +240,9 @@
     InboxDir = 'inbox'
 
     # Автоматическое обновление типовой конфигурации (deploy.ps1 -ErpUpdateTemp / -ErpUpdateProd, меню x и y).
-    # Комплекты складываются в подпапки <ErpUpdatesDir>\<версия>\ (1cv8.cfu / 1cv8.cf, ext\*.cfe, update.json).
+    # Комплекты складываются в подпапки <ErpUpdatesDir>\<версия>\: достаточно положить скачанный .zip с сайта 1С
+    # (полный дистрибутив или обновление), распакованное содержимое с 1cv8.efd или готовые 1cv8.cfu / 1cv8.cf;
+    # при необходимости — подпапка ext\ с адаптированными .cfe и необязательный update.json.
     ErpUpdatesDir               = 'erp-updates'
     ErpUpdateBackupDir          = ''   # каталог резервных копий *.bak рабочей БД для проверки свежести
     ErpUpdateBackupMaxAgeHours  = 4    # максимальный возраст резервной копии, часов

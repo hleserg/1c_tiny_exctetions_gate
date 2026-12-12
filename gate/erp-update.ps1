@@ -4,6 +4,442 @@
 # Connect-ClusterAgent, Set-GateSessionLock, Set-GateJobsLock, Restore-GateLocks, Clear-ProdLocks,
 # Wait-ProdWarnLock, Test-ProdPlainLogin, Invoke-GitTypical, Invoke-GitExport, Invoke-GitProdSnapshot).
 
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+function Read-ExactStreamBytes {
+    param([System.IO.Stream]$Stream, [int]$Count)
+    $buf = New-Object byte[] $Count
+    $offset = 0
+    while ($offset -lt $Count) {
+        $read = $Stream.Read($buf, $offset, $Count - $offset)
+        if ($read -le 0) {
+            throw ("Неожиданный конец потока 1cv8.efd (прочитано {0} из {1} байт)." -f $offset, $Count)
+        }
+        $offset += $read
+    }
+    return , $buf
+}
+
+function Get-ErpEfdToc {
+    param([System.IO.Stream]$Stream)
+    $head = Read-ExactStreamBytes -Stream $Stream -Count 8
+    $ver = [System.BitConverter]::ToUInt32($head, 0)
+    if ($ver -ne 1) {
+        throw ("Неподдерживаемая версия контейнера 1cv8.efd: {0} (ожидалась 1)." -f $ver)
+    }
+    $nLangs = [System.BitConverter]::ToUInt32($head, 4)
+    for ($i = [uint32]0; $i -lt $nLangs; $i++) {
+        $bLenBytes = Read-ExactStreamBytes -Stream $Stream -Count 4
+        $bLen = [System.BitConverter]::ToUInt32($bLenBytes, 0)
+        if ($bLen -lt 4) { throw ("Некорректный заголовок локализации в 1cv8.efd (длина {0})." -f $bLen) }
+        if ($bLen -gt 4) { $null = Read-ExactStreamBytes -Stream $Stream -Count ([int]($bLen - 4)) }
+    }
+    $nFilesBytes = Read-ExactStreamBytes -Stream $Stream -Count 4
+    $nFiles = [System.BitConverter]::ToUInt32($nFilesBytes, 0)
+    $entries = New-Object System.Collections.Generic.List[object]
+    $detectedVersion = ''
+    for ($i = [uint32]0; $i -lt $nFiles; $i++) {
+        $eLenBytes = Read-ExactStreamBytes -Stream $Stream -Count 4
+        $eLen = [System.BitConverter]::ToUInt32($eLenBytes, 0)
+        if ($eLen -lt 24) { throw ("Некорректная запись файла в 1cv8.efd (длина {0})." -f $eLen) }
+        $eBody = Read-ExactStreamBytes -Stream $Stream -Count ([int]($eLen - 4))
+        $pLen = [System.BitConverter]::ToUInt32($eBody, 0)
+        $pBytes = [int]($pLen * 2)
+        $relPath = [System.Text.Encoding]::Unicode.GetString($eBody, 4, $pBytes)
+        $metaPos = 4 + $pBytes
+        $rem = $eBody.Length - $metaPos
+        if ($rem -eq 16) {
+            $off = [uint64]([System.BitConverter]::ToUInt32($eBody, $metaPos + 8))
+            $sz = [uint64]([System.BitConverter]::ToUInt32($eBody, $metaPos + 12))
+        }
+        elseif ($rem -eq 24) {
+            $off = [System.BitConverter]::ToUInt64($eBody, $metaPos + 8)
+            $sz = [System.BitConverter]::ToUInt64($eBody, $metaPos + 16)
+        }
+        else {
+            throw ("Неожиданный размер метаданных записи «{0}» в 1cv8.efd: {1} байт." -f $relPath, $rem)
+        }
+        $fileName = [System.IO.Path]::GetFileName($relPath)
+        if (-not $detectedVersion -and $relPath -match '(?:^|\\)(\d+_\d+_\d+_\d+)(?:\\|$)') {
+            $detectedVersion = $Matches[1].Replace('_', '.')
+        }
+        $entries.Add([pscustomobject]@{
+            RelPath  = $relPath
+            FileName = $fileName
+            Offset   = $off
+            Size     = $sz
+        })
+    }
+    return [pscustomobject]@{
+        Version         = $ver
+        DetectedVersion = $detectedVersion
+        Entries         = $entries.ToArray()
+    }
+}
+
+function Expand-ErpEfdStream {
+    param(
+        [System.IO.Stream]$EfdStream,
+        [string]$OutDir,
+        [string]$Title = 'Распаковать дистрибутив 1С'
+    )
+    if (-not (Test-Path -LiteralPath $OutDir)) { New-Item -ItemType Directory -Path $OutDir -Force | Out-Null }
+    $hasStop = ($null -ne (Get-Command -Name 'Test-UiStop' -CommandType Function -ErrorAction SilentlyContinue))
+    $hasProgress = ($null -ne (Get-Command -Name 'Write-UiProgress' -CommandType Function -ErrorAction SilentlyContinue))
+    $hasComplete = ($null -ne (Get-Command -Name 'Complete-UiProgress' -CommandType Function -ErrorAction SilentlyContinue))
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    $deflate = New-Object System.IO.Compression.DeflateStream($EfdStream, [System.IO.Compression.CompressionMode]::Decompress, $true)
+    try {
+        $toc = Get-ErpEfdToc -Stream $deflate
+        $wanted = @($toc.Entries | Where-Object {
+            $_.FileName -imatch '\.(?:cf|cfu)$' -or $_.FileName -ieq 'UpdInfo.txt'
+        } | Sort-Object Offset)
+        if ($wanted.Count -eq 0) {
+            throw 'В контейнере 1cv8.efd не найдено файлов .cf, .cfu или UpdInfo.txt.'
+        }
+
+        [uint64]$maxEnd = 0
+        foreach ($w in $wanted) {
+            [uint64]$endPos = $w.Offset + $w.Size
+            if ($endPos -gt $maxEnd) { $maxEnd = $endPos }
+        }
+        $totalMB = [Math]::Max(1, [int][Math]::Ceiling([double]$maxEnd / 1MB))
+        $chunkSize = 1048576
+        $buf = New-Object byte[] $chunkSize
+        [uint64]$curOffset = 0
+        $nextUiSec = 0.0
+
+        $result = [ordered]@{
+            CfuPath         = ''
+            CfPath          = ''
+            UpdInfoPath     = ''
+            DetectedVersion = $toc.DetectedVersion
+            ExtractedFiles  = @()
+        }
+        $extractedList = New-Object System.Collections.Generic.List[string]
+
+        foreach ($entry in $wanted) {
+            if ($entry.Offset -lt $curOffset) {
+                throw ("Перекрытие смещений в 1cv8.efd на файле {0}." -f $entry.FileName)
+            }
+            # Пропускаем промежуточные файлы (включая документацию) в памяти без записи на диск.
+            [uint64]$skipLeft = $entry.Offset - $curOffset
+            while ($skipLeft -gt 0) {
+                if ($hasStop) { Test-UiStop }
+                $toRead = if ($skipLeft -gt [uint64]$chunkSize) { $chunkSize } else { [int]$skipLeft }
+                $read = $deflate.Read($buf, 0, $toRead)
+                if ($read -le 0) { throw ("Неожиданный конец 1cv8.efd при переходе к {0}." -f $entry.FileName) }
+                $skipLeft -= [uint64]$read
+                $curOffset += [uint64]$read
+                if ($hasProgress -and $watch.Elapsed.TotalSeconds -ge $nextUiSec) {
+                    $nextUiSec = $watch.Elapsed.TotalSeconds + 0.25
+                    $doneMB = [Math]::Min($totalMB, [int]([double]$curOffset / 1MB))
+                    Write-UiProgress -Title $Title -Elapsed $watch.Elapsed.TotalSeconds -Expected 0 -Done $doneMB -Total $totalMB -Detail ("переход к {0} ({1}/{2} МБ)" -f $entry.FileName, $doneMB, $totalMB)
+                }
+            }
+
+            $destPath = Join-Path $OutDir $entry.FileName
+            $tmpPath = $destPath + '.tmp'
+            if (Test-Path -LiteralPath $tmpPath) { Remove-Item -LiteralPath $tmpPath -Force }
+            $fs = [System.IO.File]::Create($tmpPath)
+            try {
+                [uint64]$left = $entry.Size
+                while ($left -gt 0) {
+                    if ($hasStop) { Test-UiStop }
+                    $toRead = if ($left -gt [uint64]$chunkSize) { $chunkSize } else { [int]$left }
+                    $read = $deflate.Read($buf, 0, $toRead)
+                    if ($read -le 0) { throw ("Неожиданный конец 1cv8.efd при извлечении {0}." -f $entry.FileName) }
+                    $fs.Write($buf, 0, $read)
+                    $left -= [uint64]$read
+                    $curOffset += [uint64]$read
+                    if ($hasProgress -and $watch.Elapsed.TotalSeconds -ge $nextUiSec) {
+                        $nextUiSec = $watch.Elapsed.TotalSeconds + 0.25
+                        $doneMB = [Math]::Min($totalMB, [int]([double]$curOffset / 1MB))
+                        Write-UiProgress -Title $Title -Elapsed $watch.Elapsed.TotalSeconds -Expected 0 -Done $doneMB -Total $totalMB -Detail ("{0} ({1}/{2} МБ)" -f $entry.FileName, $doneMB, $totalMB)
+                    }
+                }
+            }
+            catch {
+                $fs.Dispose()
+                if (Test-Path -LiteralPath $tmpPath) { Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue }
+                throw
+            }
+            $fs.Dispose()
+            $writtenLen = [uint64](Get-Item -LiteralPath $tmpPath).Length
+            if ($writtenLen -ne $entry.Size) {
+                Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
+                throw ("Размер извлечённого файла {0} ({1}) не совпал с заголовком 1cv8.efd ({2})." -f $entry.FileName, $writtenLen, $entry.Size)
+            }
+            if (Test-Path -LiteralPath $destPath) { Remove-Item -LiteralPath $destPath -Force }
+            Move-Item -LiteralPath $tmpPath -Destination $destPath -Force
+            $extractedList.Add($destPath)
+            if ($entry.FileName -ieq 'UpdInfo.txt') { $result.UpdInfoPath = $destPath }
+            elseif ($entry.FileName -imatch '\.cfu$') { if (-not $result.CfuPath -or $entry.FileName -ieq '1cv8.cfu') { $result.CfuPath = $destPath } }
+            elseif ($entry.FileName -imatch '\.cf$') { if (-not $result.CfPath -or $entry.FileName -ieq '1cv8.cf') { $result.CfPath = $destPath } }
+        }
+        $result.ExtractedFiles = $extractedList.ToArray()
+        return (New-Object -TypeName psobject -Property $result)
+    }
+    finally {
+        $deflate.Dispose()
+        if ($hasComplete) { Complete-UiProgress }
+    }
+}
+
+function Get-ErpDistSourceInfo {
+    param([string]$Path)
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+    $fi = Get-Item -LiteralPath $Path
+    $ext = $fi.Extension.ToLowerInvariant()
+    $sig = "{0}|{1}|{2}" -f $fi.Name, $fi.Length, $fi.LastWriteTimeUtc.ToString('o')
+    if ($ext -eq '.efd') {
+        $hint = 'unknown'
+        $detectedVer = ''
+        $fs = [System.IO.File]::OpenRead($Path)
+        try {
+            $ds = New-Object System.IO.Compression.DeflateStream($fs, [System.IO.Compression.CompressionMode]::Decompress, $true)
+            try {
+                $toc = Get-ErpEfdToc -Stream $ds
+                $detectedVer = $toc.DetectedVersion
+                if (@($toc.Entries | Where-Object { $_.FileName -imatch '\.cfu$' }).Count -gt 0) { $hint = 'cfu' }
+                elseif (@($toc.Entries | Where-Object { $_.FileName -imatch '\.cf$' }).Count -gt 0) { $hint = 'cf' }
+            }
+            finally { $ds.Dispose() }
+        }
+        catch {
+            return $null
+        }
+        finally { $fs.Dispose() }
+        return [pscustomobject]@{
+            Kind            = 'efd'
+            Path            = $fi.FullName
+            Name            = $fi.Name
+            Size            = $fi.Length
+            Signature       = $sig
+            EntryName       = ''
+            HintKind        = $hint
+            DetectedVersion = $detectedVer
+        }
+    }
+    if ($ext -eq '.zip') {
+        $zip = $null
+        try {
+            $zip = [System.IO.Compression.ZipFile]::OpenRead($Path)
+            $efdEntry = $zip.Entries | Where-Object { $_.Name -ieq '1cv8.efd' } | Select-Object -First 1
+            if ($null -ne $efdEntry) {
+                $hint = 'unknown'
+                if ($fi.Name -imatch 'updsetup') { $hint = 'cfu' }
+                elseif ($fi.Name -imatch 'setup1c') { $hint = 'cf' }
+                $detectedVer = ''
+                try {
+                    $es = $efdEntry.Open()
+                    try {
+                        $ds = New-Object System.IO.Compression.DeflateStream($es, [System.IO.Compression.CompressionMode]::Decompress, $true)
+                        try {
+                            $toc = Get-ErpEfdToc -Stream $ds
+                            $detectedVer = $toc.DetectedVersion
+                            if (@($toc.Entries | Where-Object { $_.FileName -imatch '\.cfu$' }).Count -gt 0) { $hint = 'cfu' }
+                            elseif (@($toc.Entries | Where-Object { $_.FileName -imatch '\.cf$' }).Count -gt 0) { $hint = 'cf' }
+                        }
+                        finally { $ds.Dispose() }
+                    }
+                    finally { $es.Dispose() }
+                }
+                catch { }
+                return [pscustomobject]@{
+                    Kind            = 'zip-efd'
+                    Path            = $fi.FullName
+                    Name            = $fi.Name
+                    Size            = $fi.Length
+                    Signature       = $sig
+                    EntryName       = $efdEntry.FullName
+                    HintKind        = $hint
+                    DetectedVersion = $detectedVer
+                }
+            }
+            $directEntries = @($zip.Entries | Where-Object { $_.Name -imatch '\.(?:cf|cfu)$' })
+            if ($directEntries.Count -gt 0) {
+                $hint = if (@($directEntries | Where-Object { $_.Name -imatch '\.cfu$' }).Count -gt 0) { 'cfu' } else { 'cf' }
+                return [pscustomobject]@{
+                    Kind            = 'zip-direct'
+                    Path            = $fi.FullName
+                    Name            = $fi.Name
+                    Size            = $fi.Length
+                    Signature       = $sig
+                    EntryName       = ''
+                    HintKind        = $hint
+                    DetectedVersion = ''
+                }
+            }
+            return $null
+        }
+        catch {
+            return $null
+        }
+        finally {
+            if ($null -ne $zip) { $zip.Dispose() }
+        }
+    }
+    return $null
+}
+
+function Expand-ErpSingleDistSource {
+    param($Source, [string]$OutDir)
+    $title = "Распаковать дистрибутив 1С ({0})" -f $Source.Name
+    if (Get-Command -Name 'Write-Line' -CommandType Function -ErrorAction SilentlyContinue) {
+        Write-Line ("  Распаковываю дистрибутив {0} в {1}..." -f $Source.Name, $OutDir) 'Cyan'
+    }
+    if ($Source.Kind -eq 'efd') {
+        $fs = [System.IO.File]::OpenRead($Source.Path)
+        try { return (Expand-ErpEfdStream -EfdStream $fs -OutDir $OutDir -Title $title) }
+        finally { $fs.Dispose() }
+    }
+    if ($Source.Kind -eq 'zip-efd') {
+        $zip = [System.IO.Compression.ZipFile]::OpenRead($Source.Path)
+        try {
+            $entry = $zip.GetEntry($Source.EntryName)
+            if ($null -eq $entry) { throw ("В архиве {0} не найдена запись {1}." -f $Source.Path, $Source.EntryName) }
+            $es = $entry.Open()
+            try { return (Expand-ErpEfdStream -EfdStream $es -OutDir $OutDir -Title $title) }
+            finally { $es.Dispose() }
+        }
+        finally { $zip.Dispose() }
+    }
+    if ($Source.Kind -eq 'zip-direct') {
+        if (-not (Test-Path -LiteralPath $OutDir)) { New-Item -ItemType Directory -Path $OutDir -Force | Out-Null }
+        $zip = [System.IO.Compression.ZipFile]::OpenRead($Source.Path)
+        try {
+            $cfu = ''; $cf = ''; $upd = ''
+            $extracted = New-Object System.Collections.Generic.List[string]
+            foreach ($e in @($zip.Entries | Where-Object { $_.Name -imatch '\.(?:cf|cfu)$' -or $_.Name -ieq 'UpdInfo.txt' })) {
+                $dest = Join-Path $OutDir $e.Name
+                $tmp = $dest + '.tmp'
+                if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force }
+                [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, $tmp, $true)
+                if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Force }
+                Move-Item -LiteralPath $tmp -Destination $dest -Force
+                $extracted.Add($dest)
+                if ($e.Name -ieq 'UpdInfo.txt') { $upd = $dest }
+                elseif ($e.Name -imatch '\.cfu$') { if (-not $cfu -or $e.Name -ieq '1cv8.cfu') { $cfu = $dest } }
+                elseif ($e.Name -imatch '\.cf$') { if (-not $cf -or $e.Name -ieq '1cv8.cf') { $cf = $dest } }
+            }
+            return [pscustomobject]@{
+                CfuPath         = $cfu
+                CfPath          = $cf
+                UpdInfoPath     = $upd
+                DetectedVersion = ''
+                ExtractedFiles  = $extracted.ToArray()
+            }
+        }
+        finally { $zip.Dispose() }
+    }
+    throw ("Неизвестный тип источника дистрибутива: {0}" -f $Source.Kind)
+}
+
+function Read-ErpExtractManifest {
+    param([string]$ExtractDir)
+    $path = Join-Path $ExtractDir 'manifest.json'
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return @{} }
+    try {
+        $raw = [System.IO.File]::ReadAllText($path, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF)
+        $obj = $raw | ConvertFrom-Json
+        $map = @{}
+        if ($null -ne $obj -and $null -ne $obj.PSObject.Properties['sources']) {
+            foreach ($p in $obj.sources.PSObject.Properties) {
+                $map[$p.Name] = $p.Value
+            }
+        }
+        return $map
+    }
+    catch { return @{} }
+}
+
+function Save-ErpExtractManifest {
+    param([string]$ExtractDir, [hashtable]$SourcesMap)
+    if (-not (Test-Path -LiteralPath $ExtractDir)) { New-Item -ItemType Directory -Path $ExtractDir -Force | Out-Null }
+    $path = Join-Path $ExtractDir 'manifest.json'
+    $payload = [ordered]@{ sources = $SourcesMap }
+    $enc = New-Object System.Text.UTF8Encoding($true)
+    [System.IO.File]::WriteAllText($path, (ConvertTo-Json -InputObject $payload -Depth 6), $enc)
+}
+
+function Expand-ErpUpdateKitSources {
+    param($Kit, [string]$CurrentVersion = '')
+    if ($null -eq $Kit) { throw 'Комплект обновления не задан.' }
+    if ($Kit.ConfiguredFile -and (Test-Path -LiteralPath $Kit.ConfiguredFile -PathType Leaf)) { return $Kit }
+    $sources = @($Kit.DistSources)
+    if ($sources.Count -eq 0) { return $Kit }
+
+    $extractDir = Join-Path $Kit.Dir '.extracted'
+    $manifest = Read-ErpExtractManifest -ExtractDir $extractDir
+    $manifestChanged = $false
+
+    # Вспомогательная проверка: достаточно ли уже извлечённых файлов для CurrentVersion.
+    $isReadyForVersion = {
+        if ($Kit.CfuPath -and (Test-Path -LiteralPath $Kit.CfuPath -PathType Leaf)) {
+            $fromList = @($Kit.UpdInfoFromVersions)
+            if (-not $CurrentVersion -or $fromList.Count -eq 0 -or ($fromList -contains $CurrentVersion)) { return $true }
+        }
+        if ($Kit.CfPath -and (Test-Path -LiteralPath $Kit.CfPath -PathType Leaf)) {
+            if (-not $Kit.CfuPath) { return $true }
+            $fromList = @($Kit.UpdInfoFromVersions)
+            if ($CurrentVersion -and $fromList.Count -gt 0 -and ($fromList -notcontains $CurrentVersion)) { return $true }
+        }
+        return $false
+    }
+
+    # Сначала применяем валидный кэш .extracted для всех источников.
+    foreach ($src in $sources) {
+        if ($manifest.ContainsKey($src.Signature)) {
+            $cached = $manifest[$src.Signature]
+            $cCfu = [string](Get-JsonValue $cached 'cfuPath' '')
+            $cCf = [string](Get-JsonValue $cached 'cfPath' '')
+            $cUpd = [string](Get-JsonValue $cached 'updInfoPath' '')
+            if ($cCfu -and (Test-Path -LiteralPath $cCfu -PathType Leaf) -and -not $Kit.CfuPath) { $Kit.CfuPath = $cCfu }
+            if ($cCf -and (Test-Path -LiteralPath $cCf -PathType Leaf) -and -not $Kit.CfPath) { $Kit.CfPath = $cCf }
+            if ($cUpd -and (Test-Path -LiteralPath $cUpd -PathType Leaf) -and @($Kit.UpdInfoFromVersions).Count -eq 0) {
+                $ui = Read-ErpUpdInfo $cUpd
+                $Kit.UpdInfoFromVersions = $ui.FromVersions
+            }
+        }
+    }
+    if (& $isReadyForVersion) { return $Kit }
+
+    # Порядок распаковки: сначала cfu (updsetup — меньше), затем unknown, затем cf (setup1c — полный).
+    $orderedSources = @($sources | Sort-Object @{ Expression = {
+        if ($_.HintKind -eq 'cfu') { 0 } elseif ($_.HintKind -eq 'unknown') { 1 } else { 2 }
+    } }, Size)
+
+    foreach ($src in $orderedSources) {
+        if (& $isReadyForVersion) { break }
+        if ($manifest.ContainsKey($src.Signature)) {
+            $cached = $manifest[$src.Signature]
+            $cCfu = [string](Get-JsonValue $cached 'cfuPath' '')
+            $cCf = [string](Get-JsonValue $cached 'cfPath' '')
+            $cacheOk = (($cCfu -and (Test-Path -LiteralPath $cCfu -PathType Leaf)) -or ($cCf -and (Test-Path -LiteralPath $cCf -PathType Leaf)))
+            if ($cacheOk) { continue }
+        }
+        $extRes = Expand-ErpSingleDistSource -Source $src -OutDir $extractDir
+        if ($extRes.CfuPath) { $Kit.CfuPath = $extRes.CfuPath }
+        if ($extRes.CfPath) { $Kit.CfPath = $extRes.CfPath }
+        if ($extRes.UpdInfoPath) {
+            $ui = Read-ErpUpdInfo $extRes.UpdInfoPath
+            $Kit.UpdInfoFromVersions = $ui.FromVersions
+        }
+        $manifest[$src.Signature] = [ordered]@{
+            sourceName  = $src.Name
+            cfuPath     = $extRes.CfuPath
+            cfPath      = $extRes.CfPath
+            updInfoPath = $extRes.UpdInfoPath
+            extractedAt = (Get-Date).ToString('yyyy-MM-ddTHH:mm:ss')
+        }
+        $manifestChanged = $true
+    }
+    if ($manifestChanged) { Save-ErpExtractManifest -ExtractDir $extractDir -SourcesMap $manifest }
+    return $Kit
+}
+
 function Get-ErpUpdateRootDir {
     param([hashtable]$Settings = $cfg)
     $rel = [string](Get-Setting $Settings 'ErpUpdatesDir' 'erp-updates')
@@ -47,7 +483,7 @@ function Get-ErpUpdateKits {
     param([string]$RootDir)
     $kits = New-Object System.Collections.Generic.List[object]
     if (-not $RootDir -or -not (Test-Path -LiteralPath $RootDir -PathType Container)) {
-        return , $kits.ToArray()
+        return @()
     }
     $dirs = @(Get-ChildItem -LiteralPath $RootDir -Directory -ErrorAction SilentlyContinue | Sort-Object Name)
     foreach ($dir in $dirs) {
@@ -62,11 +498,21 @@ function Get-ErpUpdateKits {
                 $meta = $null
             }
         }
-        $updInfo = Read-ErpUpdInfo (Join-Path $dir.FullName 'UpdInfo.txt')
-        $targetVersion = ''
-        if ($null -ne $meta) { $targetVersion = [string](Get-JsonValue $meta 'targetVersion' '') }
-        if (-not $targetVersion -and $updInfo.Version) { $targetVersion = [string]$updInfo.Version }
-        if (-not $targetVersion) { $targetVersion = $dir.Name }
+        $searchDirs = New-Object System.Collections.Generic.List[string]
+        $searchDirs.Add($dir.FullName)
+        foreach ($subDir in @(Get-ChildItem -LiteralPath $dir.FullName -Directory -ErrorAction SilentlyContinue | Sort-Object Name)) {
+            if ($subDir.Name -ieq 'ext' -or $subDir.Name -ieq '.extracted') { continue }
+            $searchDirs.Add($subDir.FullName)
+        }
+
+        $updInfoPath = Join-Path $dir.FullName 'UpdInfo.txt'
+        if (-not (Test-Path -LiteralPath $updInfoPath -PathType Leaf)) {
+            foreach ($sd in $searchDirs) {
+                $candUpd = Join-Path $sd 'UpdInfo.txt'
+                if (Test-Path -LiteralPath $candUpd -PathType Leaf) { $updInfoPath = $candUpd; break }
+            }
+        }
+        $updInfo = Read-ErpUpdInfo $updInfoPath
 
         $configuredFile = ''
         if ($null -ne $meta) {
@@ -77,26 +523,70 @@ function Get-ErpUpdateKits {
         }
 
         $cfuPath = ''
-        $defaultCfu = Join-Path $dir.FullName '1cv8.cfu'
-        if (Test-Path -LiteralPath $defaultCfu -PathType Leaf) {
-            $cfuPath = $defaultCfu
-        }
-        else {
-            $firstCfu = @(Get-ChildItem -LiteralPath $dir.FullName -Filter '*.cfu' -File -ErrorAction SilentlyContinue | Sort-Object Name | Select-Object -First 1)
-            if ($firstCfu.Count -gt 0) { $cfuPath = $firstCfu[0].FullName }
-        }
-
         $cfPath = ''
-        $defaultCf = Join-Path $dir.FullName '1cv8.cf'
-        if (Test-Path -LiteralPath $defaultCf -PathType Leaf) {
-            $cfPath = $defaultCf
-        }
-        else {
-            $firstCf = @(Get-ChildItem -LiteralPath $dir.FullName -Filter '*.cf' -File -ErrorAction SilentlyContinue | Sort-Object Name | Select-Object -First 1)
-            if ($firstCf.Count -gt 0) { $cfPath = $firstCf[0].FullName }
+        foreach ($sd in $searchDirs) {
+            if (-not $cfuPath) {
+                $defaultCfu = Join-Path $sd '1cv8.cfu'
+                if (Test-Path -LiteralPath $defaultCfu -PathType Leaf) { $cfuPath = $defaultCfu }
+                else {
+                    $firstCfu = @(Get-ChildItem -LiteralPath $sd -Filter '*.cfu' -File -ErrorAction SilentlyContinue | Sort-Object Name | Select-Object -First 1)
+                    if ($firstCfu.Count -gt 0) { $cfuPath = $firstCfu[0].FullName }
+                }
+            }
+            if (-not $cfPath) {
+                $defaultCf = Join-Path $sd '1cv8.cf'
+                if (Test-Path -LiteralPath $defaultCf -PathType Leaf) { $cfPath = $defaultCf }
+                else {
+                    $firstCf = @(Get-ChildItem -LiteralPath $sd -Filter '*.cf' -File -ErrorAction SilentlyContinue | Sort-Object Name | Select-Object -First 1)
+                    if ($firstCf.Count -gt 0) { $cfPath = $firstCf[0].FullName }
+                }
+            }
         }
 
-        if (-not $configuredFile -and -not $cfuPath -and -not $cfPath) { continue }
+        $distSources = New-Object System.Collections.Generic.List[object]
+        $detectedDistVer = ''
+        foreach ($sd in $searchDirs) {
+            foreach ($cand in @(Get-ChildItem -LiteralPath $sd -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -imatch '^\.(?:efd|zip)$' } | Sort-Object Name)) {
+                $info = Get-ErpDistSourceInfo -Path $cand.FullName
+                if ($null -ne $info) {
+                    $distSources.Add($info)
+                    if (-not $detectedDistVer -and $info.DetectedVersion) { $detectedDistVer = $info.DetectedVersion }
+                }
+            }
+        }
+
+        # Проверяем валидный кэш .extracted (если дистрибутив уже распаковывался ранее).
+        $extractDir = Join-Path $dir.FullName '.extracted'
+        if ($distSources.Count -gt 0 -and (Test-Path -LiteralPath $extractDir -PathType Container)) {
+            $manifest = Read-ErpExtractManifest -ExtractDir $extractDir
+            foreach ($src in $distSources) {
+                if ($manifest.ContainsKey($src.Signature)) {
+                    $cached = $manifest[$src.Signature]
+                    $cCfu = [string](Get-JsonValue $cached 'cfuPath' '')
+                    $cCf = [string](Get-JsonValue $cached 'cfPath' '')
+                    $cUpd = [string](Get-JsonValue $cached 'updInfoPath' '')
+                    if (-not $cfuPath -and $cCfu -and (Test-Path -LiteralPath $cCfu -PathType Leaf)) { $cfuPath = $cCfu }
+                    if (-not $cfPath -and $cCf -and (Test-Path -LiteralPath $cCf -PathType Leaf)) { $cfPath = $cCf }
+                    if ($updInfo.FromVersions.Count -eq 0 -and $cUpd -and (Test-Path -LiteralPath $cUpd -PathType Leaf)) {
+                        $updInfo = Read-ErpUpdInfo $cUpd
+                    }
+                }
+            }
+        }
+
+        $targetVersion = ''
+        if ($null -ne $meta) { $targetVersion = [string](Get-JsonValue $meta 'targetVersion' '') }
+        if (-not $targetVersion -and $updInfo.Version) { $targetVersion = [string]$updInfo.Version }
+        if (-not $targetVersion -and $detectedDistVer) { $targetVersion = $detectedDistVer }
+        if (-not $targetVersion) { $targetVersion = $dir.Name }
+
+        if (-not $configuredFile -and -not $cfuPath -and -not $cfPath -and $distSources.Count -eq 0) { continue }
+
+        $sourceSummary = if ($cfuPath -and $cfPath) { '.cfu + .cf' }
+            elseif ($cfuPath) { '.cfu' }
+            elseif ($cfPath) { '.cf' }
+            elseif ($distSources.Count -gt 0) { 'дистрибутив 1С: ' + ((@($distSources | ForEach-Object { $_.Name })) -join ', ') }
+            else { [System.IO.Path]::GetFileName($configuredFile) }
 
         $extItems = New-Object System.Collections.Generic.List[object]
         $extDir = Join-Path $dir.FullName 'ext'
@@ -130,6 +620,8 @@ function Get-ErpUpdateKits {
             ConfiguredFile      = $configuredFile
             CfuPath             = $cfuPath
             CfPath              = $cfPath
+            DistSources         = $distSources.ToArray()
+            SourceSummary       = $sourceSummary
             ExtItems            = $extItems.ToArray()
             ExtensionsBranch    = $extBranch
             ExtensionsPr        = $extPr
@@ -138,7 +630,7 @@ function Get-ErpUpdateKits {
             ConfigJson          = $meta
         })
     }
-    return , $kits.ToArray()
+    return $kits.ToArray()
 }
 
 function Select-ErpUpdateKitFile {
@@ -682,7 +1174,7 @@ function Select-ErpKitInteractive {
     param([object[]]$Kits, [string]$KitName, [string]$Header)
     if (@($Kits).Count -eq 0) {
         $dir = Get-ErpUpdateRootDir
-        throw ("В каталоге комплектов {0} не найдено ни одной папки с файлом .cfu или .cf." -f $dir)
+        throw ("В каталоге комплектов {0} не найдено ни одной папки с дистрибутивом 1С (.zip / 1cv8.efd) или файлом .cfu / .cf." -f $dir)
     }
     if ($KitName) {
         $matched = @($Kits | Where-Object { $_.Name -ieq $KitName -or $_.TargetVersion -ieq $KitName })
@@ -697,7 +1189,10 @@ function Select-ErpKitInteractive {
     }
     $labels = @(foreach ($k in $Kits) {
         $extCount = @($k.ExtItems).Count
-        $kindText = if ($k.CfuPath -and $k.CfPath) { '.cfu + .cf' } elseif ($k.CfuPath) { '.cfu' } else { '.cf' }
+        $kindText = if ($k.PSObject.Properties['SourceSummary'] -and $k.SourceSummary) { [string]$k.SourceSummary }
+            elseif ($k.CfuPath -and $k.CfPath) { '.cfu + .cf' }
+            elseif ($k.CfuPath) { '.cfu' }
+            else { '.cf' }
         $notePart = if ($k.Notes) { " · $($k.Notes)" } else { '' }
         "{0} (версия {1}, {2}, расширений: {3}){4}" -f $k.Name, $k.TargetVersion, $kindText, $extCount, $notePart
     })
@@ -806,6 +1301,7 @@ function Invoke-ErpUpdateTemp {
 
     $cfgBefore = Get-ComConfigInfo -BaseName $script:TempBase -User $script:TempUser -Password $script:TempPassword
     $fromVersion = if ($cfgBefore.Ok) { $cfgBefore.Version } else { '' }
+    $kit = Expand-ErpUpdateKitSources -Kit $kit -CurrentVersion $fromVersion
     $selectedFile = Select-ErpUpdateKitFile -Kit $kit -CurrentVersion $fromVersion
 
     Write-UiSection ("Обновление конфигурации тестовой базы {0}: {1} -> {2}" -f $script:TempBase, $(if ($fromVersion) { $fromVersion } else { '?' }), $kit.TargetVersion)
@@ -971,6 +1467,7 @@ function Invoke-ErpUpdateProd {
 
     $cfgBefore = Get-ComConfigInfo -BaseName $script:ProdBase -User $script:ProdUser -Password $script:ProdPassword
     $fromVersion = if ($cfgBefore.Ok) { $cfgBefore.Version } else { '' }
+    $kit = Expand-ErpUpdateKitSources -Kit $kit -CurrentVersion $fromVersion
     $selectedFile = Select-ErpUpdateKitFile -Kit $kit -CurrentVersion $fromVersion
 
     # 2. Проверка свежести резервной копии SQL
